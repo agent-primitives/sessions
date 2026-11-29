@@ -1669,6 +1669,13 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 	if err != nil {
 		return api.SnapshotRef{}, nil, fmt.Errorf("placement: read parent journal: %w", err)
 	}
+	rereadHead := int64(0)
+	if len(recs) > 0 {
+		rereadHead = recs[len(recs)-1].Seq
+	}
+	if rereadHead != atSeq {
+		return api.SnapshotRef{}, nil, fmt.Errorf("%w: parent advanced from seq %d to %d while the fork was being prepared", eventlog.ErrConflict, atSeq, rereadHead)
+	}
 	if err := controller.ValidateCheckpointState(recs); err != nil {
 		return api.SnapshotRef{}, nil, err
 	}

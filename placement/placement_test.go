@@ -950,6 +950,69 @@ func TestForkAbortsWhenParentAdvancesUnderIt(t *testing.T) {
 	}
 }
 
+type forkRereadRaceLog struct {
+	eventlog.Store
+	fences            int
+	beforeFinalReread func()
+}
+
+func (l *forkRereadRaceLog) NewFence() (int64, error) {
+	fence, err := l.Store.NewFence()
+	if err == nil {
+		l.fences++
+	}
+	return fence, err
+}
+
+func (l *forkRereadRaceLog) Read(from int64) ([]eventlog.Record, error) {
+	if l.fences == 2 && l.beforeFinalReread != nil {
+		hook := l.beforeFinalReread
+		l.beforeFinalReread = nil
+		hook()
+	}
+	return l.Store.Read(from)
+}
+
+// A peer can append after Fork's final Head check but before its journal reread. That movement is a
+// retryable conflict, even when the new tail is an incomplete turn; Fork must classify the moved
+// head before classifying checkpoint safety and must not reach the runtime.
+func TestForkClassifiesAdvanceBeforeFinalRereadAsConflict(t *testing.T) {
+	store, err := sqlitelog.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	parent, peer, child := store.Session("parent"), store.Session("parent"), store.Session("child")
+	head := appendCompletedLegacyTurn(t, parent, "one")
+	raced := false
+	wrapped := &forkRereadRaceLog{Store: parent}
+	wrapped.beforeFinalReread = func() {
+		raced = true
+		fence, err := peer.NewFence()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = peer.Append(head, fence, api.Event{ExecutionID: "peer", Kind: api.EventExecutionStart,
+			ExecutionStart: &api.ExecutionStart{Harness: "mem", InputCount: proto.Int64(0)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctl := &cloningControl{snapshot: "snap-parent-1"}
+	err = memorySubstratePlacer(ctl).Fork(t.Context(), wrapped, "parent",
+		[]placement.ForkChild{{UID: "child", Log: child}}, head)
+	if !raced || !errors.Is(err, eventlog.ErrConflict) || errors.Is(err, controller.ErrCheckpointIncompleteTurn) {
+		t.Fatalf("Fork = %v raced=%t, want ErrConflict rather than ErrCheckpointIncompleteTurn", err, raced)
+	}
+	if len(ctl.calls) != 0 {
+		t.Fatalf("conflicted Fork reached the runtime: %v", ctl.calls)
+	}
+	if childHead, err := child.Head(); err != nil || childHead != 0 {
+		t.Fatalf("conflicted Fork wrote child head=%d err=%v", childHead, err)
+	}
+}
+
 // A fan-out that fails partway must not strand the children it already provisioned: their UIDs are
 // never returned to the caller, so an un-rolled-back actor is unreachable and unstoppable.
 func TestForkFanOutRollsBackProvisionedChildren(t *testing.T) {

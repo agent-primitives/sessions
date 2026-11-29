@@ -9,7 +9,9 @@ category: Compatibility
   preparation is now refused the same way as an active turn.
 - Memory-tier Suspend and Fork now return `FAILED_PRECONDITION` with
   `agentsessions/CHECKPOINT_INCOMPLETE_TURN` when the latest turn is incomplete and recovery may run
-  it again. Earlier hosts accepted and checkpointed that boundary.
+  it again. This includes a turn still running through another writer that shares the journal; a
+  retry passes this check after it records `END`. Earlier hosts accepted and checkpointed that
+  boundary.
 - On a backend that advertises memory snapshots, Suspend now admits the harness before fencing or
   snapshotting. While the caller remains live, an unreachable harness returns `UNAVAILABLE` with
   `agentsessions/HARNESS_UNAVAILABLE`; a descriptor mismatch or invalid harness class returns

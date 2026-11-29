@@ -1273,8 +1273,8 @@ func resumeError(uid string, err error) error {
 	case errors.Is(err, placement.ErrHarnessUnavailable):
 		return statusError(codes.Unavailable, err, fmt.Sprintf("resume: %v", err))
 	case errors.Is(err, placement.ErrCheckpointing), errors.Is(err, api.ErrComputeBusy):
-		// A stateful Fork of this session superseded this Resume's turn, or the session's compute
-		// is in the middle of another operation; retry once it completes.
+		// A checkpoint mark refused this Resume, or the session's compute is in the middle of another
+		// operation; retry once it completes.
 		return statusError(codes.Aborted, err, fmt.Sprintf("resume: %v", err))
 	case errors.Is(err, api.ErrCheckpointPending):
 		return statusError(codes.Unavailable, err, fmt.Sprintf("resume: session %q: %v", uid, err))

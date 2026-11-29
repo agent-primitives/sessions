@@ -174,6 +174,9 @@ type SessionsClient interface {
 	// FAILED_PRECONDITION, with no fallback. On a memory-capable backend Suspend admits the harness
 	// before fencing or snapshotting so it can apply memory-tier checkpoint safety: an unreachable
 	// harness is UNAVAILABLE; a descriptor mismatch or invalid class is FAILED_PRECONDITION.
+	// If the latest turn is incomplete and recovery may run it again, a REQUIRES_MEMORY_SNAPSHOT
+	// Suspend returns FAILED_PRECONDITION (CHECKPOINT_INCOMPLETE_TURN) before snapshotting or
+	// appending SUSPEND.
 	Suspend(ctx context.Context, in *SuspendRequest, opts ...grpc.CallOption) (*Session, error)
 	// A recorded override where either harness is REQUIRES_MEMORY_SNAPSHOT is
 	// FAILED_PRECONDITION before compute changes or journal repair, as for Exec admission.
@@ -194,7 +197,10 @@ type SessionsClient interface {
 	// snapshot. If the fan-out then fails, the checkpoint is not rolled back and the parent is not
 	// resumed automatically. A pending approval keeps it parked, and a turn can run on it while the
 	// failed children are stopped. A retry must fork at the new head (at_seq <= 0, or the new head's
-	// seq).
+	// seq). Absent an existing checkpoint mark, a REQUIRES_MEMORY_SNAPSHOT Fork returns ABORTED
+	// (SESSION_BUSY) when a locally active parent turn or its pre-journal preparation holds operation
+	// admission, without canceling it; if the latest turn is incomplete and recovery may run it again,
+	// Fork returns FAILED_PRECONDITION (CHECKPOINT_INCOMPLETE_TURN) before checkpoint side effects.
 	Fork(ctx context.Context, in *ForkRequest, opts ...grpc.CallOption) (*ForkResponse, error)
 }
 
@@ -480,6 +486,9 @@ type SessionsServer interface {
 	// FAILED_PRECONDITION, with no fallback. On a memory-capable backend Suspend admits the harness
 	// before fencing or snapshotting so it can apply memory-tier checkpoint safety: an unreachable
 	// harness is UNAVAILABLE; a descriptor mismatch or invalid class is FAILED_PRECONDITION.
+	// If the latest turn is incomplete and recovery may run it again, a REQUIRES_MEMORY_SNAPSHOT
+	// Suspend returns FAILED_PRECONDITION (CHECKPOINT_INCOMPLETE_TURN) before snapshotting or
+	// appending SUSPEND.
 	Suspend(context.Context, *SuspendRequest) (*Session, error)
 	// A recorded override where either harness is REQUIRES_MEMORY_SNAPSHOT is
 	// FAILED_PRECONDITION before compute changes or journal repair, as for Exec admission.
@@ -500,7 +509,10 @@ type SessionsServer interface {
 	// snapshot. If the fan-out then fails, the checkpoint is not rolled back and the parent is not
 	// resumed automatically. A pending approval keeps it parked, and a turn can run on it while the
 	// failed children are stopped. A retry must fork at the new head (at_seq <= 0, or the new head's
-	// seq).
+	// seq). Absent an existing checkpoint mark, a REQUIRES_MEMORY_SNAPSHOT Fork returns ABORTED
+	// (SESSION_BUSY) when a locally active parent turn or its pre-journal preparation holds operation
+	// admission, without canceling it; if the latest turn is incomplete and recovery may run it again,
+	// Fork returns FAILED_PRECONDITION (CHECKPOINT_INCOMPLETE_TURN) before checkpoint side effects.
 	Fork(context.Context, *ForkRequest) (*ForkResponse, error)
 	mustEmbedUnimplementedSessionsServer()
 }

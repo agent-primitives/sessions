@@ -56,8 +56,7 @@ func errorReason(code codes.Code, err error) string {
 			// cause. Report the fork point that invalidated the operation.
 			{api.ErrSnapshotSuperseded, "SNAPSHOT_SUPERSEDED"},
 			{api.ErrComputeBusy, "COMPUTE_BUSY"},
-			// A checkpoint supersedes a live turn by fencing it; report the operation,
-			// not its incidental fence or canceled model call.
+			// Checkpoint contention takes precedence if an error also carries a stale fence.
 			{placement.ErrCheckpointing, "CHECKPOINT_IN_PROGRESS"},
 			{eventlog.ErrFenced, "FENCED"},
 		}

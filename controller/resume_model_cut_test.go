@@ -539,6 +539,116 @@ func TestLegacyPositionalModelResultStillReplays(t *testing.T) {
 	}
 }
 
+func TestMarkerlessModelCallRedrivePreservesIDAndPrefix(t *testing.T) {
+	source := memStore(t)
+	execCutAtModelCall(t, source, true)
+	records, err := source.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records[2].Event.ModelCall.ResultCorrelation = api.ModelResultCorrelationUnspecified
+
+	log := memStore(t)
+	fence, err := log.NewFence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, record := range records {
+		if _, err := log.Append(int64(i), fence, record.Event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prefix, err := log.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	callID := prefix[2].Event.ModelCall.ID
+	if callID == "" {
+		t.Fatal("markerless model call has no ID")
+	}
+
+	model := &scriptedModel{}
+	if err := resumeOnce(t, log, &echoHarness{}, model); err != nil {
+		t.Fatalf("Resume = %v", err)
+	}
+	if model.calls != 1 {
+		t.Fatalf("Resume invoked the provider %d times, want 1", model.calls)
+	}
+	upgraded, err := log.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(upgraded) != len(prefix)+2 || !reflect.DeepEqual(upgraded[:len(prefix)], prefix) {
+		t.Fatalf("Resume changed the markerless journal prefix: before=%+v after=%+v", prefix, upgraded)
+	}
+	result := upgraded[len(prefix)].Event
+	if result.Kind != api.EventOutput || result.ModelCallID == nil || *result.ModelCallID != callID {
+		t.Fatalf("re-driven result ID = %v, want original call ID %q", result.ModelCallID, callID)
+	}
+	if err := log.Verify(); err != nil {
+		t.Fatalf("Verify = %v", err)
+	}
+
+	replayModel := &scriptedModel{}
+	streamCalls := 0
+	replay, err := controller.New(log, replayModel.call, controller.WithStreamingModel(
+		func(context.Context, api.ModelRequest, func(string)) (api.ModelResponse, error) {
+			streamCalls++
+			return api.ModelResponse{}, errProvider
+		},
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := replay.Replay(t.Context(), &echoHarness{})
+	if err != nil || !reflect.DeepEqual(out, []string{"echo:hi"}) || replayModel.calls != 0 || streamCalls != 0 {
+		t.Fatalf("Replay = outputs %v err %v provider=%d stream=%d, want [echo:hi], nil, 0, 0",
+			out, err, replayModel.calls, streamCalls)
+	}
+
+	for _, tc := range []struct {
+		name string
+		id   string
+	}{
+		{name: "empty result ID"},
+		{name: "wrong result ID", id: "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			malformed := memStore(t)
+			fence, err := malformed.NewFence()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, record := range upgraded {
+				event := record.Event
+				if i == len(prefix) {
+					event.ModelCallID = stringPointer(tc.id)
+				}
+				if _, err := malformed.Append(int64(i), fence, event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := malformed.Verify(); err != nil {
+				t.Fatalf("Verify = %v", err)
+			}
+			model := &scriptedModel{}
+			streamCalls := 0
+			replay, err := controller.New(malformed, model.call, controller.WithStreamingModel(
+				func(context.Context, api.ModelRequest, func(string)) (api.ModelResponse, error) {
+					streamCalls++
+					return api.ModelResponse{}, errProvider
+				},
+			))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := replay.Replay(t.Context(), &echoHarness{}); !errors.Is(err, controller.ErrReplayDiverged) || model.calls != 0 || streamCalls != 0 {
+				t.Fatalf("Replay = %v provider=%d stream=%d, want divergence without provider", err, model.calls, streamCalls)
+			}
+		})
+	}
+}
+
 func TestFailedLegacyRedriveRefusesImmediateFallback(t *testing.T) {
 	log := memStore(t)
 	execCutAtModelCall(t, log, true)

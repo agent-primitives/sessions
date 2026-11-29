@@ -713,8 +713,9 @@ other operations but never sees those calls.
   (`CHAIN-1`) so a journal written by one host implementation can be replayed by another?
 - `EXE-34`: For an invocation with a nonempty `ExecutionStart.model`, an empty
   `ModelRequest.model` MUST resolve to that recorded default before hashing, journaling and provider
-  dispatch; a nonempty ID is a per-call override. Each live request, including a trailing intent
-  re-driven by Resume, MUST belong to the current configured host allowlist before provider IO.
+  dispatch; a nonempty model ID is a per-call override. Each live request, including a trailing
+  intent re-driven by Resume, MUST belong to the current configured host allowlist before provider
+  IO.
   A rejection MUST be execution-fatal even if the harness catches it: no provider call, no new
   `MODEL_CALL` appended, no later harness effects, best-effort `ERROR` and no `END`. An existing
   trailing `MODEL_CALL` intent remains recorded. The reference Sessions API reports
@@ -726,8 +727,9 @@ other operations but never sees those calls.
   New live effects of a policy-aware invocation face the current policy, if configured. Removing
   policy removes membership checks, not the invocation's recorded default. Invocations with an
   empty recorded default, including markerless journals, retain their old model behavior without
-  default resolution or membership checks. Per-call IDs remain in `ModelCall.id`; new calls also
-  declare their result-correlation mode (`EXE-10`).
+  default resolution or membership checks. Per-call model IDs remain in `ModelCall.model`; their
+  format is unchanged. New calls use `ModelCall.id` for the independently generated call-correlation
+  token and also declare their result-correlation mode (`EXE-10`).
 - `EXE-12`: Model streaming deltas (`ExecUpdate.delta`) MUST NOT be journaled. Exactly one
   `EVENT_OUTPUT` records each finalized completion. Text a harness passes to `Output` is not a
   delta: each call is journaled as its own `EVENT_OUTPUT`.

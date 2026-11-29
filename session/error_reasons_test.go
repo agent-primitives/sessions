@@ -63,7 +63,7 @@ func TestOperationErrorReasons(t *testing.T) {
 		{"compute busy", api.ErrComputeBusy, codes.Aborted, "COMPUTE_BUSY"},
 		{"fenced", eventlog.ErrFenced, codes.Aborted, "FENCED"},
 		{"checkpoint", placement.ErrCheckpointing, codes.Aborted, "CHECKPOINT_IN_PROGRESS"},
-		{"checkpoint supersedes fence", errors.Join(placement.ErrCheckpointing, eventlog.ErrFenced, context.Canceled), codes.Aborted, "CHECKPOINT_IN_PROGRESS"},
+		{"checkpoint before fence", errors.Join(placement.ErrCheckpointing, eventlog.ErrFenced, context.Canceled), codes.Aborted, "CHECKPOINT_IN_PROGRESS"},
 		{"deleted", eventlog.ErrDeleted, codes.FailedPrecondition, "SESSION_DELETED"},
 		{"memory lost", api.ErrMemoryStateLost, codes.FailedPrecondition, "MEMORY_STATE_LOST"},
 		{"invalid checkpoint", api.ErrInvalidCheckpoint, codes.FailedPrecondition, "CHECKPOINT_INVALID"},

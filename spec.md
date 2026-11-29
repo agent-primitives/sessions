@@ -1423,10 +1423,11 @@ records only.
   from the journal.
 - `OPS-18`: `Suspend` routes to the stored harness, except that an owned unreceipted approval routes
   to its recorded harness (`OPS-8`).
-- The reference host accepts `Suspend` on a session that is already cold or has never run, and
-  appends another `SUSPEND`. `Resume` without a prior `Suspend` is also accepted. The host does not
-  check either case itself; whether the call succeeds is up to the backend (`RT-4b`, `RT-4c`). With
-  `runtime/local` and `runtime/remote` both succeed. With `runtime/substrate`, both fail when no
+- Except for an `OPS-3` incomplete-turn refusal, the reference host accepts `Suspend` on a session
+  that is already cold or has never run, and appends another `SUSPEND`. `Resume` without a prior
+  `Suspend` is also accepted. The host does not check either case itself; whether the call succeeds
+  is up to the backend (`RT-4b`, `RT-4c`). `runtime/local` and `runtime/remote` both succeed. With
+  `runtime/substrate`, both fail when no
   actor exists for the session uid, for example a fresh session before any `Create` reached
   `CreateActor` (a fork child gets its actor from `Fork`): `SuspendActor` and `ResumeActor` return
   `NOT_FOUND` and no marker is appended. For a `REQUIRES_MEMORY_SNAPSHOT` harness the backend
@@ -1587,10 +1588,10 @@ or an unclassified error may supply none.
 | `RESOURCE_EXHAUSTED` | No eligible compute capacity → `COMPUTE_RESOURCE_EXHAUSTED` |
 
 A stale cursor requires reading the head before retrying. Session/compute contention can be
-retried after the current operation finishes; a superseded fence needs a new writer. A checkpoint
-that fenced an in-flight turn reports CHECKPOINT_IN_PROGRESS rather than its incidental fence
-or canceled model call. Deleted sessions and lost memory state retain FAILED_PRECONDITION, not a
-retryable compute outage. Other existing preconditions retain their codes without a reason.
+retried after the current operation finishes; a superseded fence needs a new writer. Contention
+with a checkpoint holder reports CHECKPOINT_IN_PROGRESS; an independently stale writer reports
+FENCED. Deleted sessions and lost memory state retain FAILED_PRECONDITION, not a retryable compute
+outage. Other existing preconditions retain their codes without a reason.
 
 The Go runtime SPI's `ErrComputeUnavailable`, `ErrComputeResourceExhausted` and
 `ErrComputeConfigInvalid` explicitly classify compute-start failures. Existing lifecycle refusals
@@ -1959,9 +1960,7 @@ The reference host takes it as `placement.Backend` in
     (`api.ErrMemoryStateLost`), and `LIVE` is the replaced instance. The host returns the error
     unchanged.
   - Another owner may hold it: a record committed during the call, or the call failed on a
-    checkpoint in progress, a newer fence, or a deleted session. A checkpoint that superseded the
-    turn (`OPS-2`) counts as in progress: a stateful fork may still be snapshotting the compute, or
-    may fail before it suspends it. The host releases nothing.
+    checkpoint in progress, a newer fence, or a deleted session. The host releases nothing.
   - The owner is unknown: the host cannot read the journal or verify its chain, the journal ends
     before the head it had when the call began (a lost tail can leave a prefix that verifies and
     reads `LIVE`), the journal reads `LIVE` but does not attribute every turn to one harness, or

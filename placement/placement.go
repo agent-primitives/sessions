@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -483,7 +482,7 @@ func (p *Placer) Exec(ctx context.Context, log eventlog.Store, sessionUID string
 	}()
 	har := live.harness
 	closeInvocation := func() error {
-		if err := live.checkSuperseded(ctx); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		return p.releaseHarness(ctx, sessionUID, inc.ID, live)
@@ -494,16 +493,13 @@ func (p *Placer) Exec(ctx context.Context, log eventlog.Store, sessionUID string
 
 	_, fenceFinished := observability.BeginDebug(ctx, p.logger, "placement", "mint_fence", "session_uid", sessionUID)
 	fence, err := log.NewFence()
-	live.fenceMinted()
 	if err != nil {
 		fenceFinished(err, "error_kind", "new_fence_failed")
 		return inc, err
 	}
 	fenceFinished(nil)
 	inc.FenceToken = fence // Placer-owned: the incarnation carries the token Suspend/Resume will need
-	// A checkpoint may have begun while the fence was being minted. Stop before the controller writes
-	// anything under a fence the checkpoint's does not cover.
-	if err := live.checkSuperseded(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return inc, allocationStartError(operationCtx, err)
 	}
 	copts := append(p.controllerOpts(fence, sessionUID, cfg.observer),
@@ -523,7 +519,7 @@ func (p *Placer) Exec(ctx context.Context, log eventlog.Store, sessionUID string
 			// The park suspends or keeps the compute under the journal's approval gate.
 			return inc, p.handoffPark(operationCtx, log, sessionUID, fence, park, closeInvocation, cfg.observer, guard)
 		}
-		return inc, turnError(ctx, err)
+		return inc, controllerError(ctx, err)
 	}
 	return inc, nil
 }
@@ -564,13 +560,6 @@ func (p *Placer) recheck(ctx context.Context, sessionUID string, har api.Harness
 	desc, err := p.gate(ctx, sessionUID, "verify_execution_harness", har.Describe)
 	if err == nil {
 		err = refuseStatefulOverride(desc, override)
-	}
-	if err != nil && errors.Is(context.Cause(ctx), errSuperseded) {
-		// A checkpoint of the session ended this turn's connection during the check. Report the
-		// checkpoint, as turnError does for a running turn, and format the check's error with %v so
-		// that ErrAdmissionInterrupted is not in the chain: the call is retryable (ABORTED), not
-		// cancelled by its caller.
-		return fmt.Errorf("%w (harness check ended with: %v)", errSuperseded, err)
 	}
 	return err
 }
@@ -804,64 +793,17 @@ func tcpDial(address string, opts []grpc.DialOption) (api.Harness, func() error,
 // retryable once that operation returns; session.Service maps it to codes.Aborted.
 var ErrCheckpointing = errors.New("placement: session is being checkpointed")
 
-// errSuperseded is the cancellation cause of a turn whose harness connection a checkpoint ended. The
-// checkpoint mints its fence before it ends the connection, so the turn has been superseded exactly
-// as a fenced writer is, and the error says both.
-var errSuperseded = fmt.Errorf("%w: in-flight turn superseded and its harness connection closed: %w", ErrCheckpointing, eventlog.ErrFenced)
-
-// turnError reports why a turn failed. When a checkpoint ended the turn's harness connection, the
-// error the turn itself surfaced is incidental (a cancelled model call, a closed stream, a cut
-// Describe), so the checkpoint is reported as the cause and the incidental error is kept for
-// diagnosis; controllerError is not applied, because it would report the cut Describe as the
-// caller's cancellation. Otherwise the controller's Describe boundary is mapped by controllerError.
-func turnError(ctx context.Context, err error) error {
-	if cause := context.Cause(ctx); errors.Is(cause, errSuperseded) {
-		if errors.Is(err, errSuperseded) {
-			return err
-		}
-		return fmt.Errorf("%w (turn ended with: %w)", cause, err)
-	}
-	return controllerError(ctx, err)
-}
-
-// liveHarness is one open harness connection and the means to end it from outside the turn that
-// owns it.
+// liveHarness is one registered harness connection and its idempotent cleanup.
 type liveHarness struct {
 	harness api.Harness
 	cancel  context.CancelCauseFunc
 	once    sync.Once
 	close   func() error
 	err     error
-	// superseded is set, under sessionSet.mu, by the checkpoint that collects this connection, BEFORE
-	// that checkpoint mints its fence. A turn whose fence is newer than the checkpoint's is not
-	// fenced by it, but is guaranteed to observe this flag, so it checks the flag after minting.
-	superseded atomic.Bool
-	// minted is closed once the turn can no longer mint a fence: right after its one NewFence call
-	// returns, or when the turn releases the connection without having made it. A checkpoint waits
-	// on it so that no turn's fence can land after the fence the checkpoint records under.
-	minted     chan struct{}
-	mintedOnce sync.Once
-}
-
-// fenceMinted records that the turn has made its one NewFence call, successful or not.
-func (l *liveHarness) fenceMinted() {
-	l.mintedOnce.Do(func() { close(l.minted) })
-}
-
-// checkSuperseded fails with errSuperseded if a checkpoint has claimed this connection or already
-// ended it. The turn calls it right after minting its fence and before it writes anything.
-func (l *liveHarness) checkSuperseded(ctx context.Context) error {
-	if l.superseded.Load() {
-		return errSuperseded
-	}
-	if ctx.Err() != nil {
-		return turnError(ctx, ctx.Err())
-	}
-	return nil
 }
 
 // end cancels the turn's context, which ends its Connect stream, and closes the connection. It is
-// idempotent, so the owning turn and a checkpoint can both call it.
+// idempotent because approval handoff can close it before the turn's deferred cleanup runs.
 func (l *liveHarness) end(cause error) error {
 	l.once.Do(func() {
 		l.cancel(cause)
@@ -870,20 +812,20 @@ func (l *liveHarness) end(cause error) error {
 	return l.err
 }
 
-// openHarness dials the incarnation's harness and registers the connection under the session, so a
-// checkpoint of that session can end it. The returned context is the turn's: it is cancelled when
-// the connection is ended from outside.
+// openHarness dials the incarnation's harness and registers the connection under the session so
+// connection registration and checkpoint-mark installation are atomic. The returned context is
+// cancelled when the connection is closed.
 //
 // Registration is refused with ErrCheckpointing while a checkpoint of the session is in progress.
-// The check and the registration happen under the same lock beginCheckpoint takes, so every turn
-// either registered before the checkpoint began (and is ended by it) or never opens a stream.
+// The check and registration happen under the same lock checkpoint marking takes, so a turn cannot
+// slip a stream in after the mark is installed.
 func (p *Placer) openHarness(ctx context.Context, sessionUID string, inc api.Incarnation) (context.Context, *liveHarness, error) {
 	har, closeHarness, err := p.dial(inc)
 	if err != nil {
 		return ctx, nil, err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	l := &liveHarness{harness: har, cancel: cancel, close: closeHarness, minted: make(chan struct{})}
+	l := &liveHarness{harness: har, cancel: cancel, close: closeHarness}
 	p.sessions.mu.Lock()
 	if _, ok := p.sessions.checkpoints[sessionUID]; ok {
 		p.sessions.mu.Unlock()
@@ -910,7 +852,6 @@ func (p *Placer) releaseHarness(ctx context.Context, sessionUID, incarnationID s
 		delete(p.sessions.live, sessionUID)
 	}
 	p.sessions.mu.Unlock()
-	l.fenceMinted() // a turn that returns before minting never will
 	_, finish := observability.BeginDebug(context.WithoutCancel(ctx), p.logger, "placement", "close_harness",
 		"session_uid", sessionUID,
 		"incarnation_id", incarnationID,
@@ -941,17 +882,17 @@ func (p *Placer) refuseDuringCheckpoint(sessionUID string) error {
 // first one's SUSPEND record after the parent is already cold, or checkpoint the parent again and
 // replace the snapshot the first one's remaining children clone from; a fork beside a Suspend
 // would fail the Suspend's record the same way.
-func (p *Placer) beginCheckpoint(sessionUID string) ([]*liveHarness, error) {
+func (p *Placer) beginCheckpoint(sessionUID string) error {
 	p.sessions.mu.Lock()
 	defer p.sessions.mu.Unlock()
 	if err := p.sessions.setCheckpointLocked(sessionUID); err != nil {
-		return nil, err
+		return err
 	}
 	if len(p.sessions.live[sessionUID]) != 0 {
 		delete(p.sessions.checkpoints, sessionUID)
-		return nil, fmt.Errorf("%w: session %q has an open harness connection", ErrSessionBusy, sessionUID)
+		return fmt.Errorf("%w: session %q has an open harness connection", ErrSessionBusy, sessionUID)
 	}
-	return nil, nil
+	return nil
 }
 
 // markCheckpoint excludes a stateful Fork during a guarded Suspend, approval decision,
@@ -983,38 +924,6 @@ func (s *sessionSet) endCheckpoint(sessionUID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.checkpoints, sessionUID)
-}
-
-// endHarnesses is retained for a checkpoint caller that explicitly collected connections. Stateful
-// Fork holds operation admission through beginCheckpoint, so its set is empty and this is a no-op.
-func (p *Placer) endHarnesses(ctx context.Context, sessionUID string, open []*liveHarness) (err error) {
-	if len(open) == 0 {
-		return nil
-	}
-	_, finish := observability.BeginDebug(ctx, p.logger, "placement", "end_harness_streams",
-		"session_uid", sessionUID,
-		"connections", len(open),
-	)
-	var closeErrs []error
-	for _, l := range open {
-		closeErrs = append(closeErrs, l.end(errSuperseded))
-	}
-	defer func() {
-		if err != nil {
-			finish(err, "error_kind", "superseded_turn_not_settled")
-			return
-		}
-		closeErr := errors.Join(closeErrs...)
-		finish(closeErr, "error_kind", closeErrorKind(closeErr))
-	}()
-	for _, l := range open {
-		select {
-		case <-l.minted:
-		case <-ctx.Done():
-			return fmt.Errorf("placement: waiting for the superseded turn on session %q to finish minting its fence: %w", sessionUID, context.Cause(ctx))
-		}
-	}
-	return nil
 }
 
 // Suspend transitions the incarnation to cold via SnapshotExternal, then records the SnapshotRef
@@ -1364,7 +1273,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	}()
 	har := live.harness
 	closeInvocation := func() error {
-		if err := live.checkSuperseded(ctx); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		return p.releaseHarness(ctx, sessionUID, inc.ID, live)
@@ -1372,18 +1281,17 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if err := p.recheck(ctx, sessionUID, har, cfg.override); err != nil {
 		return err
 	}
-	// Retake the writer fence now that checkpoints can see this connection. Rechecking also
-	// catches a completed Fork during Restore, before any harness/model/tool redrive.
+	// Retake the writer fence after the connected-harness check, before any harness/model/tool
+	// redrive.
 	_, fenceFinished := observability.BeginDebug(ctx, p.logger, "placement", "mint_fence", "session_uid", sessionUID)
 	fence, err := p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
-	live.fenceMinted()
 	if err != nil {
 		fenceFinished(err, "error_kind", "new_fence_failed")
 		return err
 	}
 	fenceFinished(nil)
 	inc.FenceToken = fence
-	if err := live.checkSuperseded(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return allocationStartError(operationCtx, err)
 	}
 	copts := append(p.controllerOpts(fence, sessionUID, cfg.observer), controller.WithHarness(cfg.harness),
@@ -1401,7 +1309,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			// The park suspends or keeps the compute under the journal's approval gate.
 			return p.handoffPark(operationCtx, log, sessionUID, fence, park, closeInvocation, cfg.observer, guard)
 		}
-		return turnError(ctx, err)
+		return controllerError(ctx, err)
 	}
 	head, err := log.Head()
 	if err != nil {
@@ -1689,9 +1597,9 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 		return api.SnapshotRef{}, nil, fmt.Errorf("%w: harness %q requires %s, which can only fork at the log head (%d), not seq %d",
 			ErrUnplaceable, desc.ID, desc.Capabilities.Resumability, head, atSeq)
 	}
-	// Refuse before the checkpoint mark, fence, or stream cancellation. A memory snapshot must not
-	// capture RAM changed by a turn whose END is absent: Resume could otherwise run that turn again
-	// and apply the mutation twice.
+	// Refuse before the checkpoint mark, fence, snapshot, or journal write. A memory snapshot must
+	// not capture RAM changed by a turn whose END is absent: Resume could otherwise run that turn
+	// again and apply the mutation twice.
 	recs, err := parent.Read(1)
 	if err != nil {
 		return api.SnapshotRef{}, nil, fmt.Errorf("placement: read parent journal: %w", err)
@@ -1704,8 +1612,7 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 	}
 	// Atomically prevent a new stream from opening. The operation hold above excludes both running
 	// turns and pre-journal connection preparation, so no stream is cancelled by Fork.
-	open, err := p.beginCheckpoint(parentUID)
-	if err != nil {
+	if err := p.beginCheckpoint(parentUID); err != nil {
 		return api.SnapshotRef{}, nil, err
 	}
 	// The mark now excludes new local turns and competing checkpoints. Release ordinary operation
@@ -1725,16 +1632,13 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 		return api.SnapshotRef{}, nil, err
 	}
 	// A writer on another host could still have committed in the window before that fence landed.
-	// Re-check now, while
-	// aborting is free: after the snapshot the parent is cold whether or not the fork proceeds.
+	// Re-check now, while aborting is free: after the snapshot the parent is cold whether or not the
+	// fork proceeds.
 	if head, err = parent.Head(); err != nil {
 		return api.SnapshotRef{}, nil, err
 	}
 	if atSeq != head {
 		return api.SnapshotRef{}, nil, fmt.Errorf("%w: parent advanced from seq %d to %d while the fork was being prepared", eventlog.ErrConflict, atSeq, head)
-	}
-	if err := p.endHarnesses(ctx, parentUID, open); err != nil {
-		return api.SnapshotRef{}, nil, allocationStartError(ctx, err)
 	}
 	// Mint the fence the record is written under now, and re-check the head while aborting is still
 	// free. The local checkpoint mark excludes new streams; the second fence narrows the race with a

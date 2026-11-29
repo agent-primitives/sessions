@@ -115,19 +115,23 @@
 // array or object refuses the turn even when a later one is a string. Each name must match an
 // allowlist entry and must not be reserved: PATH, HOME, USER, SHELL, TMPDIR, LANG, LC_ALL,
 // LC_CTYPE, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, CLAUDE_CONFIG_DIR, NODE_OPTIONS, BASH_ENV,
-// ENV, PS4, PROMPT_COMMAND, and every name starting with LD_, DYLD_, BASH_FUNC_ or
+// ENV, PS4, PROMPT_COMMAND, ZDOTDIR, and every name starting with LD_, DYLD_, BASH_FUNC_ or
 // CLAUDE_CODE_OAUTH_. An allowlist entry that covers a reserved name is refused, ANTHROPIC_* and
 // CLAUDE_CODE_* included, so Claude Code settings are allowlisted by exact name. A turn's value
 // replaces the variable's base value for that turn; the next turn starts from the base environment
-// again. A retry or Resume of the same execution reads the same journaled Config, so it gets the
-// same environment. The turn is refused before claude starts when Config is not a JSON object,
-// "env" is not valid UTF-8 (an escaped unpaired surrogate included) or not an object of strings (a
-// null value included), a name is not allowed, a value holds a NUL, or "env" has more than 256
-// names, a name over 256 bytes, or over 64 KiB of names and values. The harness never logs a
-// value or puts one in an error; the first stderr line of a claude that exits before it starts a
-// session is logged as for any turn. Start.Config is journaled and returned by Replay, so a value
-// must not be a credential. With TurnEnvAllowlist empty, the default, Start.Config is not read at
-// all.
+// again. A Start refused before the turn is marked started because the session is busy, a fork is
+// in flight or ctx was cancelled may be retried and reads the same journaled Config. A refusal for
+// lost harness state recurs on every retry, before Config is read; the user re-prompts as spec
+// EXE-43 describes. A Start of an execution already marked started, one refused for its Config
+// included, is refused as a rerun (spec EXE-42), so the caller sends a new Exec. Only the Config
+// bytes are stable: the base environment and TurnEnvAllowlist are those of the harness that runs
+// the turn. The turn is refused before claude starts when Config is not a JSON object, "env" is
+// not valid UTF-8 (an escaped unpaired surrogate included) or not an object of strings (a null
+// value included), a name is not allowed, a value holds a NUL, or "env" has more than 256 names, a
+// name over 256 bytes, or over 64 KiB of names and values. The harness never logs a value or puts
+// one in an error; the first stderr line of a claude that exits before it starts a session is
+// logged as for any turn. Start.Config is journaled and returned by Replay, so a value must not be
+// a credential. With TurnEnvAllowlist empty, the default, Start.Config is not read at all.
 //
 // Credentials: the harness configures no model key. It passes ANTHROPIC_API_KEY or
 // ANTHROPIC_AUTH_TOKEN through from its own environment, where it must be a placeholder that the

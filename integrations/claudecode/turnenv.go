@@ -20,12 +20,13 @@ const (
 // Code's OAuth token, refresh token and token file descriptor among CLAUDE_CODE_OAUTH_), the
 // transcript directory (CLAUDE_CONFIG_DIR) that --resume reads, and variables that make the
 // dynamic loader, Node.js or a shell load or run code (BASH_FUNC_ is how bash exports functions).
-// ANTHROPIC_BASE_URL is deliberately not reserved. Keep the package doc and README in sync.
+// ANTHROPIC_BASE_URL is deliberately not reserved. Keep the package doc, README and spec.md 12.4
+// in sync.
 var (
 	reservedEnv = []string{
 		"PATH", "HOME", "USER", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
 		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR",
-		"NODE_OPTIONS", "BASH_ENV", "ENV", "PS4", "PROMPT_COMMAND",
+		"NODE_OPTIONS", "BASH_ENV", "ENV", "PS4", "PROMPT_COMMAND", "ZDOTDIR",
 	}
 	reservedEnvPrefixes = []string{"LD_", "DYLD_", "BASH_FUNC_", "CLAUDE_CODE_OAUTH_"}
 )

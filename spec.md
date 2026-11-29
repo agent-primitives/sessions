@@ -1316,12 +1316,14 @@ records only.
   approval repair refuse with `ABORTED` during a checkpoint?
 - `OPS-3`: A `REQUIRES_MEMORY_SNAPSHOT` fork MUST refuse a locally active parent execution with
   `ABORTED`, without ending its harness stream, fencing it, snapshotting or writing. A trailing
-  execution without `END` that is no longer locally active MUST be `FAILED_PRECONDITION`
-  (`CHECKPOINT_INCOMPLETE_TURN`) before those effects: its RAM may contain a mutation not represented
-  by the journal, and recovery could apply it again. The approval park in `APR-3` is an intentional
-  exception while it remains undecided, as are an inherited unresolved gate that recovery refuses
-  and a partial input prefix that never reached `Harness.Run`. A decided unreceipted gate is refused:
-  a prior recovery may have changed RAM before failing without a receipt.
+  execution without `END` that is not locally active MUST be `FAILED_PRECONDITION`
+  (`CHECKPOINT_INCOMPLETE_TURN`) before those effects. This includes a turn still running through
+  another writer that shares the journal; once it records `END`, a retry passes this completeness
+  check. Its RAM may contain a mutation not represented by the journal, and recovery could apply it
+  again. The approval park in `APR-3` is an intentional exception while it remains undecided, as are
+  an inherited unresolved gate that recovery refuses and a partial input prefix that never reached
+  `Harness.Run`. A decided unreceipted gate is refused: a prior recovery may have changed RAM before
+  failing without a receipt.
 - `CreateSession`, `GetSession`, `ListSessions`, and `Replay` take no guard. Every Fork takes only
   the deletion exclusion (`OPS-30`) for its full operation. A `REQUIRES_MEMORY_SNAPSHOT` fork also
   takes the `OPS-1` session guard transiently through validation and checkpoint-mark installation,

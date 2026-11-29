@@ -985,6 +985,15 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	if err != nil {
 		return api.SnapshotRef{}, fmt.Errorf("placement: read session journal: %w", err)
 	}
+	head := int64(0)
+	if len(recs) > 0 {
+		head = recs[len(recs)-1].Seq
+	}
+	// A peer may decide the gate after handoffPark's inspection. Report that movement before the
+	// newer state can be mistaken for an unsafe checkpoint boundary.
+	if cursor != nil && head != cursor.head {
+		return api.SnapshotRef{}, fmt.Errorf("%w: session head changed from seq %d to %d while approval handoff was being prepared", eventlog.ErrConflict, cursor.head, head)
+	}
 	// Stateless snapshots carry no process memory, so replaying an incomplete turn is safe. A
 	// memory-capable backend can host either tier, so read its descriptor before applying the
 	// memory-only checkpoint rule. Backends without memory snapshots keep Suspend's no-admission path.
@@ -1001,13 +1010,9 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 			}
 		}
 	}
-	head := int64(0)
-	if len(recs) > 0 {
-		head = recs[len(recs)-1].Seq
-	}
 	fence := int64(0)
 	if cursor != nil {
-		head, fence = cursor.head, cursor.fence
+		fence = cursor.fence
 	} else if memoryCheckpoint {
 		// Bind the irreversible capture to the exact journal state validated above. A peer writer
 		// that moves the head after this fence makes the later SUSPEND CAS fail instead of widening

@@ -360,6 +360,64 @@ func TestPlacementApprovalHandoffPhases(t *testing.T) {
 	}
 }
 
+func TestApprovalHandoffRefusesPeerDecisionBeforeCheckpoint(t *testing.T) {
+	for _, operation := range []string{"Exec", "Resume"} {
+		t.Run(operation, func(t *testing.T) {
+			log := newSuspendStore(t).Session("s")
+			har := memoryGateHarness{}
+			desc, err := har.Describe(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctl := newSuspendControl()
+			if operation == "Resume" {
+				seedPlacementApproval(t, log, "gate", api.EventExecutionStart)
+				ctl.actors[substrate.ActorRef{Atespace: "space", Name: "s"}] = &suspendActor{
+					status: substrate.StatusRunning, worker: true, uid: ctl.newUID(),
+				}
+			}
+			b := &approvalBackend{Backend: substrate.New(ctl, "space", substrate.ObjectRef{Name: "gate"}, desc)}
+			closes := 0
+			p := placement.New(b, nil, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				return har, func() error {
+					closes++
+					state, err := controller.InspectApproval(log, 0)
+					if err != nil || state == nil || state.Request == nil || state.Decision != nil {
+						t.Fatalf("gate before peer decision=%+v, %v", state, err)
+					}
+					_, err = controller.Approve(log, api.ApprovalDecision{
+						ExecutionID: state.ExecutionID, ToolCallID: state.Call.ID,
+						RequestSeq: state.Request.Seq, Approved: true,
+					})
+					return err
+				}, nil
+			}))
+
+			if operation == "Exec" {
+				_, err = p.Exec(t.Context(), log, "s", nil, 0)
+			} else {
+				err = p.Resume(t.Context(), log, "s")
+			}
+			if !errors.Is(err, eventlog.ErrConflict) || errors.Is(err, controller.ErrCheckpointIncompleteTurn) ||
+				errors.Is(err, placement.ErrComputeLeftRunning) {
+				t.Fatalf("%s handoff=%v, want ErrConflict only", operation, err)
+			}
+			if closes != 1 || b.snapshots != 0 {
+				t.Fatalf("%s handoff closes=%d snapshots=%d, want 1/0", operation, closes, b.snapshots)
+			}
+			state, inspectErr := controller.InspectApproval(log, 0)
+			if inspectErr != nil || state == nil || state.Decision == nil || state.Receipt != nil {
+				t.Fatalf("gate after peer decision=%+v, %v", state, inspectErr)
+			}
+			for _, rec := range suspendRecords(t, log) {
+				if rec.Event.Kind == api.EventLifecycle && rec.Event.Lifecycle.Kind == api.LifecycleSuspend {
+					t.Fatalf("%s handoff recorded SUSPEND after peer movement", operation)
+				}
+			}
+		})
+	}
+}
+
 func TestResumeApprovalHandoffSnapshotFailureKeepsOperationalCause(t *testing.T) {
 	log := newSuspendStore(t).Session("s")
 	seedPlacementApproval(t, log, "gate", api.EventExecutionStart)

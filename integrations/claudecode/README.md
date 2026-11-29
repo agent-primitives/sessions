@@ -88,20 +88,23 @@ sending a JSON object with an `env` member of string values as `Start.Config`:
 
 - Each name must match the allowlist. The entries are added to the turn's `claude` process
   environment, replacing a variable of the same name, and the next turn starts again from the
-  node's environment. Other members of `Start.Config` are ignored.
+  harness's base environment. Other members of `Start.Config` are ignored.
 - The node refuses the turn, without starting `claude`, if `Start.Config` is not a JSON object,
   `env` is not valid UTF-8 (an escaped unpaired surrogate such as `\ud800` included) or not an
   object of strings (a `null` value included), a name is invalid, reserved or not allowlisted, a
   value holds NUL, or `env` has more than 256 variables, a name longer than 256 bytes, or more
-  than 64 KiB of names and values. The error names the variable when the refusal concerns one,
-  and never holds a value. The harness does not log `env` values; if `claude` exits before it
-  starts a session, its first stderr line is logged, as for any turn.
+  than 64 KiB of names and values. An error from a check on one name or its value (an invalid,
+  reserved or not allowlisted name, a `null` value, NUL in a value) names the variable, except a
+  name longer than 256 bytes. An error while reading `Start.Config` or `env` (a number, boolean,
+  array or object value included) or for the 256-variable or 64 KiB limit names none. No error
+  holds a value. The harness does not log `env` values; if `claude` exits before it starts a
+  session, its first stderr line is logged, as for any turn.
 - With a duplicate name in `env`, the last value is used, but a duplicate whose earlier value is a
   number, boolean, array or object refuses the turn even when a later one is a string.
 - Reserved names cannot be allowlisted or set: `PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`, `LANG`,
   `LC_ALL`, `LC_CTYPE`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CONFIG_DIR`,
-  `NODE_OPTIONS`, `BASH_ENV`, `ENV`, `PS4`, `PROMPT_COMMAND` and any name starting with `LD_`,
-  `DYLD_`, `BASH_FUNC_` or `CLAUDE_CODE_OAUTH_` (Claude Code's OAuth token, refresh token and
+  `NODE_OPTIONS`, `BASH_ENV`, `ENV`, `PS4`, `PROMPT_COMMAND`, `ZDOTDIR` and any name starting with
+  `LD_`, `DYLD_`, `BASH_FUNC_` or `CLAUDE_CODE_OAUTH_` (Claude Code's OAuth token, refresh token and
   token file descriptor). An allowlist prefix that covers one of them, such as `ANTHROPIC_*` or
   `CLAUDE_CODE_*`, is refused at startup, so allowlist Claude Code settings by exact name. The
   reserved list covers the credentials known when this was written; checking that an exact name

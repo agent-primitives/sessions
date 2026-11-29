@@ -346,6 +346,9 @@ func (s *resumeSink) Model(ctx context.Context, req api.ModelRequest) (api.Model
 			if s.live.legacyRecovery {
 				// A v0.1.2 ID-less journal keeps the contract of rejecting a missing completion
 				// without calling the model; only journals with execution IDs are re-driven.
+				if mc.ModelCall.ResultCorrelation == api.ModelResultCorrelationUnspecified {
+					s.ambiguousLegacyFailure = true
+				}
 				return api.ModelResponse{}, errors.New("resume: recorded completion missing")
 			}
 			if mc.ModelCall == nil || mc.ModelCall.ID == "" {

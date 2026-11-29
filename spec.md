@@ -740,11 +740,11 @@ concerns host-executed tools and applies to both classes.
 
 - `I0`: On reconstruction replay, each model call the harness re-issues MUST have the same
   `input_hash` as the recorded `MODEL_CALL` at that position, its correlated provider output MUST
-  name that call for new records, and its output text MUST equal the
-  recorded `OUTPUT` text, and reported usage MUST equal the recorded `USAGE` (except in the legacy
-  execution, `EXE-32`). Any mismatch is divergence (`ErrReplayDiverged`). Recovery checks served
-  effects the same way, except that a `REQUIRES_MEMORY_SNAPSHOT` recovery at a decided approval
-  gate starts serving at the gate and does not check the prefix before it (`APR-16`).
+  name that call for new records, its output text MUST equal the recorded `OUTPUT` text, and
+  reported usage MUST equal the recorded `USAGE` (except in the legacy execution, `EXE-32`). Any
+  mismatch is divergence (`ErrReplayDiverged`). Recovery checks served effects the same way, except
+  that a `REQUIRES_MEMORY_SNAPSHOT` recovery at a decided approval gate starts serving at the gate
+  and does not check the prefix before it (`APR-16`).
 - `I1`: Reconstruction replay MUST NOT invoke the model provider or the tool executor. Recorded
   completions and receipts are served from the log.
 - `I3`: A host-executed tool intent recorded without a receipt is re-driven on recovery under the
@@ -787,16 +787,17 @@ concerns host-executed tools and applies to both classes.
 - `EXE-22`: Model cut rule, outside legacy recovery (`EXE-30`): if the trailing effect is a
   `MODEL_CALL` with no correlated `OUTPUT` and the re-issued `input_hash` matches, recovery MUST
   invoke the provider once and append the `OUTPUT` after the existing `MODEL_CALL`, carrying that
-  call's ID. A hash mismatch is
-  divergence: the provider is not called and no `OUTPUT` is appended (the failed run's
-  `EVENT_ERROR`, `EXE-23`, still applies). A non-trailing `MODEL_CALL` without `OUTPUT` MUST NOT
-  reach the provider: the re-issued call returns an error to the harness, which is not
-  divergence. The execution fails only if the harness does not handle that error; over
+  call's ID. A hash mismatch is divergence: the provider is not called and no `OUTPUT` is appended
+  (the failed run's `EVENT_ERROR`, `EXE-23`, still applies). A non-trailing `MODEL_CALL` without
+  `OUTPUT` MUST NOT reach the provider: the re-issued call returns an error to the harness, which is
+  not divergence. The execution fails only if the harness does not handle that error; over
   `Harness.Connect` it always fails (`EXE-33`).
-  A failed re-drive of a markerless pre-v11 call MUST NOT be followed immediately by direct output:
-  later replay would interpret that ID-less output as the old call's positional completion. The
-  reference host returns sticky divergence before appending it. The harness MAY instead issue a new
-  model call, whose `BY_ID` marker makes its later result unambiguous.
+  When recovery returns an error for a markerless pre-v11 call without a completion, whether because
+  legacy recovery refuses its re-drive (`EXE-30`) or a modern recovery's re-drive fails, the call
+  MUST NOT be followed immediately by direct output: later replay would interpret that ID-less
+  output as the old call's positional completion. The reference host returns sticky divergence
+  before appending it. The harness MAY instead issue a new model call, whose `BY_ID` marker makes
+  its later result unambiguous.
 - `EXE-23`: Recovery that fails after the harness has started running appends a best-effort
   `EVENT_ERROR`; recovery that succeeds appends `EVENT_END`. Failures raised before the harness
   runs (a chain mismatch `CHAIN-12`, invalid log, incomplete invocation `EXE-24`, harness identity
@@ -857,9 +858,12 @@ invokes no harness and stays a no-op without one.
     call is accepted without comparison while recorded effects remain and journaled after they
     are exhausted.
   - A trailing `MODEL_CALL` without `OUTPUT` is not re-driven (`EXE-22` does not apply): the
-    re-issued call returns an error to the harness and the provider is not called. If the run
-    then fails (over `Harness.Connect` it always does, `EXE-33`), its `ERROR` completes the
-    legacy execution (`EXE-29`).
+    re-issued call returns an error to the harness and the provider is not called. If the harness
+    handles that error, direct output immediately afterwards MUST be refused as sticky divergence
+    before append because replay would interpret it as the old call's positional completion. The
+    harness MAY instead issue a fresh model call, whose `BY_ID` marker makes a later result
+    unambiguous. If the run fails (over `Harness.Connect` it always does, `EXE-33`), its `ERROR`
+    completes the legacy execution (`EXE-29`).
   - A `REQUIRES_APPROVAL` tool call that passes `APR-1` is refused (`ErrInvalidApprovalCall`)
     before any append; `APR-2` does not apply.
   - Records it appends carry no `execution_id` (`EXE-4`).

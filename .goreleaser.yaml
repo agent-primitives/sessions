@@ -97,6 +97,12 @@ kos:
     # KO_DOCKER_REPO, which is how v0.1.1 published agentsessionsd-<hash> and left the documented
     # name a 404.
     bare: true
+    # Only `--snapshot` reads local_domain: it names the image ko loads into the local Docker daemon
+    # instead of pushing. goreleaser loads every kos entry at once, and with bare each would take
+    # the same default name, goreleaser.ko.local, so all of them tag goreleaser.ko.local:<tag>
+    # concurrently, which the daemon can refuse (AlreadyExists). A name per entry keeps them apart.
+    # A release ignores it and pushes to repositories above.
+    local_domain: goreleaser.ko.local/agentsessionsd
     platforms: [linux/amd64, linux/arm64]
     tags:
       # v-prefixed to match the git tag and the release archives, so one string identifies a
@@ -123,6 +129,8 @@ kos:
     repositories:
       - ghcr.io/agent-primitives/sessions/harnessnode
     bare: true
+    # Snapshot only, one per entry: see agentsessionsd.
+    local_domain: goreleaser.ko.local/harnessnode
     platforms: [linux/amd64, linux/arm64]
     tags:
       - "{{ .Tag }}"
@@ -144,6 +152,8 @@ kos:
     repositories:
       - ghcr.io/agent-primitives/sessions/claudecode-harnessnode
     bare: true
+    # Snapshot only, one per entry: see agentsessionsd.
+    local_domain: goreleaser.ko.local/claudecode-harnessnode
     platforms: [linux/amd64, linux/arm64]
     tags:
       - "{{ .Tag }}"

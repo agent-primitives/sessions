@@ -71,7 +71,8 @@ jobs:
           echo "${tags}" | tee -a "$GITHUB_ENV"
 
       # --snapshot builds every binary and archive for linux and darwin on amd64 and arm64, and has ko
-      # load the images into the runner's Docker daemon (goreleaser.ko.local) instead of pushing.
+      # load the images into the runner's Docker daemon instead of pushing, each under its kos entry's
+      # local_domain (goreleaser.ko.local/<id>).
       # SBOMs are skipped: they need syft, which only the release job installs.
       - name: snapshot build (no publish)
         uses: goreleaser/goreleaser-action@v7
@@ -82,8 +83,8 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
 
       # Images are checked by kos id in dist/artifacts.json, where goreleaser records each image ko
-      # loaded. Counting daemon rows does not work: every kos entry is bare, so they share the
-      # goreleaser.ko.local repository, and ko tags each image by digest and by every configured tag.
+      # loaded. Counting daemon rows does not work: ko tags each image by digest and by every
+      # configured tag.
       - name: every archive and image was built
         run: |
           for os in linux darwin; do

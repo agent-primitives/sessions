@@ -1038,6 +1038,46 @@ func TestMemorySuspendDoesNotPublishCaptureAfterPeerTurnStarts(t *testing.T) {
 	}
 }
 
+// Hosts have independent operation guards. While one host's actor is suspending, a second host
+// sees it as busy and writes nothing. That refusal must not advance the journal fence and strand the
+// first host's otherwise valid capture before it can record SUSPEND.
+func TestMemorySuspendBusyPeerDoesNotInvalidateCapture(t *testing.T) {
+	ctl := newSuspendControl()
+	host, _ := newSuspendPlacer(t, ctl, true)
+	peerHost, _ := newSuspendPlacer(t, ctl, true)
+	store := newSuspendStore(t)
+	log, peerLog := store.Session("session"), store.Session("session")
+	execSuspendTurn(t, host, log, "session", "first")
+	actorRef := substrate.ActorRef{Atespace: "space", Name: "session"}
+	actor := ctl.actors[actorRef]
+	ctl.calls = nil
+
+	var peerRef api.SnapshotRef
+	var peerErr error
+	ctl.beforeSuspend = func() {
+		actor.status = substrate.StatusTransitioning
+		peerRef, peerErr = peerHost.Suspend(t.Context(), peerLog, "session")
+		actor.status = substrate.StatusRunning
+	}
+
+	ref, err := host.Suspend(t.Context(), log, "session")
+	if err != nil {
+		t.Fatalf("first Suspend = %v, want successful publication after peer busy refusal", err)
+	}
+	if peerRef != (api.SnapshotRef{}) || !errors.Is(peerErr, substrate.ErrActorBusy) ||
+		!errors.Is(peerErr, api.ErrComputeBusy) {
+		t.Fatalf("peer Suspend = %+v, %v, want only a retryable busy refusal", peerRef, peerErr)
+	}
+	assertSuspendRef(t, log, ref)
+	if actor.status != substrate.StatusSuspended || actor.captures != 1 ||
+		!reflect.DeepEqual(ctl.calls, []string{"suspend:session"}) {
+		t.Fatalf("published capture actor=%+v calls=%v, want one completed suspend", actor, ctl.calls)
+	}
+	if err := host.Resume(t.Context(), log, "session"); err != nil {
+		t.Fatalf("Resume after published capture = %v, want retained memory state", err)
+	}
+}
+
 type tamperedSuspendLog struct{ eventlog.Store }
 
 func (l tamperedSuspendLog) Read(from int64) ([]eventlog.Record, error) {

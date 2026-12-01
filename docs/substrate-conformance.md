@@ -1317,8 +1317,10 @@ taken on the envoy router (at `362637f9` and `fc0e3586`).
   of: while an `Exec` or `Resume` of the session runs, it is refused with `ErrSessionBusy`
   (ABORTED), and once the turn has returned its stream is closed. A stateful `Fork` likewise refuses
   a running or durably incomplete turn before it checkpoints instead of closing that stream.
-  A memory-tier Suspend fences and revalidates the exact head before `SuspendActor`, then appends at
-  that head, so a peer writer cannot be included after the checkpoint decision.
+  A memory-tier Suspend revalidates the exact head before `SuspendActor`, then takes its publication
+  fence and appends at that head after capture. A peer writer cannot be included after the
+  checkpoint decision, while a peer that only observes the actor busy cannot invalidate the
+  successful capture with an unused fence.
   `TestSuspendUnderAnIdleHarnessStream` checks the Suspend half on a live cluster. Both cover turns
   any Placer of this process's `placement.Registry` drives; a turn driven outside this Registry is
   fenced by the log, but its stream stays open until it next touches the log and can still stall a

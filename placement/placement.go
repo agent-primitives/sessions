@@ -964,8 +964,8 @@ func (p *Placer) Suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	return p.suspend(ctx, log, sessionUID, nil)
 }
 
-// suspend runs with the shared session guard already held. A nil cursor preserves public
-// Suspend's fresh-fence behavior; automatic parks supply the invocation fence and captured head.
+// suspend runs with the shared session guard already held. A nil cursor gives public Suspend a
+// fresh publication fence after capture; automatic parks supply the invocation fence and head.
 type suspendCursor struct {
 	head, fence int64
 	observer    controller.Observer
@@ -1015,13 +1015,8 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	if cursor != nil {
 		fence = cursor.fence
 	} else if memoryCheckpoint {
-		// Bind the irreversible capture to the exact journal state validated above. A peer writer
-		// that moves the head after this fence makes the later SUSPEND CAS fail instead of widening
-		// the accepted checkpoint boundary over its incomplete turn.
-		fence, err = log.NewFence()
-		if err != nil {
-			return api.SnapshotRef{}, err
-		}
+		// Revalidate immediately before capture. Publication still uses a CAS on this head, so a peer
+		// writer cannot widen the accepted checkpoint boundary over its incomplete turn.
 		current, err := log.Read(1)
 		if err != nil {
 			return api.SnapshotRef{}, fmt.Errorf("placement: reread session journal: %w", err)
@@ -1050,6 +1045,21 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 			err = callerContextError(ctx, err)
 		}
 		return api.SnapshotRef{}, err
+	}
+	if cursor == nil && memoryCheckpoint {
+		// Fence only after capture. A peer that observes the actor transitioning can return busy
+		// without invalidating this successful capture merely by minting a newer, unused fence.
+		fence, err = log.NewFence()
+		if err != nil {
+			return api.SnapshotRef{}, err
+		}
+		currentHead, err := log.Head()
+		if err != nil {
+			return api.SnapshotRef{}, fmt.Errorf("placement: read session head after snapshot: %w", err)
+		}
+		if currentHead != head {
+			return api.SnapshotRef{}, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend captured compute", eventlog.ErrConflict, head, currentHead)
+		}
 	}
 	_, appendFinished := observability.BeginDebug(ctx, p.logger, "placement", "append_suspend_event", "session_uid", sessionUID)
 	lc := api.Lifecycle{Kind: api.LifecycleSuspend, Snapshot: &ref}

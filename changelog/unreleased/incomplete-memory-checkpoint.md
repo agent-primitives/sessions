@@ -9,5 +9,6 @@ category: Fixed
 - Memory-tier Suspend fences before capture and commits `SUSPEND` only at the journal head it
   validated, refusing peer movement instead of accepting it under the captured RAM.
 - Memory-capable Suspend now describes the harness before fencing or snapshotting to apply the
-  memory-tier rule. Custom memory Runtime implementations must quarantine captures the journal did
-  not record by refusing a mismatched `RecordedCheckpoint`.
+  memory-tier rule. Custom memory Runtime implementations serving `REQUIRES_MEMORY_SNAPSHOT`
+  harnesses must quarantine captures the journal did not record by refusing a mismatched
+  `RecordedCheckpoint`.

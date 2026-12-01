@@ -994,7 +994,8 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	if cursor != nil && head != cursor.head {
 		return api.SnapshotRef{}, fmt.Errorf("%w: session head changed from seq %d to %d while approval handoff was being prepared", eventlog.ErrConflict, cursor.head, head)
 	}
-	// Stateless snapshots carry no process memory, so replaying an incomplete turn is safe. A
+	// Stateless recovery reconstructs the required harness state from the journal, so replaying an
+	// incomplete turn is safe regardless of whether the runtime retained process memory. A
 	// memory-capable backend can host either tier, so read its descriptor before applying the
 	// memory-only checkpoint rule. Backends without memory snapshots keep Suspend's no-admission path.
 	memoryCheckpoint := false

@@ -19,10 +19,12 @@ category: Compatibility
 - Fork failures wrapping `controller.ErrInvalidExecutionLog` or `controller.ErrReplayDiverged` now
   return `FAILED_PRECONDITION` instead of `INTERNAL`. Suspend failures wrapping
   `eventlog.ErrTampered` now return `DATA_LOSS` instead of `INTERNAL`.
-- A custom memory `api.Runtime` whose compute can retain captures must compare its held capture with
-  `SessionSpec.RecordedCheckpoint`, `Incarnation.RecordedCheckpoint`, or the ref passed to
-  `Restore`, and return `api.ErrMemoryStateLost` before attaching, resuming, or recapturing when
-  they differ.
+- A custom memory `api.Runtime` serving `REQUIRES_MEMORY_SNAPSHOT` harnesses whose compute can
+  retain captures must compare its held capture with `SessionSpec.RecordedCheckpoint`,
+  `Incarnation.RecordedCheckpoint`, or the ref passed to `Restore`, and return
+  `api.ErrMemoryStateLost` before attaching, resuming, or recapturing when they differ. This
+  quarantine obligation does not apply to `STATELESS_REPLAY` checkpoints, whose required harness
+  state recovery reconstructs from the journal.
   Upgrade every such Runtime before, or atomically with, Sessions hosts built with this change. On
   rollback, roll back Sessions hosts first; do not restore a non-enforcing Runtime while an
   unrecorded capture may remain.

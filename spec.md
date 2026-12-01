@@ -1421,8 +1421,8 @@ records only.
   after RAM is captured. `compute_state` becomes `COMPUTE_COLD`.
 - Before a `REQUIRES_MEMORY_SNAPSHOT` Suspend, the host applies the incomplete-turn check in
   `OPS-3`. A refusal takes no snapshot and appends no lifecycle record. A `STATELESS_REPLAY`
-  Suspend remains allowed because its snapshot carries no process memory and recovery reconstructs
-  from the journal.
+  Suspend remains allowed because recovery reconstructs the required harness state from the journal,
+  regardless of whether the runtime retained process memory in its checkpoint.
 - `OPS-18`: `Suspend` routes to the stored harness, except that an owned unreceipted approval routes
   to its recorded harness (`OPS-8`).
 - Except for an `OPS-3` incomplete-turn refusal, the reference host accepts `Suspend` on a session
@@ -1865,13 +1865,15 @@ The reference host takes it as `placement.Backend` in
   session, as `RT-5` reads it), or none. `Create` gets a reader for it in
   `SessionSpec.RecordedCheckpoint`, `Snapshot` gets it in `Incarnation.RecordedCheckpoint` (from
   `Suspend` and a stateful fork's capture of the parent), and `Restore` gets it as its ref. A
-  backend whose compute can hold a snapshot the journal never recorded MUST refuse, with
-  `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) and before it resumes, attaches to or suspends
-  anything, compute that holds another one; `runtime/substrate` does for a
-  `REQUIRES_MEMORY_SNAPSHOT` harness (§13.4). A backend MAY also refuse that way, from `Create` or
-  `Restore`, compute its resume reports holding another one; that compute is left running and not
-  handed out, and the host records nothing. From a stateful `Fork` it MAY refuse a clone its resume
-  reports holding a capture of its own, since the child records none; that refusal is
+  backend serving a `REQUIRES_MEMORY_SNAPSHOT` harness whose compute can hold a snapshot the journal
+  never recorded MUST refuse, with `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) and before it
+  resumes, attaches to or suspends anything, compute that holds another one;
+  `runtime/substrate` does (§13.4). This obligation does not apply to a `STATELESS_REPLAY`
+  checkpoint, whose required harness state recovery reconstructs from the journal (`EXE-7`). A
+  backend MAY also refuse that way, from `Create` or `Restore`, compute its resume reports holding
+  another one; that compute is left running and not handed out, and the host records nothing. From a
+  stateful `Fork` it MAY refuse a clone its resume reports holding a capture of its own, since the
+  child records none; that refusal is
   `api.ErrComputeBusy` (`ABORTED`), not `api.ErrMemoryStateLost`, since the parent keeps its
   snapshot and a retry clones a new child. A clone the backend cannot show holds none (its client
   does not report it) is refused with `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) instead,

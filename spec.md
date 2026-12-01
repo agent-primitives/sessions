@@ -859,13 +859,15 @@ invokes no harness and stays a no-op without one.
   - Recorded `USAGE` is not an effect. Served completions carry no usage, and a harness `Usage`
     call is accepted without comparison while recorded effects remain and journaled after they
     are exhausted.
-  - A trailing `MODEL_CALL` without `OUTPUT` is not re-driven (`EXE-22` does not apply): the
-    re-issued call returns an error to the harness and the provider is not called. If the harness
-    handles that error, direct output immediately afterwards MUST be refused as sticky divergence
-    before append because replay would interpret it as the old call's positional completion. The
-    harness MAY instead issue a fresh model call, whose `BY_ID` marker makes a later result
-    unambiguous. If the run fails (over `Harness.Connect` it always does, `EXE-33`), its `ERROR`
-    completes the legacy execution (`EXE-29`).
+  - A trailing `MODEL_CALL` without `OUTPUT` is not re-driven (`EXE-22` does not apply), whether it
+    is markerless or `BY_ID`: the re-issued call returns an error to the harness and the provider is
+    not called. If the call is markerless and the harness handles that error, direct output
+    immediately afterwards MUST be refused as sticky divergence before append because replay would
+    interpret it as the old call's positional completion. This refusal does not apply after a
+    `BY_ID` call because replay never consumes an ID-less direct output as its result. The harness
+    MAY instead issue a fresh model call, whose `BY_ID` marker makes a later result unambiguous. If
+    the run fails (over `Harness.Connect` it always does, `EXE-33`), its `ERROR` completes the legacy
+    execution (`EXE-29`).
   - A `REQUIRES_APPROVAL` tool call that passes `APR-1` is refused (`ErrInvalidApprovalCall`)
     before any append; `APR-2` does not apply.
   - Records it appends carry no `execution_id` (`EXE-4`).
@@ -2489,7 +2491,10 @@ The reference implementation protects the integrity of the record, not access to
     unchanged hashes. Stop every older host and embedded client sharing the journal before the first
     version 11 open, and back up the database and WAL. An older binary refuses v11 on open; one that
     already has the journal open drops the new hash-bound fields and fails verification on a session
-    that carries them. There is no downgrade; restore the backup to roll back.
+    that carries them. The stamp does not protect remote API readers: upgrade remote verification
+    and export clients before they audit or export new-format records. An older `agentctl --server`
+    drops the fields with its old protos, so `verify` falsely reports a `content_hash` mismatch and
+    `replay --json` silently omits them. There is no downgrade; restore the backup to roll back.
   - Version 9 extends `approval_executions` with an execution outcome and rebuilds the shared
     execution/approval projection from the journal. Events, canonical bytes, hashes and fences
     do not change. An undecodable session reports RUNNING without an approval reference; SQL

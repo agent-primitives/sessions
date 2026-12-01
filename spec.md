@@ -1416,9 +1416,10 @@ records only.
 
 - `OPS-17`: `Suspend` MUST call the runtime's `Snapshot(EXTERNAL)`, then append
   `LIFECYCLE_SUSPEND` carrying the returned `SnapshotRef`. It takes no caller cursor. For a memory
-  checkpoint the host mints the fence before Snapshot, revalidates the journal, and appends with a
-  compare-and-swap on that exact head; a peer writer cannot widen the accepted checkpoint boundary
-  after RAM is captured. `compute_state` becomes `COMPUTE_COLD`.
+  checkpoint the host revalidates the journal before Snapshot, mints a fresh publication fence after
+  Snapshot, and appends with a compare-and-swap on that exact head; a peer writer cannot widen the
+  accepted checkpoint boundary after RAM is captured, and a peer that writes nothing cannot
+  invalidate the capture with an unused fence. `compute_state` becomes `COMPUTE_COLD`.
 - Before a `REQUIRES_MEMORY_SNAPSHOT` Suspend, the host applies the incomplete-turn check in
   `OPS-3`. A refusal takes no snapshot and appends no lifecycle record. A `STATELESS_REPLAY`
   Suspend remains allowed because recovery reconstructs the required harness state from the journal,

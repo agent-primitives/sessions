@@ -10,4 +10,6 @@ category: Compatibility
   remains supported. The stamp does not protect remote API clients: upgrade remote verification and
   export clients to this release before they audit or export records written in the new format. An
   older `agentctl --server` drops the new fields with its old protos, so `verify` falsely reports a
-  `content_hash` mismatch and `replay --json` silently omits the fields.
+  `content_hash` mismatch and `replay --json` silently omits the fields. Offline audits must use this
+  release's `hack/verify_chain.py`; rebuild any cached `--descriptor` from this release's protos
+  before auditing v11 records, or intact records can be reported as `TAMPERED`.

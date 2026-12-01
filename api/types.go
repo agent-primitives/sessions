@@ -131,8 +131,9 @@ type Event struct {
 	Err            *Error
 	ExecutionStart *ExecutionStart
 	Parked         *ApprovalRef `json:",omitempty"` // transport only, excluded from durable history
-	// ModelCallID is present only when this OUTPUT is a provider result. Nil identifies direct
-	// harness output; a non-nil empty value is malformed correlation evidence.
+	// ModelCallID, when present, identifies the ID-correlated MODEL_CALL answered by this OUTPUT.
+	// For ID-correlated calls, nil identifies direct harness output; legacy positional provider
+	// outputs also leave it nil. A non-nil empty value is malformed correlation evidence.
 	ModelCallID *string
 
 	Actor IdentityRef // emitter principal -> provenance on every action

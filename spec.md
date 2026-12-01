@@ -2494,7 +2494,10 @@ The reference implementation protects the integrity of the record, not access to
     that carries them. The stamp does not protect remote API readers: upgrade remote verification
     and export clients before they audit or export new-format records. An older `agentctl --server`
     drops the fields with its old protos, so `verify` falsely reports a `content_hash` mismatch and
-    `replay --json` silently omits them. There is no downgrade; restore the backup to roll back.
+    `replay --json` silently omits them. Offline audits must use this release's
+    `hack/verify_chain.py`; rebuild any cached `--descriptor` from this release's protos before
+    auditing v11 records, or intact records can be reported as `TAMPERED`. There is no downgrade;
+    restore the backup to roll back.
   - Version 9 extends `approval_executions` with an execution outcome and rebuilds the shared
     execution/approval projection from the journal. Events, canonical bytes, hashes and fences
     do not change. An undecodable session reports RUNNING without an approval reference; SQL

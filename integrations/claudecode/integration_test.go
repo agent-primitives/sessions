@@ -113,6 +113,80 @@ func TestReconstructionReplayRefusedBeforeClaudeStarts(t *testing.T) {
 	}
 }
 
+// TestFailedTurnOutputRecovers: a turn that fails on an error result journals Claude Code's error
+// text as OUTPUT before its ERROR. Replay re-runs only finished turns (END), so it skips this one
+// and starts nothing. The path that re-runs the turn against its recorded effects is Resume: on a
+// harness without the turn in memory, the re-run's OUTPUT matches the recorded one with no
+// divergence and the turn ends with the same failure.
+func TestFailedTurnOutputRecovers(t *testing.T) {
+	t.Parallel()
+	const (
+		model  = "claude-test-model-1"
+		text   = "API Error: Request rejected (429) · rate limit exceeded"
+		failed = "harnesswire: remote harness ended FAILED: claudecode: claude reported an error result (subtype success)"
+	)
+	sc := scenario{Lines: []string{initLine,
+		`{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"terminal_reason":"api_error","result":"` + text + `","session_id":"{{SESSION_ID}}","usage":{"input_tokens":3,"output_tokens":0}}`}}
+	log := eventlog.New()
+	store := eventlog.AsStore(log)
+	newController := func() *controller.Controller {
+		c, err := controller.New(store, nil,
+			controller.WithSessionUID("uid"),
+			controller.WithModelPolicy(api.ModelPolicy{Default: model, Allowed: []string{model}}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	live := newTestHarness(t, Config{})
+	setScenario(t, live, sc)
+	err := newController().Exec(t.Context(), serveWire(t, live), []api.Message{*api.TextMessage("user", "go")}, log.Head())
+	if err == nil {
+		t.Fatal("failed turn returned nil")
+	}
+	recs := log.Read(1)
+	if got, want := kinds(recs), []api.EventKind{
+		api.EventExecutionStart, api.EventInput, api.EventUsage, api.EventOutput, api.EventError,
+	}; !slices.Equal(got, want) {
+		t.Fatalf("kinds = %v, want %v", got, want)
+	}
+	if out := recs[3].Event.Message.Text(); out != text {
+		t.Fatalf("OUTPUT = %q, want %q", out, text)
+	}
+	if desc := recs[4].Event.Err.Description; desc != failed {
+		t.Fatalf("ERROR = %q, want %q", desc, failed)
+	}
+
+	fresh := newTestHarness(t, Config{})
+	setScenario(t, fresh, sc)
+	remote := serveWire(t, fresh)
+	c := newController()
+	if outputs, err := c.Replay(t.Context(), remote); err != nil || len(outputs) != 0 {
+		t.Fatalf("Replay = %q, %v; want no outputs and no error", outputs, err)
+	}
+	if got := starts(t, fresh); len(got) != 0 {
+		t.Fatalf("Replay started %d Claude processes", len(got))
+	}
+
+	resumed, err := c.Resume(t.Context(), remote)
+	if !resumed || err == nil || err.Error() != failed {
+		t.Fatalf("Resume = %v, %v; want true, %q", resumed, err, failed)
+	}
+	// Recovery served the recorded USAGE and OUTPUT and journaled only the failure.
+	after := log.Read(recs[len(recs)-1].Seq + 1)
+	if len(after) != 1 || after[0].Event.Kind != api.EventError || after[0].Event.Err.Description != failed {
+		t.Fatalf("records after Resume = %+v, want one ERROR %q", after, failed)
+	}
+	if got := starts(t, fresh); len(got) != 1 {
+		t.Fatalf("Resume started %d Claude processes, want 1", len(got))
+	}
+	if err := store.Verify(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // wireController serves h over gRPC and returns a controller-backed exec for session "uid": each
 // call sets the fake's scenario to fixture and runs one Exec through Harness.Connect. model is the
 // policy's only model.

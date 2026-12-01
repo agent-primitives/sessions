@@ -516,6 +516,7 @@ func TestFailedTurns(t *testing.T) {
 		name        string
 		sc          scenario
 		want        string
+		wantOutputs []string
 		wantUsage   []api.Usage
 		wantReports int
 	}{
@@ -529,6 +530,21 @@ func TestFailedTurns(t *testing.T) {
 			name: "error flag with success subtype",
 			sc: scenario{Lines: []string{initLine,
 				`{"type":"result","subtype":"success","is_error":true,"result":"API Error: 500","session_id":"{{SESSION_ID}}"}`}},
+			want:        "claudecode: claude reported an error result (subtype success)",
+			wantOutputs: []string{"API Error: 500"},
+		},
+		{
+			// A model call the gateway refused, as Claude Code 2.1.311 reports it.
+			name: "gateway refusal",
+			sc: scenario{Lines: []string{initLine,
+				`{"type":"result","subtype":"success","is_error":true,"api_error_status":403,"terminal_reason":"api_error","result":"Failed to authenticate. API Error: 403 {\"error\":\"denied by policy deny-model\"}","session_id":"{{SESSION_ID}}"}`}},
+			want:        "claudecode: claude reported an error result (subtype success)",
+			wantOutputs: []string{`Failed to authenticate. API Error: 403 {"error":"denied by policy deny-model"}`},
+		},
+		{
+			name: "error result with empty text",
+			sc: scenario{Lines: []string{initLine,
+				`{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"terminal_reason":"api_error","result":"","session_id":"{{SESSION_ID}}"}`}},
 			want: "claudecode: claude reported an error result (subtype success)",
 		},
 		{
@@ -681,8 +697,8 @@ func TestFailedTurns(t *testing.T) {
 			if err == nil || err.Error() != test.want {
 				t.Fatalf("Run = %v, want %q", err, test.want)
 			}
-			if len(sink.outputs) != 0 {
-				t.Fatalf("failed turn recorded output %q", sink.outputs)
+			if !slices.Equal(sink.outputs, test.wantOutputs) {
+				t.Fatalf("outputs = %q, want %q", sink.outputs, test.wantOutputs)
 			}
 			if !reflect.DeepEqual(sink.usages, test.wantUsage) {
 				t.Fatalf("usages = %+v, want %+v", sink.usages, test.wantUsage)
@@ -823,28 +839,42 @@ func TestMalformedToolResultLeavesToolPending(t *testing.T) {
 	}
 }
 
+// TestOutputChunked: a result text over 1 MiB is recorded in chunks, an error result's text too.
 func TestOutputChunked(t *testing.T) {
 	t.Parallel()
-	h := newTestHarness(t, Config{})
 	text := strings.Repeat("é", 1_300_000) // 2.6 MB; 1 MiB is not a rune boundary
-	setScenario(t, h, scenario{Lines: []string{
-		initLine,
-		fmt.Sprintf(`{"type":"result","subtype":"success","result":%q,"session_id":"{{SESSION_ID}}"}`, text),
-	}})
-	sink := &recordingSink{t: t}
-	if err := h.Run(context.Background(), startFor("uid", "e1", nil, "go"), sink); err != nil {
-		t.Fatal(err)
-	}
-	if len(sink.outputs) != 3 {
-		t.Fatalf("outputs = %d chunks, want 3", len(sink.outputs))
-	}
-	for i, c := range sink.outputs {
-		if len(c) > outputChunkBytes || !utf8.ValidString(c) {
-			t.Fatalf("chunk %d: %d bytes, valid UTF-8 %v", i, len(c), utf8.ValidString(c))
-		}
-	}
-	if strings.Join(sink.outputs, "") != text {
-		t.Fatal("chunks do not rejoin to the result")
+	for _, test := range []struct {
+		name    string
+		isError bool
+		wantErr string
+	}{
+		{name: "success"},
+		{name: "error result", isError: true, wantErr: "claudecode: claude reported an error result (subtype success)"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHarness(t, Config{})
+			setScenario(t, h, scenario{Lines: []string{
+				initLine,
+				fmt.Sprintf(`{"type":"result","subtype":"success","is_error":%t,"result":%q,"session_id":"{{SESSION_ID}}"}`, test.isError, text),
+			}})
+			sink := &recordingSink{t: t}
+			err := h.Run(context.Background(), startFor("uid", "e1", nil, "go"), sink)
+			if got := fmt.Sprint(err); (err != nil || test.wantErr != "") && got != test.wantErr {
+				t.Fatalf("Run = %v, want %q", err, test.wantErr)
+			}
+			if len(sink.outputs) != 3 {
+				t.Fatalf("outputs = %d chunks, want 3", len(sink.outputs))
+			}
+			for i, c := range sink.outputs {
+				if len(c) > outputChunkBytes || !utf8.ValidString(c) {
+					t.Fatalf("chunk %d: %d bytes, valid UTF-8 %v", i, len(c), utf8.ValidString(c))
+				}
+			}
+			if strings.Join(sink.outputs, "") != text {
+				t.Fatal("chunks do not rejoin to the result")
+			}
+		})
 	}
 }
 
@@ -1061,18 +1091,23 @@ func TestStderrNeverSurfaces(t *testing.T) {
 func TestSinkErrorsFailTheTurn(t *testing.T) {
 	t.Parallel()
 	refused := errors.New("refused")
+	toolTurn := scenario{Fixture: "tool_turn.jsonl"}
+	errorResult := scenario{Lines: []string{initLine,
+		`{"type":"result","subtype":"success","is_error":true,"result":"API Error: 500","session_id":"{{SESSION_ID}}"}`}}
 	for _, test := range []struct {
 		name string
+		sc   scenario
 		sink *recordingSink
 		want string
 	}{
-		{name: "report", sink: &recordingSink{reportErr: refused}, want: "claudecode: record tool result: refused"},
-		{name: "output", sink: &recordingSink{outputErr: refused}, want: "claudecode: record output: refused"},
+		{name: "report", sc: toolTurn, sink: &recordingSink{reportErr: refused}, want: "claudecode: record tool result: refused"},
+		{name: "output", sc: toolTurn, sink: &recordingSink{outputErr: refused}, want: "claudecode: record output: refused"},
+		{name: "error result output", sc: errorResult, sink: &recordingSink{outputErr: refused}, want: "claudecode: record output: refused"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			h := newTestHarness(t, Config{})
-			setScenario(t, h, scenario{Fixture: "tool_turn.jsonl"})
+			setScenario(t, h, test.sc)
 			test.sink.t = t
 			err := h.Run(context.Background(), startFor("uid", "e1", nil, "go"), test.sink)
 			if err == nil || err.Error() != test.want {

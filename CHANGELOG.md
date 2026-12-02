@@ -9,6 +9,233 @@ Entries for the next release are fragments under [changelog/unreleased](changelo
 one file per pull request, which a release assembles into a section here. See
 [changelog/README.md](changelog/README.md).
 
+## v0.5.0 - 2026-12-02
+
+### Compatibility
+
+v0.5.0 migrates the SQLite journal to schema v11 in two one-way steps, v10 (allocation resource and
+borrower rows) and v11 (model-result correlation fields), and changes the `runtime/substrate` Go
+API. A v0.4.0 host cannot open a migrated journal, and rollback means restoring a backup. To
+upgrade from v0.4.0:
+
+1. Stop every v0.4.0 process that shares a journal, embedded `agentctl` included, and back up the
+   database and WAL before v0.5.0 opens it.
+2. Upgrade remote verification and export clients, and rebuild any cached `--descriptor`, before
+   they audit or export records written by v0.5.0; older ones report intact records as
+   `TAMPERED`. Use this release's `hack/verify_chain.py` for offline audits.
+3. Upgrade remote harness servers before the hosts that reconstruct over `Harness.Connect`, and
+   declare `MEDIATED` or `UNMEDIATED` in new harnesses' descriptors.
+4. Custom `runtime/substrate` clients must update `ControlClient.CreateActor`,
+   `SnapshotCloner.TagActor` and, with `WithEgressPolicy`, `EgressPolicyClient`, as the entries
+   below describe. Move scripts that parse `agentctl exec`, `replay` or `fork` output to `--json`.
+
+The entries below list each change.
+
+- `integrations/claudecode` declares harness version `2`, since it now reads `Start.Config`.
+  Across an upgrade or rollback of the harness node, a `Resume` of an unfinished execution and a
+  `Controller.Replay` of a finished one fail with `ErrHarnessVersionMismatch` (for a finished one,
+  instead of `ErrReconstructionUnsupported`); `Sessions.Replay` still streams the records, and new
+  turns are unaffected. Older harness nodes, and nodes without a turn allowlist, ignore `env` and
+  run the turn with their own environment.
+- SQLite schema v10 adds allocation resource and borrower rows and is one-way. Stop every writer and
+  back up the database and WAL before the first open; see
+  [spec §18](spec.md#18-versioning-and-compatibility).
+- Custom `runtime/substrate` clients must change: `ControlClient.CreateActor` returns the created
+  actor's `substrate.ActorInfo` and `SnapshotCloner.TagActor` returns a `substrate.TagInfo`, each
+  with the UID the server assigned. If `CreateActor` returns an empty UID, a call that
+  succeeds is still recorded by session handle, as before, and one that fails after creating the
+  actor stays unconfirmed. A fork needs `TagActor` to return the tag's UID; otherwise the child's
+  attempt stays unconfirmed.
+- A journal records resource plans only if it also implements `BeginPlannedAllocation` and, for
+  fork children, `BeginUnpublishedAllocation`. A journal with only the documented
+  `BeginAllocation(ctx, backend, operation)` keeps recording attempts as before, and its fork
+  children fork untracked.
+- `runtime/substrate`: with `WithEgressPolicy` (or `-substrate-egress-policy-file`), the backend now
+  converges each actor's stored egress policy on the configured one before every resume it issues on
+  a `SUSPENDED` actor, instead of creating one only when the actor has none. A changed policy
+  reaches existing sessions the next time the backend resumes them, enforced within Substrate's
+  policy caches (a Substrate router wake does not converge). A policy edited in Substrate by
+  anyone else is overwritten then, and a function that returns no policy clears a stored one to an
+  empty rule set (deny-all) rather than leaving it. Without the option nothing changes. See
+  [Actor egress policy](docs/substrate-conformance.md#actor-egress-policy).
+- `runtime/substrate`: a custom `EgressPolicyClient` used with `WithEgressPolicy` must now implement
+  `GetActorEgressPolicy` and `UpdateActorEgressPolicy` as well as `CreateActorEgressPolicy`: every
+  resume of an existing actor reads its policy, even when the function returns none, and a change is
+  written with an update preconditioned on the UID and version read. The `WithEgressPolicy` function
+  may run more than once per call (a check before an actor is created, then once per attempt to
+  converge), after the read, and must return the current policy each time. A `ControlClient` that
+  does not implement `EgressPolicyClient` is now refused (`ErrEgressPolicyUnsupported`) on every
+  resume of an existing actor and every `SyncEgressPolicy`, even when the function returns no
+  policy; before, a function that returned none needed no egress calls.
+- `runtime/substrate`: with `WithEgressPolicy`, a memory-tier `Fork` whose new clone already holds
+  an egress policy when the backend creates the child's now fails with `ErrActorBusy` (`ABORTED`,
+  retryable) and writes nothing, instead of keeping that policy. The clone is torn down if it is
+  still the fork's; an actor that replaced it is left as it is. The configured policy is
+  authoritative only while the backend is the only writer of egress policies in its atespace.
+- `runtime/substrate`: with `WithEgressPolicy` and an `EgressPolicyClient`, Create and a memory-tier
+  Fork whose function returns no policy now store an empty rule set on the new actor
+  (`CreateActorEgressPolicy`), where they made no egress call before. Substrate v1.0.0 enforces it
+  as no policy (deny-all) and deletes it with the actor; it shows in Substrate's CLI and in the
+  egress gateway's 403 log line. A failure of that create now fails the call: Create leaves the
+  actor `SUSPENDED` and a retry resumes it, and Fork discards the child's clone.
+- `runtime/substrate`: rolling back to a release before this change keeps the empty policies it
+  stored, and those releases treat any existing policy as installed, so such an actor stays
+  deny-all even after the function returns rules, until its policy is deleted in Substrate. This
+  fails closed. A policy cleared to an empty rule set by a resume or Sync has the same effect after
+  a rollback.
+- The human output of `agentctl exec`, `replay` and `fork` is for people and will change in a later
+  release. Scripts that parse it should move to `--json`; `exec` now supports it.
+- `Harness.Connect` now fails an execution for four wire shapes the host previously accepted: clean
+  closure without `EVENT_END`; harness-sent `EVENT_INPUT`, `EVENT_LIFECYCLE`, `EVENT_ERROR`, or an
+  unspecified/unknown kind; any frame after `EVENT_END`; and a harness-owned non-OK final RPC status
+  after `EVENT_END{COMPLETED}` while the caller remains live. Caller cancellation or deadline during
+  the bounded post-END telemetry flush does not replace a completed harness result (`WIRE-12`).
+- A new `Exec` whose Connect preparation fails with `UNAVAILABLE` or `DEADLINE_EXCEEDED` while the
+  caller remains live now returns `UNAVAILABLE` with `agentsessions/HARNESS_UNAVAILABLE` and fixed
+  host text. Before this change it returned `INTERNAL` with the raw Connect diagnostic.
+- SQLite schema v11 is a stamp-only, one-way migration for hash-bound model-result correlation
+  fields. Stop every older writer and embedded client and back up the database and WAL before the
+  first v11 open; rollback requires restoring that backup. Existing records keep positional model
+  result behavior and unchanged hashes. After recovery refuses an old positional call or its
+  re-drive fails, immediate direct fallback output is refused as ambiguous; a fresh model-call retry
+  remains supported. The stamp does not protect remote API clients: upgrade remote verification and
+  export clients to this release before they audit or export records written in the new format. An
+  older `agentctl --server` drops the new fields with its old protos, so `verify` falsely reports a
+  `content_hash` mismatch and `replay --json` silently omits the fields. Offline audits must use this
+  release's `hack/verify_chain.py`; rebuild any cached `--descriptor` from this release's protos
+  before auditing v11 records, or intact records can be reported as `TAMPERED`.
+- `HarnessDescriptor.harness_class` is additive. An omitted class retains the legacy mediated
+  behavior for in-process harnesses and upgraded remote servers; new harnesses should declare
+  `MEDIATED` or `UNMEDIATED`. Upgrade remote harness servers before hosts that reconstruct over
+  `Harness.Connect`: older servers remain usable for live turns and recovery but cannot reconstruct
+  for a new host. Reconstruction now calls `Describe` for identity-less legacy executions too.
+  Older hosts ignore the declaration and cannot enforce the refusal. Adding `HarnessClass` to the
+  Go `Descriptor` also requires downstream unkeyed struct literals to become keyed. `Describe` must
+  remain side-effect-free and is now also required for identity-less legacy reconstruction.
+
+### Added
+
+- Container image `ghcr.io/agent-primitives/sessions/claudecode-harnessnode`, for linux/amd64 and
+  linux/arm64: the `integrations/claudecode` harness node alone, at `/ko-app/harnessnode`, built
+  from the release's tagged commit and tagged with the root release tag. It does not include the
+  `claude` CLI; copy the binary into an image that has it. See
+  [integrations/claudecode](integrations/claudecode/README.md).
+- `integrations/claudecode`: a session can set environment variables for one turn through an `env`
+  object in `Start.Config`, for names the operator allowlists with `Config.TurnEnvAllowlist` or
+  `HARNESS_CLAUDE_TURN_ENV_ALLOWLIST` (exact names or `PREFIX*`). Off by default. Reserved names
+  such as `PATH`, `HOME`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_*`,
+  `NODE_OPTIONS`, `LD_*` and shell code-loading variables (`BASH_ENV`, `BASH_FUNC_*`, `PS4`,
+  `PROMPT_COMMAND`, `ZDOTDIR`) cannot be allowlisted or set, nor can a prefix covering one, such as
+  `ANTHROPIC_*` or `CLAUDE_CODE_*`. An invalid, non-UTF-8, reserved, unlisted or oversized `env`
+  fails the turn before `claude` starts. A refusal from a check on one name or its value names
+  the variable (except an over-long name); a refusal while reading `Start.Config` or `env` (a
+  number, boolean, array or object value included) or for a size limit names none; no refusal
+  holds a value. `Start.Config` is journaled, so it must not carry credentials; see the
+  [harness README](integrations/claudecode/README.md#per-turn-environment).
+- Placement records which Substrate actor and fork tag UIDs each Create, Restore and Fork created,
+  including when the call then fails. Nothing releases them yet: teardown, the cleanup reaper and
+  DeleteSession completion are unchanged.
+- The substrate `agentsessionsd` takes `-substrate-control-plane-id`, a name for the control plane
+  folded into the cleanup key, so journals that see more than one cluster under the same ate-api
+  name can tell their resources apart. Without it the key is unchanged.
+- `runtime/substrate`: `Backend.SyncEgressPolicy(ctx, sessionUID)` converges a session actor's
+  egress policy on the one `WithEgressPolicy` returns now, without resuming or suspending the actor,
+  so a changed policy reaches running compute without waiting for its next resume. Substrate applies
+  it within its policy caches (about 10 seconds for requests and new connections, 5 seconds for
+  DNS on v1.0.0); an open TLS passthrough connection is not cut. The daemon does not call it. See
+  [Syncing a running actor](docs/substrate-conformance.md#syncing-a-running-actor).
+- `runtime/substrate`: a Sync always writes: an empty policy when none is stored and none is
+  configured, and the same policy again when the stored one is equal. Every write is preconditioned,
+  so a Sync that returns no policy cannot be undone by a resume, Create, Fork or Sync that read the
+  stored policy before it wrote. Change what `WithEgressPolicy` returns, then call Sync.
+- `agentctl exec --json` prints the turn as JSON Lines: one protobuf `ExecUpdate` per line as it
+  arrives, each a `session` or a committed `record`. The first line is the session, so a script
+  learns the UID of a session `exec` created; a turn paused for approval exits successfully and
+  ends with a `session` snapshot whose `pending_approval` names the call, unless a concurrent
+  approval has already resolved it. Only a recorded `EVENT_END` shows completion. Streamed model
+  chunks are left out; the `EVENT_OUTPUT` record carries the complete response.
+- Go harness adapters can implement `api.HarnessRunPreparer` to acquire the transport for one
+  execution before it is recorded, without invoking the harness or sending `Start`. The returned
+  `api.PreparedHarnessRun` is used at most once or closed; a concurrent close either prevents Run
+  or cancels it. `harnesswire.ClientHarness` implements the extension for its `Harness.Connect`
+  stream (`EXE-45`).
+
+### Changed
+
+- `integrations/claudecode`: a turn that ends on an error result now records Claude Code's error
+  text as `OUTPUT` before it fails, so the journal shows why the turn failed, such as
+  `API Error: Request rejected (429) · rate limit exceeded` or a gateway's reason for refusing a
+  model call. The turn still ends with the same `ERROR`. An error result without text records no
+  `OUTPUT`.
+- `integrations/substrate`: `GetActorEgressPolicy` reports a stored `EgressPolicy` the adapter
+  cannot convert (a rule type it does not know, or one with no protocol, both port forms, or a
+  header with both or neither credential source) as `substrate.ErrEgressPolicyInvalid` instead of
+  an unclassified error. The error names the rule by index only.
+
+### Fixed
+
+- `Approve` and `CloseApproval` attach the existing `SESSION_BUSY`, `CHECKPOINT_IN_PROGRESS`,
+  `STALE_CURSOR` and `FENCED` error reasons for matching classified conditions. Status codes and
+  messages are unchanged; error details remain additive. The API reference also documents reasons
+  on approval methods and harness registration.
+- `integrations/claudecode`: fork works on a runtime that snapshots memory. A fork child's turns no
+  longer all fail with `claudecode: session has earlier turns but this harness holds no state for
+  it`. The child's first turn adopts its parent's Claude Code session from the cloned harness memory
+  and continues it under the child's own id with `--resume <parent id> --fork-session --session-id
+  <child id>`; the parent's transcript is left untouched. The child adopts only when its History
+  ends with the fork marker, the harness started the last turn before the marker (a turn journaled
+  without an execution start counts), and exactly one session on the clone last ran that turn;
+  otherwise it still fails closed with the same error. That includes a fork of a child whose turn
+  never reached the harness, and a fork whose last turn the harness refused before starting it
+  (context already done, another turn running, or a fork of it in flight). Until Claude Code
+  confirms the child's own session, every child attempt, a retry after a cancelled or failed one
+  included, checks again that the parent has not started a turn since the fork, and fails the same
+  way if it has. While that attempt runs, a turn of the parent, and of any fork not yet confirmed
+  between the child and the session it copies, fails with `claudecode: a fork of this session is
+  running a turn that may still read this session's conversation; retry when it ends`, so continuing
+  the parent right after a fork on an instance that serves both fails until the child's turn ends.
+  Claude Code's transcript directory must be on the filesystem the runtime clones.
+- `agentctl exec` no longer exits successfully when writing to stdout fails. It stops writing, reads
+  the turn to its end so the turn is not cut short, then exits with an error noting that the turn's
+  records are committed. `exec --json` treats a closed pipe the same way, so a reader that stops
+  early, such as `| head -1`, no longer cancels the turn. Without `--json`, a closed pipe still ends
+  `exec` with SIGPIPE, as before.
+- A Substrate `Fork` whose child failed while the caller was still waiting keeps that failure's
+  status code and ErrorInfo reason when the caller's deadline or cancellation lapses during the
+  backend's teardown of the child. It was reported as `DEADLINE_EXCEEDED` or `CANCELED`. A caller
+  context that ended before the failure is still reported as before.
+- A new `Exec` over `Harness.Connect` now opens its actual stream before recording
+  `EXECUTION_START`. If Connect cannot be opened, no execution records are appended and retrying the
+  same session starts its first turn normally. The host still sends `Start` only after the start and
+  every input are durable; cancellation after successful preparation and send or receive failures
+  remain uncertain and keep any recorded attempt in later history. Go harness adapters can opt into
+  the same boundary with `api.HarnessRunPreparer` (`EXE-45`).
+- Provider-result `OUTPUT` records for new model calls name the durable `MODEL_CALL` they answer, so
+  replay and recovery do not reinterpret direct fallback output as provider success.
+
+### Security
+
+- A Substrate egress policy read or write that Substrate refuses because another operation holds
+  the actor, published by `Exec` or `Resume` as `ABORTED` with `COMPUTE_BUSY`, no longer copies the
+  control client's error text into its message. Go callers still reach the backend's error through
+  `errors.Is`.
+- A Substrate `WithEgressPolicy` function error no longer reaches callers with its text: `Exec`,
+  `Resume` and `Fork` publish it under the code its wrapped sentinel selects (for example `ABORTED`
+  or `FAILED_PRECONDITION`) with fixed text naming the session, so a credential reference in the
+  function's message is not returned. With authorization off, an unclassified function error
+  (`INTERNAL`) also loses its text. Go callers still reach the function's error through `errors.Is`,
+  `errors.As` and `Unwrap`.
+- A Substrate `Exec` refused because the session's suspended actor was deleted and created again
+  while its egress policy was converged or it was resumed, published as `ABORTED` with
+  `COMPUTE_BUSY`, no longer carries Substrate's message. Go callers still reach the failed step's
+  error through `errors.Is`.
+- Harnesses now advertise whether their model calls are mediated or unmediated. Reconstruction
+  replay refuses an explicitly unmediated harness, or an unknown future class, before `Harness.Run`
+  can repeat billed provider calls or tools. `Harness.Connect` binds that check to the exact stream
+  before `Start`, so heterogeneous routing cannot bypass it. Raw journal replay and chain
+  verification are unaffected. The host also rejects an explicit `UNMEDIATED` descriptor unless it
+  declares `REQUIRES_MEMORY_SNAPSHOT`.
+
 ## v0.4.0 - 2026-11-17
 
 ### Compatibility

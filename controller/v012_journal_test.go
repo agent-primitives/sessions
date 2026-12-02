@@ -438,6 +438,35 @@ func TestV012ReplayUnfinishedLogAndMissingModelCompletion(t *testing.T) {
 	}
 }
 
+func TestV012MissingModelCompletionRefusesFallbackOutput(t *testing.T) {
+	log, original := v012Log(t, "crashed-model")
+	c, err := v012Controller(log, func(context.Context, api.ModelRequest) (api.ModelResponse, error) {
+		t.Fatal("legacy recovery invoked model")
+		return api.ModelResponse{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := c.Resume(t.Context(), fallbackHarness{})
+	if !resumed || !errors.Is(err, controller.ErrReplayDiverged) || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("fallback Resume = %v, %v; want ambiguous divergence", resumed, err)
+	}
+	if c.ModelInvocations() != 0 {
+		t.Fatal("missing completion recovery repeated model")
+	}
+	after, err := log.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(original)+1 || !reflect.DeepEqual(after[:len(original)], original) ||
+		after[len(original)].Event.Kind != api.EventError {
+		t.Fatalf("fallback recovery journaled output: %#v", after)
+	}
+	if err := log.Verify(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestV012CommittedUpgradeFixtures(t *testing.T) {
 	for _, name := range []string{"upgraded-resume", "mixed-completed", "mixed-interrupted"} {
 		t.Run(name, func(t *testing.T) {

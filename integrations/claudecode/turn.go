@@ -394,11 +394,22 @@ func (t *turn) outcome(ctx context.Context, code int, stopped bool, failErr erro
 		return errNoResult
 	}
 	if t.result.IsError || t.result.Subtype != "success" {
+		// The error text, such as a gateway's reason for refusing a model call, is the turn's
+		// output; the turn still fails.
+		if err := t.output(ctx); err != nil {
+			return err
+		}
 		return fmt.Errorf("claudecode: claude reported an error result (subtype %s)", subtype(t.result.Subtype))
 	}
 	if !stopped && code != 0 {
 		return fmt.Errorf("claudecode: claude exited with status %d after a success result", code)
 	}
+	return t.output(ctx)
+}
+
+// output records the result's text as Output, in chunks of at most outputChunkBytes. An empty text
+// records nothing.
+func (t *turn) output(ctx context.Context) error {
 	for _, chunk := range chunks(t.result.Result, outputChunkBytes) {
 		if err := t.sink.Output(ctx, chunk); err != nil {
 			return fmt.Errorf("claudecode: record output: %w", err)

@@ -17,7 +17,8 @@
 //
 //   - the turn's final assistant text as Output, once, when the turn ends; a text over 1 MiB is
 //     recorded as several consecutive Output events. Partial text deltas are parsed and dropped;
-//     the host's EventSink has no ephemeral delta method.
+//     the host's EventSink has no ephemeral delta method. An error result's text, such as a
+//     gateway's reason for refusing a model call, is recorded the same way, and the turn fails.
 //   - each tool result Claude Code executed as a reported TOOL_RESULT (sink.Report). The host
 //     refuses sink.ToolCall for a tool the harness executes itself (IN_HARNESS_REPORTED), so tool
 //     calls are never sent as intents. Receipts are bounded (see History size below).

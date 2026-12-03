@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/agent-primitives/sessions/api"
+	"github.com/agent-primitives/sessions/controller"
 	"github.com/agent-primitives/sessions/eventlog"
 	"github.com/agent-primitives/sessions/placement"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -55,14 +56,14 @@ func errorReason(code codes.Code, err error) string {
 			// cause. Report the fork point that invalidated the operation.
 			{api.ErrSnapshotSuperseded, "SNAPSHOT_SUPERSEDED"},
 			{api.ErrComputeBusy, "COMPUTE_BUSY"},
-			// A checkpoint supersedes a live turn by fencing it; report the operation,
-			// not its incidental fence or canceled model call.
+			// Checkpoint contention takes precedence if an error also carries a stale fence.
 			{placement.ErrCheckpointing, "CHECKPOINT_IN_PROGRESS"},
 			{eventlog.ErrFenced, "FENCED"},
 		}
 	case codes.FailedPrecondition:
 		reasons = []mapping{
 			{eventlog.ErrDeleted, "SESSION_DELETED"},
+			{controller.ErrCheckpointIncompleteTurn, "CHECKPOINT_INCOMPLETE_TURN"},
 			{api.ErrMemoryStateLost, "MEMORY_STATE_LOST"},
 			{api.ErrInvalidCheckpoint, "CHECKPOINT_INVALID"},
 			{api.ErrComputeConfigInvalid, "COMPUTE_CONFIG_INVALID"},

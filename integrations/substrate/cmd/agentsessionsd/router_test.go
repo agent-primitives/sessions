@@ -223,7 +223,7 @@ func TestSubstrateRouterClientStartupChecks(t *testing.T) {
 		{name: "missing SVID", flags: []string{"-atenet-router-cert-file", filepath.Join(dir, "absent"), "-atenet-router-ca-file", routerPKI.caFile}, want: "no such file"},
 		{name: "missing CA", flags: []string{"-atenet-router-cert-file", routerPKI.certFile, "-atenet-router-ca-file", filepath.Join(dir, "absent")}, want: "router CA"},
 		{name: "expired SVID", flags: []string{"-atenet-router-cert-file", writeFile(t, "expired.pem", expired), "-atenet-router-ca-file", routerPKI.caFile}, want: "expired at"},
-		{name: "servicedns certificate mounted as the SVID", flags: []string{"-atenet-router-cert-file", writeFile(t, "servicedns.pem", servicedns), "-atenet-router-ca-file", routerPKI.caFile}, want: "spiffe:// URI SAN"},
+		{name: "servicedns certificate mounted as the SVID", flags: []string{"-atenet-router-cert-file", writeFile(t, "servicedns.pem", servicedns), "-atenet-router-ca-file", routerPKI.caFile}, want: "spiffe URI SAN"},
 		{name: "CA without certificates", flags: []string{"-atenet-router-cert-file", routerPKI.certFile, "-atenet-router-ca-file", writeFile(t, "ca.pem", []byte("x"))}, want: "no PEM certificates"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -31,10 +31,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"sync"
 	"time"
 
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
@@ -82,8 +84,8 @@ type files struct {
 var _ credentials.TransportCredentials = (*Credentials)(nil)
 
 // Load reads and checks both files. It refuses a missing or unreadable file, a bundle with no
-// private key or a leaf without exactly one spiffe:// URI SAN, a leaf outside its validity window,
-// and a CA file with no certificate.
+// private key or a leaf without exactly one spiffe URI SAN, a leaf whose spiffe URI SAN is not a
+// valid SPIFFE ID, a leaf outside its validity window, and a CA file with no certificate.
 func Load(cfg Config) (*Credentials, error) {
 	if cfg.CertFile == "" {
 		return nil, errors.New("router client certificate file not set")
@@ -194,22 +196,29 @@ func (c *Credentials) config() (*tls.Config, error) {
 	}, nil
 }
 
-// parseBundle parses a credential bundle into a certificate and its SPIFFE ID.
+// parseBundle parses a credential bundle into a certificate and its SPIFFE ID in canonical form.
+// The leaf must carry exactly one spiffe URI SAN, and it must be a valid SPIFFE ID: the router
+// validates its allowlist the same way and matches it exactly, so any other SAN could never be
+// admitted.
 func parseBundle(pemBytes []byte) (tls.Certificate, string, error) {
 	cert, err := tls.X509KeyPair(pemBytes, pemBytes)
 	if err != nil {
 		return tls.Certificate{}, "", err
 	}
-	var ids []string
+	var sans []*url.URL
 	for _, u := range cert.Leaf.URIs {
 		if u.Scheme == "spiffe" {
-			ids = append(ids, u.String())
+			sans = append(sans, u)
 		}
 	}
-	if len(ids) != 1 {
-		return tls.Certificate{}, "", fmt.Errorf("want exactly one spiffe:// URI SAN on the leaf, got %d (is this a podidentity certificate?)", len(ids))
+	if len(sans) != 1 {
+		return tls.Certificate{}, "", fmt.Errorf("want exactly one spiffe URI SAN on the leaf, got %d (is this a podidentity certificate?)", len(sans))
 	}
-	return cert, ids[0], nil
+	id, err := spiffeid.FromURI(sans[0])
+	if err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("leaf URI SAN %q is not a valid SPIFFE ID: %w", sans[0].String(), err)
+	}
+	return cert, id.String(), nil
 }
 
 // ClientHandshake verifies the router's certificate chain against the CA file and its DNS name

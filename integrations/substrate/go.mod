@@ -6,6 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/agent-primitives/sessions v0.5.0
+	github.com/spiffe/go-spiffe/v2 v2.8.1
 	go.ate.dev/substrate v1.0.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0

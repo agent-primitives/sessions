@@ -27,12 +27,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/asn1"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
-	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -196,29 +197,64 @@ func (c *Credentials) config() (*tls.Config, error) {
 	}, nil
 }
 
-// parseBundle parses a credential bundle into a certificate and its SPIFFE ID in canonical form.
-// The leaf must carry exactly one spiffe URI SAN, and it must be a valid SPIFFE ID: the router
-// validates its allowlist the same way and matches it exactly, so any other SAN could never be
-// admitted.
+// parseBundle parses a credential bundle into a certificate and its SPIFFE ID.
+// The leaf must carry exactly one URI SAN whose scheme is spiffe in any case, and that SAN, as
+// written in the certificate, must be a valid SPIFFE ID: the router validates its allowlist the
+// same way and matches the SAN's bytes exactly, so any other SAN could never be admitted. The
+// SANs are read from the raw extension because Go's parser lowercases a URI's scheme, which would
+// let SPIFFE://td/path through as spiffe://td/path.
 func parseBundle(pemBytes []byte) (tls.Certificate, string, error) {
 	cert, err := tls.X509KeyPair(pemBytes, pemBytes)
 	if err != nil {
 		return tls.Certificate{}, "", err
 	}
-	var sans []*url.URL
-	for _, u := range cert.Leaf.URIs {
-		if u.Scheme == "spiffe" {
+	uris, err := uriSANs(cert.Leaf)
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	var sans []string
+	for _, u := range uris {
+		if scheme, _, ok := strings.Cut(u, ":"); ok && strings.EqualFold(scheme, "spiffe") {
 			sans = append(sans, u)
 		}
 	}
 	if len(sans) != 1 {
 		return tls.Certificate{}, "", fmt.Errorf("want exactly one spiffe URI SAN on the leaf, got %d (is this a podidentity certificate?)", len(sans))
 	}
-	id, err := spiffeid.FromURI(sans[0])
+	id, err := spiffeid.FromString(sans[0])
 	if err != nil {
-		return tls.Certificate{}, "", fmt.Errorf("leaf URI SAN %q is not a valid SPIFFE ID: %w", sans[0].String(), err)
+		return tls.Certificate{}, "", fmt.Errorf("leaf URI SAN %q is not a valid SPIFFE ID: %w", sans[0], err)
 	}
 	return cert, id.String(), nil
+}
+
+// oidSubjectAltName is the subjectAltName extension (RFC 5280 section 4.2.1.6).
+var oidSubjectAltName = asn1.ObjectIdentifier{2, 5, 29, 17}
+
+// uriSANs returns the leaf's uniformResourceIdentifier names ([6] IA5String) as written in the
+// certificate.
+func uriSANs(leaf *x509.Certificate) ([]string, error) {
+	var uris []string
+	for _, ext := range leaf.Extensions {
+		if !ext.Id.Equal(oidSubjectAltName) {
+			continue
+		}
+		var names asn1.RawValue
+		if rest, err := asn1.Unmarshal(ext.Value, &names); err != nil || len(rest) != 0 || names.Class != asn1.ClassUniversal || names.Tag != asn1.TagSequence || !names.IsCompound {
+			return nil, errors.New("leaf subjectAltName extension is malformed")
+		}
+		for rest := names.Bytes; len(rest) > 0; {
+			var name asn1.RawValue
+			var err error
+			if rest, err = asn1.Unmarshal(rest, &name); err != nil {
+				return nil, errors.New("leaf subjectAltName extension is malformed")
+			}
+			if name.Class == asn1.ClassContextSpecific && name.Tag == 6 && !name.IsCompound {
+				uris = append(uris, string(name.Bytes))
+			}
+		}
+	}
+	return uris, nil
 }
 
 // ClientHandshake verifies the router's certificate chain against the CA file and its DNS name

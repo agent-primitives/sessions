@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
 	"log/slog"
@@ -89,8 +90,11 @@ func newCA(t *testing.T, name string) *ca {
 }
 
 type leafOpts struct {
-	dns       []string
-	uris      []string
+	dns  []string
+	uris []string
+	// rawURIs are URI SANs written into the certificate byte for byte. uris go through url.Parse,
+	// which lowercases the scheme.
+	rawURIs   []string
 	notBefore time.Time
 	notAfter  time.Time
 }
@@ -120,6 +124,17 @@ func (c *ca) issue(t *testing.T, o leafOpts) (tls.Certificate, []byte) {
 			t.Fatal(err)
 		}
 		tmpl.URIs = append(tmpl.URIs, u)
+	}
+	if len(o.rawURIs) > 0 {
+		var names []asn1.RawValue
+		for _, s := range o.rawURIs {
+			names = append(names, asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 6, Bytes: []byte(s)})
+		}
+		val, err := asn1.Marshal(names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, pkix.Extension{Id: asn1.ObjectIdentifier{2, 5, 29, 17}, Value: val})
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.cert, &key.PublicKey, c.key)
 	if err != nil {
@@ -291,11 +306,16 @@ func TestLoadRefuses(t *testing.T) {
 		opaqueID   = "spiffe:cluster.local/ns/x/sa/y"
 		upperTDID  = "spiffe://Cluster.Local/ns/x/sa/y"
 		trailingID = "spiffe://cluster.local/ns/x/"
+		upperID    = "SPIFFE://cluster.local/ns/x/sa/y"
+		mixedID    = "Spiffe://cluster.local/ns/x/sa/y"
 	)
 	_, opaque := p.clientCA.issue(t, leafOpts{uris: []string{opaqueID}})
 	_, upperTD := p.clientCA.issue(t, leafOpts{uris: []string{upperTDID}})
 	_, trailing := p.clientCA.issue(t, leafOpts{uris: []string{trailingID}})
 	_, opaqueAndValid := p.clientCA.issue(t, leafOpts{uris: []string{opaqueID, clientID}})
+	_, upperScheme := p.clientCA.issue(t, leafOpts{rawURIs: []string{upperID}})
+	_, mixedScheme := p.clientCA.issue(t, leafOpts{rawURIs: []string{mixedID}})
+	_, upperAndValid := p.clientCA.issue(t, leafOpts{rawURIs: []string{upperID, clientID}})
 
 	file := func(name string, b []byte) string {
 		path := filepath.Join(t.TempDir(), name)
@@ -324,6 +344,9 @@ func TestLoadRefuses(t *testing.T) {
 		{"leaf with an invalid trust domain", routertls.Config{CertFile: file("b.pem", upperTD), CAFile: p.caFile}, fmt.Sprintf("leaf URI SAN %q is not a valid SPIFFE ID", upperTDID)},
 		{"leaf with an invalid path", routertls.Config{CertFile: file("b.pem", trailing), CAFile: p.caFile}, fmt.Sprintf("leaf URI SAN %q is not a valid SPIFFE ID", trailingID)},
 		{"leaf with an opaque and a valid SPIFFE ID", routertls.Config{CertFile: file("b.pem", opaqueAndValid), CAFile: p.caFile}, "got 2"},
+		{"leaf with an uppercase scheme", routertls.Config{CertFile: file("b.pem", upperScheme), CAFile: p.caFile}, fmt.Sprintf("leaf URI SAN %q is not a valid SPIFFE ID", upperID)},
+		{"leaf with a mixed-case scheme", routertls.Config{CertFile: file("b.pem", mixedScheme), CAFile: p.caFile}, fmt.Sprintf("leaf URI SAN %q is not a valid SPIFFE ID", mixedID)},
+		{"leaf with an uppercase-scheme and a valid SPIFFE ID", routertls.Config{CertFile: file("b.pem", upperAndValid), CAFile: p.caFile}, "got 2"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -600,27 +623,41 @@ func TestHandshakePicksUpRotatedFiles(t *testing.T) {
 }
 
 // A certificate rotated to one whose spiffe URI SAN is not a valid SPIFFE ID is refused at the
-// handshake, the log names the SAN, and the ID from the last good certificate stays.
+// handshake, the log names the SAN as written, and the ID from the last good certificate stays.
 func TestHandshakeRefusesARotatedInvalidSPIFFEID(t *testing.T) {
-	const opaqueID = "spiffe:cluster.local/ns/sessions/sa/agentsessions"
-	p := newPKI(t)
-	r := startRouter(t, p.serverCert, p.clientCA, clientID)
-	var logs bytes.Buffer
-	creds := p.load(t, nil).WithLogger(slog.New(slog.NewTextHandler(&logs, nil)))
-	if err := describe(t, creds, r.addr); err != nil {
-		t.Fatalf("Describe before rotation: %v", err)
+	const (
+		opaqueID = "spiffe:cluster.local/ns/sessions/sa/agentsessions"
+		upperID  = "SPIFFE://cluster.local/ns/sessions/sa/agentsessions"
+	)
+	cases := []struct {
+		name, san string
+		opts      leafOpts
+	}{
+		{"opaque spiffe: URI", opaqueID, leafOpts{uris: []string{opaqueID}}},
+		{"uppercase scheme", upperID, leafOpts{rawURIs: []string{upperID}}},
 	}
-	_, bundle := p.clientCA.issue(t, leafOpts{uris: []string{opaqueID}})
-	write(t, p.certFile, bundle)
-	err := describe(t, creds, r.addr)
-	if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "router client certificate invalid") {
-		t.Fatalf("Describe after rotation error = %v, want UNAVAILABLE containing %q", err, "router client certificate invalid")
-	}
-	if !strings.Contains(logs.String(), "is not a valid SPIFFE ID") || !strings.Contains(logs.String(), opaqueID) {
-		t.Fatalf("log %q does not name the invalid SAN %s", logs.String(), opaqueID)
-	}
-	if got := creds.SPIFFEID(); got != clientID {
-		t.Fatalf("SPIFFEID() after a refused rotation = %q, want %q", got, clientID)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPKI(t)
+			r := startRouter(t, p.serverCert, p.clientCA, clientID)
+			var logs bytes.Buffer
+			creds := p.load(t, nil).WithLogger(slog.New(slog.NewTextHandler(&logs, nil)))
+			if err := describe(t, creds, r.addr); err != nil {
+				t.Fatalf("Describe before rotation: %v", err)
+			}
+			_, bundle := p.clientCA.issue(t, tc.opts)
+			write(t, p.certFile, bundle)
+			err := describe(t, creds, r.addr)
+			if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "router client certificate invalid") {
+				t.Fatalf("Describe after rotation error = %v, want UNAVAILABLE containing %q", err, "router client certificate invalid")
+			}
+			if !strings.Contains(logs.String(), "is not a valid SPIFFE ID") || !strings.Contains(logs.String(), tc.san) {
+				t.Fatalf("log %q does not name the invalid SAN %s", logs.String(), tc.san)
+			}
+			if got := creds.SPIFFEID(); got != clientID {
+				t.Fatalf("SPIFFEID() after a refused rotation = %q, want %q", got, clientID)
+			}
+		})
 	}
 }
 

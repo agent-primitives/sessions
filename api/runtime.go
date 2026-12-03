@@ -275,7 +275,10 @@ const (
 
 // SnapshotRef points at a captured incarnation state. This Go SPI type is the canonical, WIRED
 // representation: Runtime backends produce/consume it, and the durable log carries it inline on the
-// SUSPEND Lifecycle event (api.Lifecycle.Snapshot -> proto Lifecycle.snapshot_* fields). The proto
+// SUSPEND Lifecycle event (api.Lifecycle.Snapshot -> proto Lifecycle.snapshot_* fields). For a
+// REQUIRES_MEMORY_SNAPSHOT backend that can retain captures, ExternalURI or another field must
+// stably identify the exact immutable capture generation; distinct captures cannot reuse that
+// identity, because RecordedCheckpoint quarantine compares these refs. The proto
 // message agentsessions.v1.SnapshotRef (session.proto, used by ComputeRef) is a SEPARATE, not-yet-
 // wired session-status shape — see its TODO. Unlike that oneof, this holds both Local and ExternalURI
 // (a substrate ref sets both).
@@ -350,10 +353,10 @@ type SessionSpec struct {
 	// For a REQUIRES_MEMORY_SNAPSHOT session, a backend whose compute can hold a snapshot the journal
 	// never recorded (substrate: a capture a memory-tier Snapshot refused stays on the actor) must
 	// compare it with the snapshot the existing compute holds before attaching to, resuming or
-	// snapshotting it, and refuses another with ErrMemoryStateLost. Like StartedTurns it is a
-	// function, so the backend reads the journal only after it has read the compute, and sees a
-	// SUSPEND another host recorded in between. A backend that does not need it does not call it. Nil
-	// declares no recorded checkpoint.
+	// snapshotting it, and again on compute a resume reports before handing it out. It refuses another
+	// checkpoint with ErrMemoryStateLost. Like StartedTurns it is a function, so the backend reads the
+	// journal only after it has read the compute, and sees a SUSPEND another host recorded in between.
+	// A backend that does not need it does not call it. Nil declares no recorded checkpoint.
 	RecordedCheckpoint func() (SnapshotRef, error)
 	// resource requests, env, mounts elided for v0
 }

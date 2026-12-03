@@ -26,7 +26,11 @@ category: Compatibility
   repeat the check on compute a resume reports before handing it out. This quarantine obligation
   does not apply to `STATELESS_REPLAY` checkpoints, whose required harness state recovery
   reconstructs from the journal. Each retained memory capture needs a stable, unique identity in its
-  `SnapshotRef`; a mutable or reused handle cannot satisfy the comparison.
+  `SnapshotRef`; a mutable or reused handle cannot satisfy the comparison. A more specific busy
+  refusal or proven permanent memory loss takes precedence. Otherwise, an otherwise-placeable
+  suspended incarnation whose newest capture is still uploading is `api.ErrCheckpointPending` until
+  it settles; it must then pass the exact identity check, and an unrecorded capture remains
+  `api.ErrMemoryStateLost`.
   Upgrade every such Runtime before, or atomically with, Sessions hosts built with this change. On
   rollback, roll back Sessions hosts first; do not restore a non-enforcing Runtime while an
   unrecorded capture may remain.

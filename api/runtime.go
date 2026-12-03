@@ -100,9 +100,14 @@ type Runtime interface {
 	// if it can tell, and in any case before returning a ref: a snapshot of a replacement would
 	// hand its callers compute that holds none of the session's state. in.RecordedCheckpoint is
 	// the checkpoint the journal last recorded. For a REQUIRES_MEMORY_SNAPSHOT checkpoint, a backend
-	// whose compute can retain captures must refuse, with ErrMemoryStateLost and before recapturing,
-	// compute that holds another one (see Incarnation.RecordedCheckpoint). This quarantines a physical
-	// capture whose journal append lost a race after Snapshot returned.
+	// whose compute can retain captures must preserve a more specific ErrComputeBusy refusal or
+	// permanent loss evidence (a replaced or missing instance, or memory not restored) as
+	// ErrMemoryStateLost. Otherwise, an otherwise-placeable suspended incarnation whose newest
+	// capture is still uploading is ErrCheckpointPending before recapturing. Once the upload settles,
+	// it must refuse, with ErrMemoryStateLost and before recapturing, compute that holds another
+	// checkpoint (see Incarnation.RecordedCheckpoint). Waiting does not make an unrecorded capture
+	// valid. This quarantines a physical capture whose journal append lost a race after Snapshot
+	// returned.
 	Snapshot(ctx context.Context, in Incarnation, kind SnapshotKind) (SnapshotRef, error)
 
 	// Restore brings an incarnation back from a snapshot and returns a nonempty ID.
@@ -319,9 +324,12 @@ type Incarnation struct {
 	// journal last recorded for the session (see SessionSpec.RecordedCheckpoint); the zero value
 	// means none. Suspend and a stateful fork set it. For a REQUIRES_MEMORY_SNAPSHOT checkpoint, a
 	// backend whose compute can hold a snapshot the journal never recorded (substrate: a capture a
-	// memory-tier Snapshot refused) refuses with ErrMemoryStateLost, before capturing, compute that
-	// holds another one: capturing it again would record state that is not the session's. Create,
-	// Restore and Fork leave it empty.
+	// memory-tier Snapshot refused) preserves a more specific ErrComputeBusy refusal and first refuses
+	// permanent loss evidence with ErrMemoryStateLost. Otherwise, an otherwise-placeable suspended
+	// incarnation whose newest capture is still uploading is ErrCheckpointPending before capturing.
+	// Once the upload settles, compute that holds another checkpoint is ErrMemoryStateLost before
+	// capturing: capturing it again would record state that is not the session's. Create, Restore and
+	// Fork leave it empty.
 	RecordedCheckpoint SnapshotRef
 }
 
@@ -352,11 +360,14 @@ type SessionSpec struct {
 	//
 	// For a REQUIRES_MEMORY_SNAPSHOT session, a backend whose compute can hold a snapshot the journal
 	// never recorded (substrate: a capture a memory-tier Snapshot refused stays on the actor) must
-	// compare it with the snapshot the existing compute holds before attaching to, resuming or
-	// snapshotting it, and again on compute a resume reports before handing it out. It refuses another
-	// checkpoint with ErrMemoryStateLost. Like StartedTurns it is a function, so the backend reads the
-	// journal only after it has read the compute, and sees a SUSPEND another host recorded in between.
-	// A backend that does not need it does not call it. Nil declares no recorded checkpoint.
+	// preserve a more specific ErrComputeBusy refusal and first refuse permanent loss evidence with
+	// ErrMemoryStateLost. Otherwise, an otherwise-placeable suspended incarnation whose newest
+	// capture is still uploading is ErrCheckpointPending before attaching to, resuming or snapshotting
+	// it. Once the upload settles, it compares the recorded checkpoint with the one the existing
+	// compute holds, and again with compute a resume reports before handing it out; another checkpoint
+	// is ErrMemoryStateLost. Like StartedTurns it is a function, so the backend reads the journal only
+	// after it has read the compute, and sees a SUSPEND another host recorded in between. A backend
+	// that does not need it does not call it. Nil declares no recorded checkpoint.
 	RecordedCheckpoint func() (SnapshotRef, error)
 	// resource requests, env, mounts elided for v0
 }

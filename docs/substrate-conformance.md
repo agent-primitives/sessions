@@ -1064,13 +1064,15 @@ How the session layer uses it:
   children from that single snapshot, so the whole fleet branches from identical state. A turn on
   the parent would wake it and replace that snapshot, so the Placer refuses one with
   `ErrCheckpointing` (ABORTED) until the last child is cloned. Before that mark is installed, an
-  active turn is refused with `ErrSessionBusy` (ABORTED), and a journal tail without `END` is refused
-  with `CHECKPOINT_INCOMPLETE_TURN` (FAILED_PRECONDITION): the runtime may already contain an
-  unjournaled mutation that recovery would otherwise apply again. A second stateful fork or a
-  `Suspend` of the parent in that time is refused the same way, before it fences or snapshots
-  anything, so it can neither fail the first fork's SUSPEND record nor replace its snapshot; a fork
-  that arrives while a `Suspend` runs is refused too. A fan-out that fails partway
-  releases the parent before it tears the cloned children down.
+  active turn is refused with `ErrSessionBusy` (ABORTED). A journal tail without `END` that recovery
+  may re-run is refused with `CHECKPOINT_INCOMPLETE_TURN` (FAILED_PRECONDITION): the runtime may
+  already contain an unjournaled mutation that recovery would otherwise apply again. OPS-3 retains
+  safe exceptions for an owned undecided approval request, an inherited unresolved request, and a
+  partial input prefix before `Harness.Run`. A second stateful fork or a `Suspend` of the parent in
+  that time is refused the same way, before it fences or snapshots anything, so it can neither fail
+  the first fork's SUSPEND record nor replace its snapshot; a fork that arrives while a `Suspend`
+  runs is refused too. A fan-out that fails partway releases the parent before it tears the cloned
+  children down.
 
 Constraints inherited from substrate, enforced or surfaced rather than papered over:
 

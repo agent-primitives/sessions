@@ -1418,10 +1418,11 @@ records only.
   `LIFECYCLE_SUSPEND` carrying the returned `SnapshotRef`. It takes no caller cursor. For a memory
   checkpoint the host revalidates the journal before Snapshot, mints a fresh publication fence after
   Snapshot, and appends with a compare-and-swap on that exact head. A peer that writes nothing while
-  the capture runs cannot invalidate it with an unused fence. A newer fence minted after the
-  publication fence but before the append can still fence out `SUSPEND`; the capture then remains
-  unrecorded and MUST be quarantined under `RT-4i`. A peer append never widens the accepted checkpoint
-  boundary. `compute_state` becomes `COMPUTE_COLD` after a successful append.
+  the capture runs cannot invalidate it with an unused fence. A peer append after capture can move
+  the head and fail the post-capture check or append CAS; a newer fence minted after the publication
+  fence can also fence out `SUSPEND`. In either case the capture remains unrecorded and MUST be
+  quarantined under `RT-4i`. A peer append never widens the accepted checkpoint boundary.
+  `compute_state` becomes `COMPUTE_COLD` after a successful append.
 - Before a `REQUIRES_MEMORY_SNAPSHOT` Suspend, the host applies the incomplete-turn check in
   `OPS-3`. A refusal takes no snapshot and appends no lifecycle record. A `STATELESS_REPLAY`
   Suspend remains allowed because recovery reconstructs the required harness state from the journal,
@@ -1565,7 +1566,7 @@ does not erase data or reclaim compute.
 | Unknown session (Get, Exec, Suspend, Resume, Fork, Approve, Delete) | `NOT_FOUND` |
 | Compare-and-swap conflict, stale fence, session busy (including an overlap with `DeleteSession`, `OPS-30`), checkpoint in progress, snapshot superseded, compute busy with another operation (`api.ErrComputeBusy`) | `ABORTED` |
 | Unplaceable harness, descriptor mismatch, pin violation, memory-tier override (`OPS-7`), retired or unservable harness, static harness name with a registration row, approval state violation, inherited intent, undeclared trailing tool intent (`TOOL-10`), memory fork at a historical `seq`, memory checkpoint with an incomplete turn (`OPS-3`), deleted session (`OPS-34`), memory-tier compute gone or replaced (`api.ErrMemoryStateLost`, `RT-4e`, `RT-4h`), invalid, stale or local-only runtime checkpoint (`api.ErrInvalidCheckpoint`) | `FAILED_PRECONDITION` |
-| A suspended actor's newest checkpoint still uploading to durable storage on `Exec`, `Suspend`, `Resume` or `Fork` (`api.ErrCheckpointPending`); once it completes, `Suspend` again to record it before `Resume` | `UNAVAILABLE` |
+| A suspended actor's newest checkpoint still uploading to durable storage on `Exec`, `Suspend`, `Resume` or `Fork` (`api.ErrCheckpointPending`), unless permanent memory loss is already proven (`RT-4i`). For `STATELESS_REPLAY` or VOLUMES-only compute, once the upload completes, `Suspend` again to record it before `Resume`. For `REQUIRES_MEMORY_SNAPSHOT`, waiting alone does not validate an unrecorded capture: it becomes `api.ErrMemoryStateLost` unless the original publisher records the matching `SUSPEND`. | `UNAVAILABLE` |
 | Harness `Describe` (admission `RT-1`, the `RT-3` recheck, or a `Describe` during the turn) could not reach the harness while the caller's context is live: the peer returned `UNAVAILABLE` or `DEADLINE_EXCEEDED`; or, on admission and the recheck, the host's own bound expired; or, during the turn, the error wraps `context.DeadlineExceeded` | `UNAVAILABLE` |
 | Any other `Describe` error on those paths, for example a peer `UNIMPLEMENTED` or `INTERNAL`, or a plain error from an in-process harness (during the turn, even one returned after the host's bound expired) | `INTERNAL` |
 | Any `Describe` error in the stored harness's half of the memory-tier override check (`OPS-7`) while the caller's context is live | `UNAVAILABLE` |
@@ -1878,8 +1879,13 @@ The reference host takes it as `placement.Backend` in
   not handed out, and the host records nothing. A checkpoint identity used for these comparisons
   MUST identify one immutable capture generation: distinct captures cannot reuse an identity, and a
   backend that cannot prove exact equality (or no capture when none is recorded) MUST refuse with
-  `api.ErrMemoryStateLost`. From a stateful `Fork` it MAY refuse a clone its resume reports holding a
-  capture of its own, since the child records none; that refusal is
+  `api.ErrMemoryStateLost`. A more specific `api.ErrComputeBusy` refusal or proven permanent loss (a
+  replaced or missing instance, or memory not restored) takes precedence. Otherwise, an
+  otherwise-placeable suspended incarnation whose newest capture is still uploading MUST be
+  `api.ErrCheckpointPending` (`UNAVAILABLE`) before attaching, resuming or recapturing. Once the
+  upload settles, exact identity is required; an unrecorded capture is `api.ErrMemoryStateLost`, so
+  waiting does not make it valid. From a stateful `Fork` it MAY refuse a clone its resume reports
+  holding a capture of its own, since the child records none; that refusal is
   `api.ErrComputeBusy` (`ABORTED`), not `api.ErrMemoryStateLost`, since the parent keeps its
   snapshot and a retry clones a new child. A clone the backend cannot show holds none (its client
   does not report it) is refused with `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) instead,

@@ -126,10 +126,12 @@ The `Placer` wires Sessions to the `Runtime` SPI and owns the incarnation lifecy
 - **Dial** — the harness is reached by dialing `Incarnation.Address` with `Incarnation.CallMetadata` on
   every call. One dial path, two address forms: a `unix://` socket for `runtime/local`; the
   `atenet-router` `host:port` for `runtime/substrate`, whose `ate-target-actor` metadata names the actor.
-  Before a stateful fork checkpoints its parent the Placer refuses any running or durably incomplete
-  turn. A turn may have changed RAM before its next journal write, so cancelling and snapshotting it
-  could make recovery apply that mutation twice. `Suspend` applies the same memory-tier rule and
-  binds its memory snapshot to the exact validated journal head with a fence and append CAS.
+  Before a stateful fork checkpoints its parent the Placer refuses a running turn or an incomplete
+  turn that recovery may re-run. A turn may have changed RAM before its next journal write, so
+  cancelling and snapshotting it could make recovery apply that mutation twice. An owned undecided
+  approval request, an inherited unresolved request, and a partial input prefix before `Harness.Run`
+  remain checkpointable under OPS-3. `Suspend` applies the same memory-tier rule and binds its memory
+  snapshot to the exact validated journal head with a fence and append CAS.
 - **Lifecycle map** — session `Suspend → Runtime.Snapshot` checkpoints compute and `Resume →
   Runtime.Restore` restores it. Execution `END` does not automatically call `Runtime.Stop`.
   `DeleteSession` records permanent `PENDING` intent without releasing actors, pins or snapshots.

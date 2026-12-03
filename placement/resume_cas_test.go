@@ -175,7 +175,7 @@ func (b *resumeRestoreProbe) Restore(ctx context.Context, ref api.SnapshotRef) (
 	return b.Backend.Restore(ctx, ref)
 }
 
-func TestCheckedResumeRestoreRefusesAnIncompleteMemoryFork(t *testing.T) {
+func TestCheckedResumeRestoreRefusesConcurrentMemoryFork(t *testing.T) {
 	store := newSuspendStore(t)
 	log := store.Session("s")
 	seedPlacementApproval(t, log, "mem", api.EventExecutionStart)
@@ -208,8 +208,8 @@ func TestCheckedResumeRestoreRefusesAnIncompleteMemoryFork(t *testing.T) {
 	beforeFork := suspendRecords(t, log)
 	var forkErr error
 	b.beforeRestore = func() {
-		// Restore has not opened a harness connection yet, but the durable incomplete turn is enough
-		// to refuse the memory checkpoint before a fence, snapshot or child write.
+		// Restore already holds operation admission, so the concurrent fork is refused as session busy
+		// before it reaches durable checkpoint validation, a fence, a snapshot or a child write.
 		forkErr = p.Fork(t.Context(), log, "s", []placement.ForkChild{{UID: "child", Log: store.Session("child")}}, expected)
 	}
 	wrapped := &checkpointApprovalLog{Store: log}

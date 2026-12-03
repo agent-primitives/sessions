@@ -1417,9 +1417,11 @@ records only.
 - `OPS-17`: `Suspend` MUST call the runtime's `Snapshot(EXTERNAL)`, then append
   `LIFECYCLE_SUSPEND` carrying the returned `SnapshotRef`. It takes no caller cursor. For a memory
   checkpoint the host revalidates the journal before Snapshot, mints a fresh publication fence after
-  Snapshot, and appends with a compare-and-swap on that exact head; a peer writer cannot widen the
-  accepted checkpoint boundary after RAM is captured, and a peer that writes nothing cannot
-  invalidate the capture with an unused fence. `compute_state` becomes `COMPUTE_COLD`.
+  Snapshot, and appends with a compare-and-swap on that exact head. A peer that writes nothing while
+  the capture runs cannot invalidate it with an unused fence. A newer fence minted after the
+  publication fence but before the append can still fence out `SUSPEND`; the capture then remains
+  unrecorded and MUST be quarantined under `RT-4i`. A peer append never widens the accepted checkpoint
+  boundary. `compute_state` becomes `COMPUTE_COLD` after a successful append.
 - Before a `REQUIRES_MEMORY_SNAPSHOT` Suspend, the host applies the incomplete-turn check in
   `OPS-3`. A refusal takes no snapshot and appends no lifecycle record. A `STATELESS_REPLAY`
   Suspend remains allowed because recovery reconstructs the required harness state from the journal,
@@ -1870,11 +1872,14 @@ The reference host takes it as `placement.Backend` in
   never recorded MUST refuse, with `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) and before it
   resumes, attaches to or suspends anything, compute that holds another one;
   `runtime/substrate` does (§13.4). This obligation does not apply to a `STATELESS_REPLAY`
-  checkpoint, whose required harness state recovery reconstructs from the journal (`EXE-7`). A
-  backend MAY also refuse that way, from `Create` or `Restore`, compute its resume reports holding
-  another one; that compute is left running and not handed out, and the host records nothing. From a
-  stateful `Fork` it MAY refuse a clone its resume reports holding a capture of its own, since the
-  child records none; that refusal is
+  checkpoint, whose required harness state recovery reconstructs from the journal (`EXE-7`). Such a
+  backend MUST repeat this check on compute its `Create` or `Restore` resume reports before handing
+  it out, and refuse compute that then holds another checkpoint; that compute is left running and
+  not handed out, and the host records nothing. A checkpoint identity used for these comparisons
+  MUST identify one immutable capture generation: distinct captures cannot reuse an identity, and a
+  backend that cannot prove exact equality (or no capture when none is recorded) MUST refuse with
+  `api.ErrMemoryStateLost`. From a stateful `Fork` it MAY refuse a clone its resume reports holding a
+  capture of its own, since the child records none; that refusal is
   `api.ErrComputeBusy` (`ABORTED`), not `api.ErrMemoryStateLost`, since the parent keeps its
   snapshot and a retry clones a new child. A clone the backend cannot show holds none (its client
   does not report it) is refused with `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) instead,
@@ -1917,7 +1922,9 @@ The reference host takes it as `placement.Backend` in
   it (§13.1). The reference host calls only `Snapshot(EXTERNAL)`,
   and every in-repo backend refuses `LOCAL`. The host stores the ref on the `LIFECYCLE_SUSPEND`
   record (`snapshot_local`, `snapshot_external_uri`, `snapshot_memory`, `snapshot_sealed`); there
-  is no side table.
+  is no side table. For a `REQUIRES_MEMORY_SNAPSHOT` backend that can retain captures,
+  `external_uri` or another field in the ref MUST be a stable identity for that exact immutable
+  capture generation, so `RT-4i` can distinguish a later unrecorded capture.
 - Cold is the session's `compute_state`, which the host derives from the journal (`OPS-17`), not
   a runtime `Status`. A backend with per-session compute suspends it in `Snapshot`; a backend with
   none releases nothing, and its `Status` can still report `LIVE` (§13.4).

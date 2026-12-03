@@ -1014,9 +1014,17 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	fence := int64(0)
 	if cursor != nil {
 		fence = cursor.fence
+		// Admission Describe may have raced a peer approval. The journal is append-only, so an
+		// unchanged head preserves the records already validated above.
+		currentHead, err := log.Head()
+		if err != nil {
+			return api.SnapshotRef{}, fmt.Errorf("placement: reread session head: %w", err)
+		}
+		if currentHead != head {
+			return api.SnapshotRef{}, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend was being prepared", eventlog.ErrConflict, head, currentHead)
+		}
 	} else if memoryCheckpoint {
-		// Revalidate immediately before capture. Publication still uses a CAS on this head, so a peer
-		// writer cannot widen the accepted checkpoint boundary over its incomplete turn.
+		// Public Suspend revalidates the full checkpoint state immediately before capture.
 		current, err := log.Read(1)
 		if err != nil {
 			return api.SnapshotRef{}, fmt.Errorf("placement: reread session journal: %w", err)

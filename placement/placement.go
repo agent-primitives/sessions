@@ -130,10 +130,10 @@ type Placer struct {
 	// guard before use.
 	guard *sessionGuard
 
-	// sessions tracks open harness connections and checkpoints per session UID. New gives each
-	// Placer its own; NewRegistry replaces it with one set shared by every Placer it routes to, so a
-	// stateful fork's checkpoint taken through one harness's Placer also covers a turn another Placer
-	// runs on the same session (ExecRequest.harness can differ from the session's default).
+	// sessions tracks checkpoints per session UID. New gives each Placer its own; NewRegistry
+	// replaces it with one set shared by every Placer it routes to, so a stateful fork's checkpoint
+	// taken through one harness's Placer also covers a turn another Placer runs on the same session
+	// (ExecRequest.harness can differ from the session's default).
 	sessions *sessionSet
 
 	// registry is the Registry this Placer was given to, or nil for a standalone Placer. It is set
@@ -143,10 +143,9 @@ type Placer struct {
 }
 
 // sessionSet is the per-session state a checkpoint coordinates on. It is keyed by session UID
-// alone, so Placers that share one see each other's connections and checkpoints.
+// alone, so Placers that share one see each other's checkpoints.
 type sessionSet struct {
-	mu   sync.Mutex
-	live map[string]map[*liveHarness]struct{} // session UID -> open harness connections
+	mu sync.Mutex
 	// checkpoints holds session UIDs fenced by a stateful Fork, Suspend or approval decision.
 	// While a session is in it, no harness connection can be opened for the session and no
 	// other operation can acquire its checkpoint mark.
@@ -155,12 +154,11 @@ type sessionSet struct {
 	shared bool
 }
 
-// busy reports whether any session has an open harness connection or a checkpoint in progress.
-// Entries are deleted when they drop to zero, so an idle set is empty.
+// busy reports whether any session has a checkpoint in progress.
 func (s *sessionSet) busy() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.live) > 0 || len(s.checkpoints) > 0
+	return len(s.checkpoints) > 0
 }
 
 // Dialer opens a Harness.Connect client to the harness an incarnation names and returns a closer for
@@ -793,7 +791,7 @@ func tcpDial(address string, opts []grpc.DialOption) (api.Harness, func() error,
 // retryable once that operation returns; session.Service maps it to codes.Aborted.
 var ErrCheckpointing = errors.New("placement: session is being checkpointed")
 
-// liveHarness is one registered harness connection and its idempotent cleanup.
+// liveHarness is one harness connection and its idempotent cleanup.
 type liveHarness struct {
 	harness api.Harness
 	cancel  context.CancelCauseFunc
@@ -812,13 +810,12 @@ func (l *liveHarness) end(cause error) error {
 	return l.err
 }
 
-// openHarness dials the incarnation's harness and registers the connection under the session so
-// connection registration and checkpoint-mark installation are atomic. The returned context is
-// cancelled when the connection is closed.
+// openHarness dials the incarnation's harness and refuses an already-held checkpoint mark before
+// returning the connection. The returned context is cancelled when the connection is closed.
 //
-// Registration is refused with ErrCheckpointing while a checkpoint of the session is in progress.
-// The check and registration happen under the same lock checkpoint marking takes, so a turn cannot
-// slip a stream in after the mark is installed.
+// Exec and Resume hold ordinary operation admission through connection close, so a stateful Fork
+// cannot install its mark concurrently. The final check still protects the connection boundary if a
+// mark was installed during compute allocation or by another guarded operation.
 func (p *Placer) openHarness(ctx context.Context, sessionUID string, inc api.Incarnation) (context.Context, *liveHarness, error) {
 	har, closeHarness, err := p.dial(inc)
 	if err != nil {
@@ -833,25 +830,12 @@ func (p *Placer) openHarness(ctx context.Context, sessionUID string, inc api.Inc
 		_ = l.end(context.Canceled)
 		return ctx, nil, fmt.Errorf("%w: session %q", ErrCheckpointing, sessionUID)
 	}
-	if p.sessions.live == nil {
-		p.sessions.live = map[string]map[*liveHarness]struct{}{}
-	}
-	if p.sessions.live[sessionUID] == nil {
-		p.sessions.live[sessionUID] = map[*liveHarness]struct{}{}
-	}
-	p.sessions.live[sessionUID][l] = struct{}{}
 	p.sessions.mu.Unlock()
 	return ctx, l, nil
 }
 
-// releaseHarness deregisters and closes a turn's harness connection when the turn returns.
+// releaseHarness closes a turn's harness connection when the turn returns.
 func (p *Placer) releaseHarness(ctx context.Context, sessionUID, incarnationID string, l *liveHarness) error {
-	p.sessions.mu.Lock()
-	delete(p.sessions.live[sessionUID], l)
-	if len(p.sessions.live[sessionUID]) == 0 {
-		delete(p.sessions.live, sessionUID)
-	}
-	p.sessions.mu.Unlock()
 	_, finish := observability.BeginDebug(context.WithoutCancel(ctx), p.logger, "placement", "close_harness",
 		"session_uid", sessionUID,
 		"incarnation_id", incarnationID,
@@ -872,32 +856,8 @@ func (p *Placer) refuseDuringCheckpoint(sessionUID string) error {
 	return nil
 }
 
-// beginCheckpoint marks the session as being checkpointed, so openHarness refuses new connections.
-// The caller holds ordinary operation admission through this call, so there can be no existing local
-// connection; taking the mark under the same session-set lock closes the mark-to-registration race.
-// Every successful call must be paired with endCheckpoint.
-//
-// Checkpoints do not nest: while another operation holds the mark, beginCheckpoint fails with
-// ErrCheckpointing and changes nothing. A second fork would otherwise mint a fence that fails the
-// first one's SUSPEND record after the parent is already cold, or checkpoint the parent again and
-// replace the snapshot the first one's remaining children clone from; a fork beside a Suspend
-// would fail the Suspend's record the same way.
-func (p *Placer) beginCheckpoint(sessionUID string) error {
-	p.sessions.mu.Lock()
-	defer p.sessions.mu.Unlock()
-	if err := p.sessions.setCheckpointLocked(sessionUID); err != nil {
-		return err
-	}
-	if len(p.sessions.live[sessionUID]) != 0 {
-		delete(p.sessions.checkpoints, sessionUID)
-		return fmt.Errorf("%w: session %q has an open harness connection", ErrSessionBusy, sessionUID)
-	}
-	return nil
-}
-
-// markCheckpoint excludes a stateful Fork during a guarded Suspend, approval decision,
-// or checked Resume fence acquisition.
-// The caller holds the session guard; marking does not close harness connections. It fails with
+// markCheckpoint excludes competing checkpoints and new harness connections. The caller holds
+// ordinary operation admission, so no other local turn can overlap it. It fails with
 // ErrCheckpointing, changing nothing, while another operation holds the mark.
 // Pair success with endCheckpoint.
 func (s *sessionSet) markCheckpoint(sessionUID string) error {
@@ -919,7 +879,7 @@ func (s *sessionSet) setCheckpointLocked(sessionUID string) error {
 	return nil
 }
 
-// endCheckpoint lifts the mark beginCheckpoint or markCheckpoint set.
+// endCheckpoint lifts the mark set by markCheckpoint.
 func (s *sessionSet) endCheckpoint(sessionUID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1024,7 +984,7 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 			return api.SnapshotRef{}, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend was being prepared", eventlog.ErrConflict, head, currentHead)
 		}
 	} else if memoryCheckpoint {
-		// Public Suspend revalidates the full checkpoint state immediately before capture.
+		// Public Suspend confirms that the append-only journal still has the records validated above.
 		current, err := log.Read(1)
 		if err != nil {
 			return api.SnapshotRef{}, fmt.Errorf("placement: reread session journal: %w", err)
@@ -1036,10 +996,6 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 		if currentHead != head {
 			return api.SnapshotRef{}, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend was being prepared", eventlog.ErrConflict, head, currentHead)
 		}
-		if err := controller.ValidateCheckpointState(current); err != nil {
-			return api.SnapshotRef{}, err
-		}
-		recs = current
 	}
 	// Pass the checkpoint the journal last recorded too, so the backend refuses compute holding a
 	// snapshot the journal never recorded (one an earlier Snapshot refused) instead of capturing it.
@@ -1179,10 +1135,10 @@ func (p *Placer) resumeApproval(log eventlog.Store, sessionUID string, state *co
 	return true, &api.ApprovalParkedError{Ref: api.ApprovalRef{ExecutionID: state.ExecutionID, ToolCallID: state.Call.ID, RequestSeq: record.Seq}}
 }
 
-// resumeFence checks the cursor after fencing older writers. A checked early mint has no
-// registered live connection yet, so hold the checkpoint mark until it completes: Fork must not
-// miss that mint and snapshot under a fence it can invalidate. Never hold the mark through Restore
-// or openHarness, which must still be able to register the turn.
+// resumeFence checks the cursor after fencing older writers. A checked early mint has no harness
+// connection yet, so hold the checkpoint mark until it completes: Fork must not miss that mint and
+// snapshot under a fence it can invalidate. Never hold the mark through Restore or openHarness,
+// which must still be able to open the turn's connection.
 func (p *Placer) resumeFence(log eventlog.Store, sessionUID string, expected *int64) (int64, error) {
 	if expected != nil {
 		if err := p.sessions.markCheckpoint(sessionUID); err != nil {
@@ -1589,6 +1545,17 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 	if err := p.refuseDuringCheckpoint(parentUID); err != nil {
 		return api.SnapshotRef{}, nil, err
 	}
+	// A memory snapshot captures the parent's RAM as it is now, so a historical fork can never
+	// succeed. Refuse it before operation admission, whose busy result would incorrectly invite a
+	// retry. The check under admission below closes movement after this preflight.
+	head, err := parent.Head()
+	if err != nil {
+		return api.SnapshotRef{}, nil, err
+	}
+	if atSeq != head {
+		return api.SnapshotRef{}, nil, fmt.Errorf("%w: harness %q requires %s, which can only fork at the log head (%d), not seq %d",
+			ErrUnplaceable, desc.ID, desc.Capabilities.Resumability, head, atSeq)
+	}
 	// Exclude a local turn through the read-to-mark window. If another checkpoint already owns the
 	// session, retain ErrCheckpointing rather than reporting its operation hold as ordinary traffic.
 	operationRelease, err := p.trySessionLock(parentUID)
@@ -1610,7 +1577,7 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 	// in-flight writer, so doing it first would let a fork that is then REFUSED as unplaceable still
 	// kill a turn racing on the parent — a request that changes nothing would leave the session worse
 	// off than before it was asked.
-	head, err := parent.Head()
+	head, err = parent.Head()
 	if err != nil {
 		return api.SnapshotRef{}, nil, err
 	}
@@ -1636,7 +1603,7 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 	}
 	// Atomically prevent a new stream from opening. The operation hold above excludes both running
 	// turns and pre-journal connection preparation, so no stream is cancelled by Fork.
-	if err := p.beginCheckpoint(parentUID); err != nil {
+	if err := p.sessions.markCheckpoint(parentUID); err != nil {
 		return api.SnapshotRef{}, nil, err
 	}
 	// The mark now excludes new local turns and competing checkpoints. Release ordinary operation
@@ -1682,21 +1649,19 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 	// under the same name, the replacement holds none of the parent's state, and every child cloned
 	// from it would run without it: a child's own compute is a clone with its own instance, which its
 	// FORK marker records in place of the parent's. Pass the instance the journal last recorded so
-	// the backend refuses a replacement (api.ErrMemoryStateLost). The records read here are the
-	// history the SUSPEND append below extends under its CAS on atSeq.
-	recs, err = parent.Read(1)
+	// the backend refuses a replacement (api.ErrMemoryStateLost). The records already validated
+	// above are the history the SUSPEND append below extends under its CAS on atSeq; this final read
+	// confirms that the append-only journal still has that head.
+	current, err := parent.Read(1)
 	if err != nil {
 		return api.SnapshotRef{}, nil, fmt.Errorf("placement: read parent journal: %w", err)
 	}
 	rereadHead := int64(0)
-	if len(recs) > 0 {
-		rereadHead = recs[len(recs)-1].Seq
+	if len(current) > 0 {
+		rereadHead = current[len(current)-1].Seq
 	}
 	if rereadHead != atSeq {
 		return api.SnapshotRef{}, nil, fmt.Errorf("%w: parent advanced from seq %d to %d while the fork was being prepared", eventlog.ErrConflict, atSeq, rereadHead)
-	}
-	if err := controller.ValidateCheckpointState(recs); err != nil {
-		return api.SnapshotRef{}, nil, err
 	}
 	// The parent's recorded checkpoint goes along, as in suspend, so a capture an earlier Snapshot
 	// refused is not captured again and handed to the children.

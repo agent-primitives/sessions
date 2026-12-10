@@ -748,14 +748,13 @@ func TestNewRegistryRejectsAPlacerWithACheckpointInProgress(t *testing.T) {
 	}
 }
 
-// The other interleaving: the turn passed every early check and is about to register its connection
-// when the fork's checkpoint begins. Registration must still be refused. (Suspend cannot begin while
-// a turn is past its early checks: the turn holds the session guard.)
-func TestForkRefusesAParentTurnRegisteringAsTheCheckpointBegins(t *testing.T) {
-	testForkRefusesARegisteringTurn(t)
+// A turn holds operation admission while its harness dial is in progress, so a stateful Fork must
+// refuse it before beginning a checkpoint.
+func TestForkRefusesAParentTurnWhileHarnessDialIsInProgress(t *testing.T) {
+	testForkRefusesADialingTurn(t)
 }
 
-func testForkRefusesARegisteringTurn(t *testing.T) {
+func testForkRefusesADialingTurn(t *testing.T) {
 	t.Helper()
 	hs := startHarnessServer(t, echoagent.Harness{})
 	store, err := sqlitelog.Open(":memory:")
@@ -786,7 +785,7 @@ func testForkRefusesARegisteringTurn(t *testing.T) {
 	}
 	select {
 	case err := <-execErr:
-		t.Fatalf("refused Fork ended the registering turn: %v", err)
+		t.Fatalf("refused Fork ended the dialing turn: %v", err)
 	default:
 	}
 	close(release)
@@ -794,7 +793,7 @@ func testForkRefusesARegisteringTurn(t *testing.T) {
 	select {
 	case <-execErr:
 	case <-time.After(10 * time.Second):
-		t.Fatal("cancelled registering turn did not return")
+		t.Fatal("cancelled dialing turn did not return")
 	}
 }
 

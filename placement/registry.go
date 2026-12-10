@@ -78,21 +78,20 @@ func WithReservedNames(names ...string) RegistryOption {
 // caller does not specify one, and must itself be registered: a default that resolves to nothing
 // would turn every unqualified request into an error at call time rather than at startup.
 //
-// The placers are switched to the Registry's shared session guard and its shared set of
-// per-session connections and checkpoint marks; Add does the same for a Placer added later.
+// The placers are switched to the Registry's shared session guard and its shared set of per-session
+// checkpoint marks; Add does the same for a Placer added later.
 // session.Service routes a turn by ExecRequest.harness but a Suspend or Fork by the session's
 // recorded harness, so the two can land on different Placers; sharing them is what lets Suspend
 // refuse a turn and a stateful fork refuse a journaled incomplete turn, whichever Placer runs it.
 // Separate Registries do not fence each other.
 //
 // NewRegistry rejects a Placer that already belongs to a registry, and one with an operation in
-// progress: an Exec, Suspend or Resume holding the session guard, an open harness connection, or a
-// checkpoint mark. Replacing its guard and set would orphan them, so a later Suspend would not be
-// refused by that operation and a later checkpoint would neither end nor refuse its turn. A Placer
-// that has run operations and is now idle holds nothing and is accepted. The check cannot see an
-// operation that starts while NewRegistry runs, and the guard and set are replaced without
-// synchronization, so NewRegistry must not run concurrently with any method of the placers it is
-// given: build the registry before serving.
+// progress: an Exec, Suspend or Resume holding the session guard, or a checkpoint mark. Replacing
+// its guard and set would orphan them, so a later Suspend would not be refused by that operation and
+// a later checkpoint would neither end nor refuse its turn. A Placer that has run operations and is
+// now idle holds nothing and is accepted. The check cannot see an operation that starts while
+// NewRegistry runs, and the guard and set are replaced without synchronization, so NewRegistry must
+// not run concurrently with any method of the placers it is given: build the registry before serving.
 func NewRegistry(defaultHarness string, placers map[string]*Placer, opts ...RegistryOption) (*Registry, error) {
 	if len(placers) == 0 {
 		return nil, errors.New("placement: registry needs at least one harness")
@@ -150,14 +149,13 @@ func NewRegistry(defaultHarness string, placers map[string]*Placer, opts ...Regi
 // static or not: the caller decides whether a repeat registration is the same harness before it
 // builds a Placer, and an existing entry is never replaced.
 //
-// On success p shares the Registry's session guard and its per-session connections and checkpoint
-// marks, exactly as the Placers given to NewRegistry do: an operation on a session through p and
-// one through any other Placer in this Registry refuse to overlap with ErrSessionBusy, and a
-// stateful fork through either refuses a turn through the other without ending it. Add refuses a p that
-// belongs to another Registry or has an operation in progress, as NewRegistry does; the check
-// cannot see an operation that starts while Add runs, so p must not be in use until Add returns.
-// Adding a Placer already in this Registry under another name shares nothing new. A refused p is
-// left untouched.
+// On success p shares the Registry's session guard and its per-session checkpoint marks, exactly as
+// the Placers given to NewRegistry do: an operation on a session through p and one through any other
+// Placer in this Registry refuse to overlap with ErrSessionBusy, and a stateful fork through either
+// refuses a turn through the other without ending it. Add refuses a p that belongs to another
+// Registry or has an operation in progress, as NewRegistry does; the check cannot see an operation
+// that starts while Add runs, so p must not be in use until Add returns. Adding a Placer already in
+// this Registry under another name shares nothing new. A refused p is left untouched.
 func (r *Registry) Add(name string, p *Placer) error {
 	if name == "" || p == nil {
 		return errors.New("placement: Add needs a name and a placer")

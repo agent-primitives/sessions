@@ -211,6 +211,48 @@ func TestStatefulForkRefusesAnIncompleteTurn(t *testing.T) {
 	}
 }
 
+// A historical memory fork can never succeed, so that permanent precondition takes precedence over
+// a live turn's retryable session-busy refusal.
+func TestHistoricalStatefulForkDuringLiveExecIsFailedPrecondition(t *testing.T) {
+	inner := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = inner.Close() })
+	model := &parkingModel{called: make(chan struct{})}
+	var snapshots atomic.Int32
+	c := checkpointClient(t, &memoryBackend{Backend: inner, onSnapshot: func() { snapshots.Add(1) }}, model)
+	sess := mustCreate(t, c)
+
+	execErr := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { execErr <- execHiContext(ctx, c, sess) }()
+	select {
+	case <-model.called:
+	case <-time.After(10 * time.Second):
+		t.Fatal("turn never reached the model call")
+	}
+	_, err := c.Fork(t.Context(), &v1.ForkRequest{Session: sess, AtSeq: 1})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("historical Fork during Exec = %v, want FailedPrecondition", err)
+	}
+	if details := status.Convert(err).Details(); len(details) != 0 {
+		t.Fatalf("historical Fork details = %v, want no retryable or incomplete-turn reason", details)
+	}
+	if got := snapshots.Load(); got != 0 {
+		t.Fatalf("historical Fork took %d snapshot(s)", got)
+	}
+	select {
+	case err := <-execErr:
+		t.Fatalf("historical Fork ended Exec: %v", err)
+	default:
+	}
+	cancel()
+	select {
+	case <-execErr:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled Exec never returned")
+	}
+}
+
 // A turn that arrives while the session is being checkpointed is refused, retryably: by the session
 // guard during a Suspend, by the checkpoint mark during a stateful fork.
 func TestExecDuringACheckpointIsAborted(t *testing.T) {

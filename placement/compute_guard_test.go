@@ -403,7 +403,7 @@ func TestComputeGuard(t *testing.T) {
 		{name: "dial failure", ops: both, want: guardReleases, cause: errGuardInjected, setup: func(e *guardEnv) {
 			e.dialErr(errGuardInjected)
 		}},
-		{name: "checkpoint at registration", ops: both, want: guardSkips, cause: ErrCheckpointing, setup: func(e *guardEnv) {
+		{name: "checkpoint before harness open", ops: both, want: guardSkips, cause: ErrCheckpointing, setup: func(e *guardEnv) {
 			e.log.onConfirm = func() {
 				if err := e.p.sessions.markCheckpoint(e.uid); err != nil {
 					e.t.Fatal(err)

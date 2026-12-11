@@ -322,6 +322,7 @@ type Store struct {
 	forkOwnerMu    sync.Mutex
 	forkOwner      int
 	forkLock       *forkOwnerLock
+	liveForks      map[string]struct{} // batch IDs guarded by forkOwnerMu
 }
 
 // Open opens (creating if needed) the sqlite database at path and migrates it to SchemaVersion.
@@ -414,11 +415,15 @@ func immediateDSN(path string) string {
 	return path[:pos+1] + param + "&" + query
 }
 
-// Close closes the journal and releases fork reservation ownership. The caller must first stop
-// serving requests so in-flight forks cannot continue runtime work after releasing ownership.
+// Close closes the journal and releases fork reservation ownership. If there is a live fork
+// reservation, Close returns ErrForksInFlight without closing the store or releasing its slot.
+// Stop admitting requests and retry Close after the in-flight forks finish.
 func (s *Store) Close() error {
 	s.forkOwnerMu.Lock()
 	defer s.forkOwnerMu.Unlock()
+	if len(s.liveForks) != 0 {
+		return ErrForksInFlight
+	}
 	err := s.db.Close()
 	if s.forkLock != nil {
 		err = errors.Join(err, s.forkLock.close())

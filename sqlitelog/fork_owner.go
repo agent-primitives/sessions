@@ -60,9 +60,9 @@ func (s *Store) forkJournalPath(ctx context.Context) (string, error) {
 	return path, err
 }
 
+// forkReservationOwner is called with forkOwnerMu held, so Close cannot release the slot
+// between acquiring it and recording the live reservation.
 func (s *Store) forkReservationOwner(ctx context.Context) (int, error) {
-	s.forkOwnerMu.Lock()
-	defer s.forkOwnerMu.Unlock()
 	if s.forkLock != nil {
 		return s.forkOwner, nil
 	}

@@ -9,6 +9,9 @@ import (
 	"github.com/agent-primitives/sessions/api"
 )
 
+// ErrForksInFlight means Close left the store open because at least one fork is still live.
+var ErrForksInFlight = errors.New("sqlitelog: cannot close store with live fork reservations")
+
 func migrateV11ToV12(tx *sql.Tx) error {
 	_, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN fork_batch TEXT NOT NULL DEFAULT '';
 		ALTER TABLE sessions ADD COLUMN fork_owner INTEGER NOT NULL DEFAULT 0;
@@ -19,10 +22,14 @@ func migrateV11ToV12(tx *sql.Tx) error {
 
 // ReserveFork stores all inherited metadata without exposing any child through SessionInfo or
 // ListSessions. The first child UID identifies the batch. Collision never overwrites a session.
+// A successful reservation prevents Close until publication commits or the caller ends the fork
+// with AbortFork. The caller must use the reserving Store to publish or abort the batch.
 func (s *Store) ReserveFork(ctx context.Context, children []SessionMeta) (string, error) {
 	if len(children) == 0 || children[0].UID == "" {
 		return "", errors.New("sqlitelog: empty fork reservation")
 	}
+	s.forkOwnerMu.Lock()
+	defer s.forkOwnerMu.Unlock()
 	owner, err := s.forkReservationOwner(ctx)
 	if err != nil {
 		return "", err
@@ -41,7 +48,14 @@ func (s *Store) ReserveFork(ctx context.Context, children []SessionMeta) (string
 			return "", err
 		}
 	}
-	return batch, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	if s.liveForks == nil {
+		s.liveForks = make(map[string]struct{})
+	}
+	s.liveForks[batch] = struct{}{}
+	return batch, nil
 }
 
 // PublishFork makes the whole batch visible. prepare renders the response in child order before
@@ -79,12 +93,29 @@ func (s *Store) PublishFork(ctx context.Context, batch string, prepare func([]Se
 	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET fork_batch='', fork_owner=0 WHERE fork_batch=?`, batch); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.finishFork(batch)
+	return nil
 }
 
-// AbortFork tombstones a batch without publishing it, keeping journals and allocation evidence.
-// It is safe to retry; a batch which already committed publication is no longer reserved.
+// AbortFork ends a live fork and tombstones its batch, keeping journals and allocation evidence.
+// The caller must stop all runtime and publication work on the batch before calling AbortFork.
+// Even if the write fails, the batch no longer blocks Close; later recovery can retry the
+// tombstone. It is safe to retry; a batch which committed publication is no longer reserved.
 func (s *Store) AbortFork(ctx context.Context, batch string) error {
+	defer s.finishFork(batch)
+	return s.abortFork(ctx, batch)
+}
+
+func (s *Store) finishFork(batch string) {
+	s.forkOwnerMu.Lock()
+	defer s.forkOwnerMu.Unlock()
+	delete(s.liveForks, batch)
+}
+
+func (s *Store) abortFork(ctx context.Context, batch string) error {
 	if batch == "" {
 		return errors.New("sqlitelog: empty fork batch")
 	}
@@ -181,7 +212,7 @@ func (s *Store) abortOwnerForks(ctx context.Context, owner int) error {
 		if err != nil {
 			return err
 		}
-		if err := s.AbortFork(ctx, batch); err != nil {
+		if err := s.abortFork(ctx, batch); err != nil {
 			return err
 		}
 	}

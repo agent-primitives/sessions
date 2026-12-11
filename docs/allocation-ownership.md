@@ -67,7 +67,10 @@ allocation; its evidence is persisted. Resource confirmation/release never auto-
 
 Version 10 adds the resource plan tables. At startup the daemon recovers only abandoned fork
 reservations; an embedding host can also call `Store.RecoverForks`. A SQLite lock on a reusable
-`JOURNAL.fork-lock.N` slot distinguishes a live owner from abandonment without a timer. Do not
-remove or replace these files while the journal is open. A plain open does not recover batches.
-Rollout steps are in
+`JOURNAL.fork-lock.N` slot distinguishes a live owner from abandonment without a timer. Treat
+these files like SQLite's `-wal` and `-shm` files: never remove, rename, or replace them while any
+host has the journal open. Do not open the journal through hard-link aliases; SQLite can use
+different WAL files for the same database and corrupt it. `Store.Close` returns `ErrForksInFlight`
+and leaves the lock held if any reservation is live. Stop admitting requests, let them publish or
+abort, and retry Close. A plain open does not recover batches. Rollout steps are in
 [spec §18](../spec.md#18-versioning-and-compatibility).

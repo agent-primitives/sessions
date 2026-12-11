@@ -2554,12 +2554,15 @@ The reference implementation protects the integrity of the record, not access to
   - Version 12 adds hidden fork batches and their recovery owner slots without rewriting existing
     rows' journals. Stop all older writers and back up the database and WAL before migration.
     Older binaries refuse v12 on open; the stamp cannot fence already-open writers. There is no
-    downgrade migration. Each reserving Store holds an exclusive SQLite write lock on a separate
-    `JOURNAL.fork-lock.N` slot file until Close or process exit. The daemon (or an embedding host
+    downgrade migration. Each reserving Store holds a SQLite `BEGIN IMMEDIATE` write transaction
+    on a separate `JOURNAL.fork-lock.N` slot file until Close or process exit. `Store.Close` refuses
+    to close while any reservation is live; drain forks and retry. The daemon (or an embedding host
     calling `sqlitelog.Store.RecoverForks`) recovers only slots it can lock; it skips live owners.
-    Multiple daemons can continue sharing the journal under SQLite's filesystem locking requirements.
-    Do not remove or replace slot files while any host has the journal open. Merely opening a Store
-    does not recover or expose batches; a new reserver recovers the slot it claims before using it.
+    Multiple daemons can share the journal under SQLite's filesystem locking requirements. Treat
+    slot files like SQLite's `-wal` and `-shm` files: never remove, rename, or replace them while any
+    host has the journal open. Do not open a WAL journal through hard-link aliases; SQLite may use
+    different WAL files for the same database and corrupt it. Merely opening a Store does not
+    recover or expose batches; a new reserver recovers the slot it claims before using it.
   - Version 11 changes no table and rewrites no event. Its stamp marks a journal whose new
     `MODEL_CALL` records may carry `result_correlation = BY_ID` and whose provider-result `OUTPUT`
     records may carry `model_call_id`. Existing calls and outputs retain positional behavior and

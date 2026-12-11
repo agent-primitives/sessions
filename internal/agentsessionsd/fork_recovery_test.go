@@ -2,6 +2,7 @@ package agentsessionsd
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log/slog"
 	"net/url"
@@ -77,18 +78,23 @@ func TestStartupRecoversAbandonedForkWithoutAbortingAnotherDaemon(t *testing.T) 
 		t.Fatal(ctx.Err())
 	}
 
-	// The embedders use another Store just as a third process would. Close releases ownership
-	// with a durable reservation still pending, simulating abandonment without time guesses.
+	// Leave a separate reservation behind by failing its tombstone write after runtime work
+	// has stopped. Closing that Store makes the unfinished reservation safe to recover.
 	abandoned, err := sqlitelog.Open(uri)
 	if err != nil {
 		t.Fatal(err)
 	}
 	const orphan = "abandoned-child"
-	_, err = abandoned.ReserveFork(ctx, []sqlitelog.SessionMeta{{UID: orphan, ParentUID: parentUID}})
-	if closeErr := abandoned.Close(); closeErr != nil {
-		t.Fatal(closeErr)
-	}
+	batch, err := abandoned.ReserveFork(ctx, []sqlitelog.SessionMeta{{UID: orphan, ParentUID: parentUID}})
 	if err != nil {
+		t.Fatal(err)
+	}
+	abortCtx, cancelAbort := context.WithCancel(ctx)
+	cancelAbort()
+	if err := abandoned.AbortFork(abortCtx, batch); !errors.Is(err, context.Canceled) {
+		t.Fatalf("abandoning fork: got %v, want canceled tombstone write", err)
+	}
+	if err := abandoned.Close(); err != nil {
 		t.Fatal(err)
 	}
 	// Use a different URI spelling for the same journal and lock namespace.

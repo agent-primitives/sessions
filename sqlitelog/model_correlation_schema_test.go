@@ -10,7 +10,7 @@ import (
 	"github.com/agent-primitives/sessions/sqlitelog"
 )
 
-func TestV10ToV11MigrationIsStampOnly(t *testing.T) {
+func TestV10MigrationPreservesUncorrelatedEvents(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v10.db")
 	s := mustOpen(t, path)
 	log := s.Session("legacy")
@@ -23,12 +23,13 @@ func TestV10ToV11MigrationIsStampOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-	setUserVersion(t, path, 10)
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeSchema := queryValues(t, raw, `SELECT * FROM sqlite_schema ORDER BY name`)
+	if _, err := raw.Exec(`DROP INDEX sessions_reserved_fork_batch; DROP INDEX sessions_unfinished_fork; ALTER TABLE sessions DROP COLUMN fork_owner; ALTER TABLE sessions DROP COLUMN fork_batch; PRAGMA user_version=10;`); err != nil {
+		t.Fatal(err)
+	}
 	beforeEvents := queryValues(t, raw, `SELECT * FROM events ORDER BY session,seq`)
 	raw.Close()
 
@@ -45,11 +46,8 @@ func TestV10ToV11MigrationIsStampOnly(t *testing.T) {
 	if got := readUserVersion(t, path); got != sqlitelog.SchemaVersion {
 		t.Fatalf("user_version=%d, want %d", got, sqlitelog.SchemaVersion)
 	}
-	if after := queryValues(t, raw, `SELECT * FROM sqlite_schema ORDER BY name`); !reflect.DeepEqual(after, beforeSchema) {
-		t.Fatalf("stamp-only migration changed schema:\nbefore=%v\nafter=%v", beforeSchema, after)
-	}
 	if after := queryValues(t, raw, `SELECT * FROM events ORDER BY session,seq`); !reflect.DeepEqual(after, beforeEvents) {
-		t.Fatalf("stamp-only migration changed events:\nbefore=%v\nafter=%v", beforeEvents, after)
+		t.Fatalf("migration changed events:\nbefore=%v\nafter=%v", beforeEvents, after)
 	}
 }
 

@@ -305,6 +305,9 @@ func Run(args []string, opts ...Option) error {
 		return fmt.Errorf("open journal %s: %w", *journal, err)
 	}
 	defer func() { _ = store.Close() }()
+	if err := store.RecoverForks(context.Background()); err != nil {
+		return fmt.Errorf("recover unfinished forks: %w", err)
+	}
 
 	registry, closeBackends, err := harnessRegistry(*model, remotes, modelFn, streamFn, logger, executors, extraBackends, extraOpts...)
 	if err != nil {

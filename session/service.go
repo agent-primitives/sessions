@@ -892,6 +892,13 @@ func (s *Service) Replay(req *v1.ReplayRequest, stream v1.Sessions_ReplayServer)
 	if err := s.authorize(ctx, v1.Sessions_Replay_FullMethodName, req.GetSession(), api.ActionRead); err != nil {
 		return err
 	}
+	published, err := s.store.IsSessionPublished(ctx, req.GetSession())
+	if err != nil {
+		return sessionStoreError(err, req.GetSession())
+	}
+	if !published {
+		return nil // Unknown and unpublished UIDs both produce an empty stream.
+	}
 	var recordsSent int
 	_, finish := observability.Begin(ctx, s.logger, "session", "replay",
 		"session_uid", req.GetSession(),
@@ -941,8 +948,7 @@ func (s *Service) Fork(ctx context.Context, req *v1.ForkRequest) (response *v1.F
 		return nil, err
 	}
 	if s.auth != nil {
-		// Copied records can create unbound child rows before metadata publication.
-		// Owned forks need an atomic owner-before-log reservation seam.
+		// Fork reservation does not assign owners. Owned forks need an owner-before-log contract.
 		return nil, status.Error(codes.FailedPrecondition, "owned fork publication is unavailable")
 	}
 	var childrenCreated int
@@ -974,7 +980,6 @@ func (s *Service) Fork(ctx context.Context, req *v1.ForkRequest) (response *v1.F
 	if err != nil {
 		return nil, err
 	}
-	s.chainTrace(ctx, req.GetSession())
 	count := int(req.GetCount())
 	if count <= 0 {
 		count = 1
@@ -1012,45 +1017,46 @@ func (s *Service) Fork(ctx context.Context, req *v1.ForkRequest) (response *v1.F
 			// Identity is not inherited; per-child principals are rejected before placement.
 			Annotations: parentInfo.Annotations, Origin: parentInfo.Origin, Labels: childLabels,
 		}
-		log := s.store.SessionLog(uid)
-		if meta.ModelPolicy || meta.ModelPolicyEligible {
-			// First child-row visibility must include its inherited route/default and policy bit,
-			// even if a later clone fails or the process exits before fan-out finalization.
-			log = s.store.ForkSessionLog(meta)
-		}
 		metadata = append(metadata, meta)
-		children = append(children, placement.ForkChild{UID: uid, Log: log})
+		children = append(children, placement.ForkChild{UID: uid, Log: s.store.SessionLog(uid)})
 	}
-	// Each child is published at its first fence during the fan-out, so its chain starts here. A
-	// failed or refused fan-out keeps every stamp, including those of children it never published;
-	// they are telemetry only and unreachable.
+	batch, err := s.store.ReserveFork(ctx, metadata)
+	if err != nil {
+		if cause := ctx.Err(); cause != nil {
+			return nil, withStatusCause(status.FromContextError(cause).Code(), cause)
+		}
+		return nil, forkError(req.GetSession(), err)
+	}
+	defer func() {
+		if childrenCreated != 0 {
+			return
+		}
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if abortErr := s.store.AbortFork(abortCtx, batch); abortErr != nil {
+			observability.Logger(ctx, s.logger).Error("tombstone reserved fork failed", "fork_batch", batch, "error", abortErr)
+		}
+	}()
+	s.chainTrace(ctx, req.GetSession())
 	for _, child := range children {
 		s.recordTrace(ctx, child.UID)
 	}
-	// The fan-out is all-or-nothing: Placer.Fork rolls back everything it provisioned on failure,
-	// so children_created stays 0 rather than reporting compute that no longer exists.
-	if err := placer.Fork(ctx, parent, req.GetSession(), children, atSeq); err != nil {
+	out := make([]*v1.Session, 0, len(children))
+	if err := placer.ForkAndPublish(ctx, parent, req.GetSession(), children, atSeq, func() error {
+		return s.store.PublishFork(ctx, batch, func(infos []sqlitelog.SessionInfo) error {
+			for _, info := range infos {
+				child, err := sessionProto(info)
+				if err != nil {
+					return err
+				}
+				out = append(out, child)
+			}
+			return nil
+		})
+	}); err != nil {
 		return nil, forkError(req.GetSession(), err)
 	}
 	childrenCreated = len(children)
-	// Finalize metadata after the fan-out as before. Modern children already inherited admission
-	// metadata atomically at their first fence; legacy children retain their publication behavior.
-	// Neither handle construction nor a refused/unprovisioned fork creates phantom rows.
-	out := make([]*v1.Session, 0, len(children))
-	for i, child := range children {
-		if err := s.store.PutSession(metadata[i]); err != nil {
-			return nil, hostInternalError("fork: record child %q: %v", child.UID, err)
-		}
-		info, err := s.store.SessionInfo(child.UID)
-		if err != nil {
-			return nil, sessionStoreError(err, child.UID)
-		}
-		childProto, err := sessionProto(info)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, childProto)
-	}
 	return &v1.ForkResponse{Children: out}, nil
 }
 

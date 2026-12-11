@@ -87,8 +87,8 @@ const (
 // provide required-mode deployment or transport assembly.
 type SessionsClient interface {
 	CreateSession(ctx context.Context, in *CreateSessionRequest, opts ...grpc.CallOption) (*Session, error)
-	// GetSession remains available for audit after deletion, including metadata and deletion intent
-	// time.
+	// An unpublished fork child is NOT_FOUND, including after a failed fork. A published session
+	// remains available for audit after deletion, including metadata and deletion intent time.
 	GetSession(ctx context.Context, in *GetSessionRequest, opts ...grpc.CallOption) (*Session, error)
 	ListSessions(ctx context.Context, in *ListSessionsRequest, opts ...grpc.CallOption) (*ListSessionsResponse, error)
 	// DeleteSession commits irreversible soft-deletion intent for a known UID. The host atomically
@@ -112,7 +112,8 @@ type SessionsClient interface {
 	// fence or compute-projection changes. Clients must inspect deletion_state, not infer reclamation
 	// from an OK status.
 	//
-	// Empty uid is INVALID_ARGUMENT; an unknown nonempty uid is NOT_FOUND without creating a row.
+	// Empty uid is INVALID_ARGUMENT; an unknown nonempty uid (including an unpublished fork child)
+	// is NOT_FOUND without creating a row.
 	// Overlap with a mutation in the same Registry/host is ABORTED before mutation, without canceling
 	// the holder; retry after it finishes. Storage faults are INTERNAL, cancellation/deadline retain
 	// CANCELLED/DEADLINE_EXCEEDED. An error or lost reply after intent commits cannot undo the hidden
@@ -126,8 +127,9 @@ type SessionsClient interface {
 	// Exec runs one execution/turn. The live stream carries committed LogRecords plus
 	// ephemeral Deltas; Replay re-delivers committed records only (read-only).
 	Exec(ctx context.Context, in *ExecRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecUpdate], error)
-	// Raw read-only audit: remains available for tombstoned UIDs, including LIFECYCLE_DELETE records.
-	// Unlike controller replay, this does not reconstruct or run the harness.
+	// Raw read-only audit: remains available for deleted published sessions, including their
+	// LIFECYCLE_DELETE records. An unpublished fork child returns no records. Unlike controller
+	// replay, this does not reconstruct or run the harness.
 	Replay(ctx context.Context, in *ReplayRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[LogRecord], error)
 	// Implemented durable approval decisions for STATELESS_REPLAY and REQUIRES_MEMORY_SNAPSHOT
 	// executions.
@@ -185,14 +187,16 @@ type SessionsClient interface {
 	// transport failures. Snapshots and unresolved requests are retained indefinitely; there is no
 	// approval expiry or automatic decision.
 	Resume(ctx context.Context, in *ResumeRequest, opts ...grpc.CallOption) (*Session, error)
-	// The differentiator: branch a session at a sequence into 1..128 children (ForkRequest.count).
+	// Branch a session at a sequence into 1..128 children (ForkRequest.count).
+	// All children are published together after the entire fan-out succeeds. Before publication
+	// ListSessions omits them, Replay returns no records for them, and GetSession, Exec, Resume,
+	// Fork, and DeleteSession return NOT_FOUND for their UIDs. Failed forks never publish children;
+	// cleanup intent does not mean compute was reclaimed.
 	// A STATELESS_REPLAY fork leaves the parent untouched. Forking a REQUIRES_MEMORY_SNAPSHOT
 	// harness, which only forks at the head, first checkpoints the parent once for the whole fan-out
 	// (it suspends, and a SUSPEND event lands on its chain) and clones every child from that
-	// snapshot. If the fan-out then fails, the checkpoint is not rolled back and the parent is not
-	// resumed automatically. A pending approval keeps it parked, and a turn can run on it while the
-	// failed children are stopped. A retry must fork at the new head (at_seq <= 0, or the new head's
-	// seq).
+	// snapshot. A committed checkpoint is not rolled back on failure; the parent is not resumed
+	// automatically. A retry must fork at the new head (at_seq <= 0, or the new head's seq).
 	Fork(ctx context.Context, in *ForkRequest, opts ...grpc.CallOption) (*ForkResponse, error)
 }
 
@@ -391,8 +395,8 @@ func (c *sessionsClient) Fork(ctx context.Context, in *ForkRequest, opts ...grpc
 // provide required-mode deployment or transport assembly.
 type SessionsServer interface {
 	CreateSession(context.Context, *CreateSessionRequest) (*Session, error)
-	// GetSession remains available for audit after deletion, including metadata and deletion intent
-	// time.
+	// An unpublished fork child is NOT_FOUND, including after a failed fork. A published session
+	// remains available for audit after deletion, including metadata and deletion intent time.
 	GetSession(context.Context, *GetSessionRequest) (*Session, error)
 	ListSessions(context.Context, *ListSessionsRequest) (*ListSessionsResponse, error)
 	// DeleteSession commits irreversible soft-deletion intent for a known UID. The host atomically
@@ -416,7 +420,8 @@ type SessionsServer interface {
 	// fence or compute-projection changes. Clients must inspect deletion_state, not infer reclamation
 	// from an OK status.
 	//
-	// Empty uid is INVALID_ARGUMENT; an unknown nonempty uid is NOT_FOUND without creating a row.
+	// Empty uid is INVALID_ARGUMENT; an unknown nonempty uid (including an unpublished fork child)
+	// is NOT_FOUND without creating a row.
 	// Overlap with a mutation in the same Registry/host is ABORTED before mutation, without canceling
 	// the holder; retry after it finishes. Storage faults are INTERNAL, cancellation/deadline retain
 	// CANCELLED/DEADLINE_EXCEEDED. An error or lost reply after intent commits cannot undo the hidden
@@ -430,8 +435,9 @@ type SessionsServer interface {
 	// Exec runs one execution/turn. The live stream carries committed LogRecords plus
 	// ephemeral Deltas; Replay re-delivers committed records only (read-only).
 	Exec(*ExecRequest, grpc.ServerStreamingServer[ExecUpdate]) error
-	// Raw read-only audit: remains available for tombstoned UIDs, including LIFECYCLE_DELETE records.
-	// Unlike controller replay, this does not reconstruct or run the harness.
+	// Raw read-only audit: remains available for deleted published sessions, including their
+	// LIFECYCLE_DELETE records. An unpublished fork child returns no records. Unlike controller
+	// replay, this does not reconstruct or run the harness.
 	Replay(*ReplayRequest, grpc.ServerStreamingServer[LogRecord]) error
 	// Implemented durable approval decisions for STATELESS_REPLAY and REQUIRES_MEMORY_SNAPSHOT
 	// executions.
@@ -489,14 +495,16 @@ type SessionsServer interface {
 	// transport failures. Snapshots and unresolved requests are retained indefinitely; there is no
 	// approval expiry or automatic decision.
 	Resume(context.Context, *ResumeRequest) (*Session, error)
-	// The differentiator: branch a session at a sequence into 1..128 children (ForkRequest.count).
+	// Branch a session at a sequence into 1..128 children (ForkRequest.count).
+	// All children are published together after the entire fan-out succeeds. Before publication
+	// ListSessions omits them, Replay returns no records for them, and GetSession, Exec, Resume,
+	// Fork, and DeleteSession return NOT_FOUND for their UIDs. Failed forks never publish children;
+	// cleanup intent does not mean compute was reclaimed.
 	// A STATELESS_REPLAY fork leaves the parent untouched. Forking a REQUIRES_MEMORY_SNAPSHOT
 	// harness, which only forks at the head, first checkpoints the parent once for the whole fan-out
 	// (it suspends, and a SUSPEND event lands on its chain) and clones every child from that
-	// snapshot. If the fan-out then fails, the checkpoint is not rolled back and the parent is not
-	// resumed automatically. A pending approval keeps it parked, and a turn can run on it while the
-	// failed children are stopped. A retry must fork at the new head (at_seq <= 0, or the new head's
-	// seq).
+	// snapshot. A committed checkpoint is not rolled back on failure; the parent is not resumed
+	// automatically. A retry must fork at the new head (at_seq <= 0, or the new head's seq).
 	Fork(context.Context, *ForkRequest) (*ForkResponse, error)
 	mustEmbedUnimplementedSessionsServer()
 }

@@ -285,7 +285,8 @@ no flattened lifecycle enum.
 
 - `SES-9`: `ListSessions` MUST enumerate sessions from durable metadata, including sessions with no
   events. `project` is an exact-match filter; empty selects the default project. A deleted session
-  (§5.4) MUST be omitted, and omitted before paging, so it takes no slot of a page.
+  (§5.4) and an unpublished fork child (`OPS-27`) MUST be omitted before paging, so neither
+  takes a page slot.
 - `SES-10`: Paging MUST be keyset over `(create_time DESC, uid ASC)`. A `page_token` the host
   cannot parse MUST be `INVALID_ARGUMENT`. `next_page_token` is empty on the last page.
 - `SES-11`: A `page_size` of 0 or less selects the server default (50 in the reference host). A
@@ -422,8 +423,9 @@ no flattened lifecycle enum.
   rather than round-tripping through domain events. It returns the stored hashes without
   verifying or recomputing them.
 - The reference host returns an empty, successful stream for an unknown or empty session on
-  `Replay`; it does not return `NOT_FOUND`.
-- `Replay` of a deleted session MUST keep returning its records, including `LIFECYCLE_DELETE`.
+  `Replay`; it does not return `NOT_FOUND`. An unpublished fork child is treated as unknown.
+- `Replay` of a published, deleted session MUST keep returning its records, including
+  `LIFECYCLE_DELETE`.
 
 ### 6.7 Session and harness stores
 
@@ -489,14 +491,16 @@ reads the catalog that registration writes; the reference daemon does.
   Once it returns, every journal the store returns for the session refuses writes (`LOG-19`),
   including on other hosts sharing the store (older binaries are `OPS-36`), and `PutSession` and
   `PutSessionOnActiveHarness` refuse with `eventlog.ErrDeleted`.
-- `STORE-6`: `SessionLog(uid)` and `ForkSessionLog(meta)` MUST write nothing when called. A
-  `ForkSessionLog` handle MUST commit `meta` in the transaction of its first `NewFence`, so a fork
-  child refused or not provisioned before that fence leaves no session, and a child with a fence
-  has its inherited metadata (`SES-18`). The reference host takes children whose metadata carries
-  a model-policy flag through `ForkSessionLog`, and writes every child's metadata again with
-  `PutSession` after the fan-out.
-- `STORE-7`: Every journal `SessionLog` and `ForkSessionLog` return MUST implement the deletion
-  preflight `CheckWritable` (`LOG-19`); their `eventlog.SessionJournal` result type requires it,
+- `STORE-6`: `SessionLog(uid)` MUST write nothing when called. `IsSessionPublished` MUST
+  report whether the session exists and is public (including after deletion) without decoding
+  metadata or journal projections, so public Replay can read the journal independently.
+  `ReserveFork` MUST atomically reserve fresh child UIDs and inherited metadata, including
+  model-policy flags (`SES-18`), without publishing them. The journal remains accessible to the
+  host to perform the fork.
+  `PublishFork` MUST publish the whole batch, including preparing the response before commit,
+  or publish none. `AbortFork` MUST tombstone the reserved batch without making it visible.
+- `STORE-7`: Every journal `SessionLog` returns MUST implement the deletion
+  preflight `CheckWritable` (`LOG-19`); its `eventlog.SessionJournal` result type requires it,
   and a journal that wraps another MUST forward it. `CheckWritable` writes nothing. It MUST return
   an error wrapping `eventlog.ErrDeleted` once `DeleteSession` of the session has returned,
   including on other hosts sharing the store, and `nil` for a session that is active or has no
@@ -1314,10 +1318,9 @@ records only.
   the reference host the exclusion is per `Registry` (one host). For `Exec`, `Resume`, `Suspend`,
   `Approve`, and `CloseApproval` it covers two phases: the session lookup and routing, and the
   guarded operation (`OPS-1`). A deletion can commit between the two; `OPS-34` covers that case. For
-  `Fork` it covers the lookup, and separately the fan-out until it ends, including any rollback
-  (`OPS-27`). A deletion can commit after the fan-out ends, while the host records the children's
-  metadata. The children still stand, because the fan-out completed before the deletion; the fork
-  returns them if those later metadata writes succeed. Lookup phases and `Fork` do not exclude each
+  `Fork` it covers the lookup and, separately, provisioning and journal copies, including legacy
+  rollback if fan-out fails (`OPS-27`). A deletion can commit after the fan-out and before batch
+  publication. Publication depends on the reserved children, not the now-deleted parent. Lookup phases and `Fork` do not exclude each
   other or the operations in `OPS-1`. `DeleteSession` neither waits for nor cancels the holder; the
   caller retries.
 - `OPS-2`: A per-session checkpoint mark MUST be held by `Suspend`, `Approve`, `CloseApproval`, an
@@ -1342,7 +1345,8 @@ records only.
 ### 11.2 Create, Get, List
 
 - See §5. `GetSession` with an empty `uid` is `INVALID_ARGUMENT`; an unknown `uid` is `NOT_FOUND`.
-  A deleted session is returned (`SES-14`) and is not listed (`SES-9`).
+  A published, deleted session is returned (`SES-14`) and is not listed (`SES-9`). An unpublished
+  fork child is unknown, even if its journal was copied or since tombstoned (`OPS-27`).
 - `OPS-4`: `CreateSession` with a harness the host does not know is `INVALID_ARGUMENT`. A known but
   unservable registered harness is `FAILED_PRECONDITION`, refused when the name is resolved, before
   the insert. A retired registered harness, or a static harness name that also has a registration
@@ -1492,7 +1496,7 @@ records only.
   under a new child fence, and appends `LIFECYCLE_FORK`. The child's `compute_state` is
   `COMPUTE_COLD`.
 - `OPS-25`: `REQUIRES_MEMORY_SNAPSHOT` fork: `at_seq` other than the head MUST be
-  `FAILED_PRECONDITION` before any side effect. The host then takes the checkpoint mark, fences the
+  `FAILED_PRECONDITION` before any compute or parent journal effect. The host then takes the checkpoint mark, fences the
   parent, ends its open streams, re-checks the head (moved is `ABORTED`), snapshots once, appends
   `SUSPEND` to the parent with compare-and-swap at `at_seq`, and clones every child from that one
   snapshot. A snapshot without an external handle is `FAILED_PRECONDITION`; the parent's `SUSPEND`
@@ -1500,11 +1504,19 @@ records only.
 - `OPS-26`: Children inherit `project`, `harness`, `model`, `annotations`, and `origin`. `labels`
   come from the request only (never merged). `name` is `child_names[i]` or empty. `identity` is
   unset. `parent_uid` and `fork_seq` record lineage. Children are returned in creation order.
-- `OPS-27`: If the fan-out fails, the host MUST call `Runtime.Stop` best-effort on each child it
-  provisioned and return the mapped error.
-- TODO(spike): A failed fork can leave child journal rows that list in the default project, and a
-  stateless fork with `at_seq` above the head records the requested `fork_seq` while copying only
-  to the head. Should fork be all-or-nothing in the journal, and should `at_seq > head` be refused?
+- `OPS-27`: Before checkpointing or allocating child compute, the host MUST durably reserve the
+  entire batch. Until it publishes after successful fan-out, `ListSessions` omits its children,
+  `Replay` returns no records for them, and `GetSession`, `Exec`, `Resume`, `Fork`, and
+  `DeleteSession` treat their UIDs as unknown. On failure the host tombstones the whole batch.
+  Startup recovery MUST tombstone only abandoned batches, never a batch owned by a live fork
+  writer even if its runtime call is stalled. Tombstones and allocation evidence are retained,
+  not published.
+  Identity-bearing runtime resources are left for durable cleanup, not stopped by name; unknown
+  outcomes stay pending. Legacy runtimes without that contract retain best-effort `Runtime.Stop`
+  for provisioned children. No rollback undoes a committed parent checkpoint. Owned Fork remains
+  unavailable.
+- TODO(spike): A stateless fork with `at_seq` above the head records the requested `fork_seq` while
+  copying only to the head. Should `at_seq > head` be refused?
 
 ### 11.8 Delete and Cancel
 
@@ -2068,19 +2080,18 @@ are preserved, so repeated unknown outcomes can still grow the ledger. Confirmin
 compacted attempt returns `sqlitelog.ErrAllocationNotFound`; cleanup must reread the live inventory
 if a late confirmation retires a paged attempt. Addresses and call credentials are not inventory.
 Optional `api.CleanupRuntime` keys identify exact non-destructive release configurations, not
-harness aliases or a generic Stop fallback. Fork keeps its legacy allocation/rollback path at this
-stage. Version 7 adds the allocation ledger and inventory completeness/evidence columns, without
-fork-publication or reaper state. It enables no reclamation. Every newly created inventory remains
+harness aliases or a generic Stop fallback. Version 7 adds the allocation ledger and inventory
+completeness/evidence columns. It enables no reclamation. Every newly created inventory remains
 incomplete, as does every migrated row; tracking a later restore does not certify a previous
 untracked fork. A host embedding `sqlitelog` can establish coverage by calling
 `Store.CertifyInventory` only after explicit reconciliation. Stop all old writers before migration
 and never downgrade the migrated journal to v0.3.0 or older.
 
 Version 10 adds one `allocation_resources` row per planned resource and `allocation_borrowers`
-edges (`RT-4j`). A Fork child's plan is recorded without a `sessions` row, so a failed fan-out does
-not publish the child. Nothing releases these rows yet: teardown is unchanged, and the cleanup
-reaper and cleanup-complete state come later. The `canonical_resource_id` column ships empty for
-that later work. Rollout is in §18.
+edges (`RT-4j`). With v12, Fork reserves hidden `sessions` rows before effects (`OPS-27`). Each
+child's plan still uses `BeginUnpublishedAllocation` immediately before its runtime Fork. The
+cleanup worker and cleanup-complete state come later. The `canonical_resource_id` column ships
+empty for that later work. Rollout is in §18.
 
 - `runtime/local`: serves the harness in the host process over a unix socket shared by all
   sessions. `Describe` asks that in-process harness. All capabilities false.
@@ -2543,6 +2554,18 @@ The reference implementation protects the integrity of the record, not access to
     back up the database and WAL before the first version 10 open. An older binary refuses a
     version 10 journal at Open, but one that already has it open is not stopped by the stamp. There
     is no downgrade; restore the backup to roll back.
+  - Version 12 adds hidden fork batches and their recovery owner slots without rewriting existing
+    rows' journals. Stop all older writers and back up the database and WAL before migration.
+    Older binaries refuse v12 on open; the stamp cannot fence already-open writers. There is no
+    downgrade migration. Each reserving Store holds a SQLite `BEGIN IMMEDIATE` write transaction
+    on a separate `JOURNAL.fork-lock.N` slot file until Close or process exit. `Store.Close` refuses
+    to close while any reservation is live; drain forks and retry. The daemon (or an embedding host
+    calling `sqlitelog.Store.RecoverForks`) recovers only slots it can lock; it skips live owners.
+    Multiple daemons can share the journal under SQLite's filesystem locking requirements. Treat
+    slot files like SQLite's `-wal` and `-shm` files: never remove, rename, or replace them while any
+    host has the journal open. Do not open a WAL journal through hard-link aliases; SQLite may use
+    different WAL files for the same database and corrupt it. Merely opening a Store does not
+    recover or expose batches; a new reserver recovers the slot it claims before using it.
   - Version 11 changes no table and rewrites no event. Its stamp marks a journal whose new
     `MODEL_CALL` records may carry `result_correlation = BY_ID` and whose provider-result `OUTPUT`
     records may carry `model_call_id`. Existing calls and outputs retain positional behavior and

@@ -1461,7 +1461,13 @@ func closeErrorKind(err error) string {
 // of them branch from the identical state. The parent's checkpoint mark is held until the last child
 // is cloned, so a turn on the parent is refused (ErrCheckpointing) for the whole fan-out instead of
 // waking the parent and replacing the snapshot the remaining children clone from.
-func (p *Placer) Fork(ctx context.Context, parent eventlog.Store, parentUID string, children []ForkChild, atSeq int64) (err error) {
+func (p *Placer) Fork(ctx context.Context, parent eventlog.Store, parentUID string, children []ForkChild, atSeq int64) error {
+	return p.ForkAndPublish(ctx, parent, parentUID, children, atSeq, nil)
+}
+
+// ForkAndPublish invokes publish after all child journals are complete and parent admission ends.
+// A publication error follows the same rollback rules as a fan-out error.
+func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, parentUID string, children []ForkChild, atSeq int64, publish func() error) (err error) {
 	ctx = observability.EnsureRequestID(ctx)
 	ctx, finish := observability.BeginDebug(ctx, p.logger, "placement", "fork",
 		"parent_session_uid", parentUID,
@@ -1474,7 +1480,11 @@ func (p *Placer) Fork(ctx context.Context, parent eventlog.Store, parentUID stri
 	if err != nil {
 		return err
 	}
-	defer guardRelease()
+	defer func() {
+		if guardRelease != nil {
+			guardRelease()
+		}
+	}()
 	if err := eventlog.CheckWritable(parent); err != nil {
 		return err
 	}
@@ -1485,19 +1495,18 @@ func (p *Placer) Fork(ctx context.Context, parent eventlog.Store, parentUID stri
 			return fmt.Errorf("placement: fork child %q: %w", child.UID, err)
 		}
 	}
-	var ownedResourceCleanup api.ResourceCleanupRuntime
+	resourceCleanup, ownsResources := p.backend.(api.ResourceCleanupRuntime)
 	cleanupKey := ""
-	if cleanup, ok := p.backend.(api.ResourceCleanupRuntime); ok && cleanup.CleanupKey() != "" {
-		ownedResourceCleanup = cleanup
-		cleanupKey = cleanup.CleanupKey()
+	if ownsResources {
+		cleanupKey = resourceCleanup.CleanupKey()
 	}
 	// Plans are validated now, before any I/O, but each child's attempt is begun just before its own
 	// runtime Fork, so a refused fork or a fan-out that stops early leaves no attempt for a child the
 	// runtime never saw.
 	plans := make([][]api.CleanupResource, len(children))
-	if ownedResourceCleanup != nil {
+	if cleanupKey != "" {
 		for i, child := range children {
-			plans[i] = append([]api.CleanupResource(nil), ownedResourceCleanup.CleanupResources(api.CleanupFork, child.UID)...)
+			plans[i] = append([]api.CleanupResource(nil), resourceCleanup.CleanupResources(api.CleanupFork, child.UID)...)
 			if err := api.ValidateCleanupPlan(plans[i]); err != nil {
 				return fmt.Errorf("%w: fork child %q cleanup plan: %v", ErrUnplaceable, child.UID, err)
 			}
@@ -1514,20 +1523,21 @@ func (p *Placer) Fork(ctx context.Context, parent eventlog.Store, parentUID stri
 		return err
 	}
 	defer release()
-	// A failed fan-out must not strand compute. The child UIDs are minted per request and returned
-	// only on success, so anything provisioned before the failure would otherwise be unreachable —
-	// unstoppable workers nobody can name.
+	// Identity-bearing backends leave recorded claims (and unknown outcomes) to durable cleanup.
+	// Stop by name could delete a replacement, including when cleanup is not configured.
 	created := make([]string, 0, len(children))
 	abort := func(err error) error {
 		// Release the parent first. Nothing in the teardown reads it, and holding the mark through
 		// up to MaxForkChildren × rollbackTimeout of Stops would refuse its turns for that long.
 		release()
-		p.rollbackFork(ctx, created)
+		if cleanupKey == "" && (!ownsResources || publish == nil) {
+			p.rollbackFork(ctx, created)
+		}
 		return err
 	}
 	for i, child := range children {
 		recorder, tracked := child.Log.(forkAllocationRecorder)
-		tracked = tracked && ownedResourceCleanup != nil
+		tracked = tracked && cleanupKey != ""
 		attempt := ""
 		if tracked {
 			if attempt, err = recorder.BeginUnpublishedAllocation(ctx, cleanupKey, "fork", plans[i]...); err != nil {
@@ -1572,6 +1582,14 @@ func (p *Placer) Fork(ctx context.Context, parent eventlog.Store, parentUID stri
 			return abort(err)
 		}
 	}
+	if publish != nil {
+		release()
+		guardRelease()
+		guardRelease = nil
+		if err := publish(); err != nil {
+			return abort(callerContextError(ctx, err))
+		}
+	}
 	return nil
 }
 
@@ -1586,8 +1604,8 @@ func (p *Placer) Fork(ctx context.Context, parent eventlog.Store, parentUID stri
 // child must not mask the original cause.
 //
 // The cost of per-child budgets is that a wedged control plane parks this goroutine for up to
-// MaxForkChildren × rollbackTimeout. Shared deletion admission stays held through rollback,
-// excluding Delete but allowing new parent turns; no database handle is held. An overall
+// MaxForkChildren × rollbackTimeout. Shared deletion admission stays held through fan-out
+// rollback, but not after the children have their own copies; no database handle is held. An overall
 // cap tight enough to matter would abandon the tail, stranding the workers this exists to reclaim.
 func (p *Placer) rollbackFork(ctx context.Context, childUIDs []string) {
 	for _, uid := range childUIDs {

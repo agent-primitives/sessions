@@ -1587,7 +1587,7 @@ func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, pare
 		guardRelease()
 		guardRelease = nil
 		if err := publish(); err != nil {
-			return abort(err)
+			return abort(callerContextError(ctx, err))
 		}
 	}
 	return nil

@@ -45,9 +45,12 @@ import (
 type SessionStore interface {
 	// SessionLog returns the journal of session uid. Obtaining the handle writes nothing.
 	SessionLog(uid string) eventlog.SessionJournal
-	// ReserveFork durably creates all children or none. Children stay hidden from SessionInfo,
-	// ListSessions and public deletion until PublishFork commits the entire batch. A successful
-	// reservation must remain owned through publication or the end of AbortFork.
+	// IsSessionPublished reports whether a row exists and is public, including after deletion,
+	// without decoding metadata or journal projections.
+	IsSessionPublished(ctx context.Context, uid string) (bool, error)
+	// ReserveFork durably creates all children or none. Children stay hidden from public reads and
+	// deletion until PublishFork commits the entire batch. A successful reservation must remain
+	// owned through publication or the end of AbortFork.
 	ReserveFork(ctx context.Context, children []sqlitelog.SessionMeta) (string, error)
 	// PublishFork calls prepare with every child's metadata in reservation order before commit.
 	// prepare must not call back into the store. If it fails, the batch remains hidden.

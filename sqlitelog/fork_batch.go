@@ -16,7 +16,8 @@ func migrateV11ToV12(tx *sql.Tx) error {
 	_, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN fork_batch TEXT NOT NULL DEFAULT '';
 		ALTER TABLE sessions ADD COLUMN fork_owner INTEGER NOT NULL DEFAULT 0;
 		CREATE INDEX sessions_unfinished_fork ON sessions(fork_owner, fork_batch)
-		WHERE fork_batch != '' AND deletion_state = 'ACTIVE';`)
+		WHERE fork_batch != '' AND deletion_state = 'ACTIVE';
+		CREATE INDEX sessions_reserved_fork_batch ON sessions(fork_batch) WHERE fork_batch != '';`)
 	return err
 }
 
@@ -90,7 +91,7 @@ func (s *Store) PublishFork(ctx context.Context, batch string, prepare func([]Se
 	if err := prepare(infos); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET fork_batch='', fork_owner=0 WHERE fork_batch=?`, batch); err != nil {
+	if _, err := tx.ExecContext(ctx, publishForkBatchQuery, batch); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -140,8 +141,14 @@ func (s *Store) abortFork(ctx context.Context, batch string) error {
 	return tx.Commit()
 }
 
+// Use the batch index for both ACTIVE and PENDING rows; the owner index only covers ACTIVE.
+const (
+	forkBatchChildrenQuery = `SELECT session FROM sessions WHERE fork_batch=? AND fork_batch != '' ORDER BY rowid`
+	publishForkBatchQuery  = `UPDATE sessions SET fork_batch='', fork_owner=0 WHERE fork_batch=? AND fork_batch != ''`
+)
+
 func forkBatchChildren(ctx context.Context, tx *sql.Tx, batch string) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT session FROM sessions WHERE fork_batch=? ORDER BY rowid`, batch)
+	rows, err := tx.QueryContext(ctx, forkBatchChildrenQuery, batch)
 	if err != nil {
 		return nil, err
 	}

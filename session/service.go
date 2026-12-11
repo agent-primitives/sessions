@@ -892,11 +892,12 @@ func (s *Service) Replay(req *v1.ReplayRequest, stream v1.Sessions_ReplayServer)
 	if err := s.authorize(ctx, v1.Sessions_Replay_FullMethodName, req.GetSession(), api.ActionRead); err != nil {
 		return err
 	}
-	if _, err := s.store.SessionInfo(req.GetSession()); err != nil {
-		if errors.Is(err, sqlitelog.ErrSessionNotFound) {
-			return nil // Unknown and unpublished UIDs both produce an empty stream.
-		}
+	published, err := s.store.IsSessionPublished(ctx, req.GetSession())
+	if err != nil {
 		return sessionStoreError(err, req.GetSession())
+	}
+	if !published {
+		return nil // Unknown and unpublished UIDs both produce an empty stream.
 	}
 	var recordsSent int
 	_, finish := observability.Begin(ctx, s.logger, "session", "replay",

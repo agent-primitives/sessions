@@ -27,7 +27,7 @@ func TestV10MigrationPreservesUncorrelatedEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := raw.Exec(`DROP INDEX sessions_unfinished_fork; ALTER TABLE sessions DROP COLUMN fork_owner; ALTER TABLE sessions DROP COLUMN fork_batch; PRAGMA user_version=10;`); err != nil {
+	if _, err := raw.Exec(`DROP INDEX sessions_reserved_fork_batch; DROP INDEX sessions_unfinished_fork; ALTER TABLE sessions DROP COLUMN fork_owner; ALTER TABLE sessions DROP COLUMN fork_batch; PRAGMA user_version=10;`); err != nil {
 		t.Fatal(err)
 	}
 	beforeEvents := queryValues(t, raw, `SELECT * FROM events ORDER BY session,seq`)

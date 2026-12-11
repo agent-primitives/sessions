@@ -491,9 +491,12 @@ reads the catalog that registration writes; the reference daemon does.
   Once it returns, every journal the store returns for the session refuses writes (`LOG-19`),
   including on other hosts sharing the store (older binaries are `OPS-36`), and `PutSession` and
   `PutSessionOnActiveHarness` refuse with `eventlog.ErrDeleted`.
-- `STORE-6`: `SessionLog(uid)` MUST write nothing when called. `ReserveFork` MUST atomically
-  reserve fresh child UIDs and inherited metadata, including model-policy flags (`SES-18`),
-  without publishing them. The journal remains accessible to the host to perform the fork.
+- `STORE-6`: `SessionLog(uid)` MUST write nothing when called. `IsSessionPublished` MUST
+  report whether the session exists and is public (including after deletion) without decoding
+  metadata or journal projections, so public Replay can read the journal independently.
+  `ReserveFork` MUST atomically reserve fresh child UIDs and inherited metadata, including
+  model-policy flags (`SES-18`), without publishing them. The journal remains accessible to the
+  host to perform the fork.
   `PublishFork` MUST publish the whole batch, including preparing the response before commit,
   or publish none. `AbortFork` MUST tombstone the reserved batch without making it visible.
 - `STORE-7`: Every journal `SessionLog` returns MUST implement the deletion

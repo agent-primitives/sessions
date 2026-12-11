@@ -41,10 +41,17 @@ func (s *fencedPublicationStore) PublishFork(ctx context.Context, batch string, 
 }
 
 func TestForkPublicationAfterParentDelete(t *testing.T) {
-	store := &fencedPublicationStore{Store: openStore(t, ":memory:")}
+	path := filepath.Join(t.TempDir(), "journal.db")
+	store := &fencedPublicationStore{Store: openStore(t, path)}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
 	backend := local.New(echoagent.Harness{})
 	t.Cleanup(func() { _ = backend.Close() })
 	svc := session.NewService(store, echoRegistry(t, backend))
+	client := serveSessions(t, svc)
 	parent, err := svc.CreateSession(t.Context(), &v1.CreateSessionRequest{Session: &v1.Session{Model: "chosen"}})
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +63,17 @@ func TestForkPublicationAfterParentDelete(t *testing.T) {
 		if _, err := svc.DeleteSession(t.Context(), &v1.DeleteSessionRequest{Uid: uid}); err != nil {
 			return err
 		}
-		page, err := svc.ListSessions(t.Context(), &v1.ListSessionsRequest{PageSize: 1})
+		for _, name := range []string{"one", "two"} {
+			var childUID string
+			if err := db.QueryRow(`SELECT session FROM sessions WHERE parent_uid=? AND name=?`, uid, name).Scan(&childUID); err != nil {
+				return err
+			}
+			if head, err := store.Session(childUID).Head(); err != nil || head == 0 {
+				t.Errorf("before publication: child %s journal head = %d, %v; want committed records", name, head, err)
+			}
+			assertForkChildUnknown(t, client, childUID)
+		}
+		page, err := client.ListSessions(t.Context(), &v1.ListSessionsRequest{PageSize: 1})
 		if err != nil {
 			return err
 		}
@@ -82,9 +99,37 @@ func TestForkPublicationAfterParentDelete(t *testing.T) {
 		if err != nil || got.GetParentUid() != uid || got.GetModel() != "chosen" || got.GetMetadata().GetName() != []string{"one", "two"}[i] {
 			t.Errorf("published child %d missing inherited metadata: %v, %v", i, got, err)
 		}
+		if replay, err := client.Replay(t.Context(), &v1.ReplayRequest{Session: childUID}); err != nil {
+			t.Errorf("published child %d Replay: %v", i, err)
+		} else if _, err := replay.Recv(); err != nil {
+			t.Errorf("published child %d missing Replay records: %v", i, err)
+		}
 		if _, err := svc.Resume(t.Context(), &v1.ResumeRequest{Session: childUID}); err != nil {
 			t.Errorf("published child %d cannot Resume after parent deletion: %v", i, err)
 		}
+	}
+}
+
+func TestForkCanceledAtPublication(t *testing.T) {
+	store := &fencedPublicationStore{Store: openStore(t, ":memory:")}
+	backend := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = backend.Close() })
+	svc := session.NewService(store, echoRegistry(t, backend))
+	parent, err := svc.CreateSession(t.Context(), &v1.CreateSessionRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// End the request at the publication boundary; the real PublishFork receives the canceled
+	// context, not a synthetic error. Call through the embedded service, not the gRPC transport.
+	store.beforePublication = func() error { cancel(); return nil }
+	resp, err := svc.Fork(ctx, &v1.ForkRequest{Session: parent.GetMetadata().GetUid(), Count: 2})
+	if resp != nil || status.Code(err) != codes.Canceled || !errors.Is(err, context.Canceled) {
+		t.Errorf("Fork = %v, %v; want Canceled retaining context.Canceled", resp, err)
+	}
+	if page, err := svc.ListSessions(t.Context(), &v1.ListSessionsRequest{}); err != nil || len(page.GetSessions()) != 1 {
+		t.Errorf("List after canceled publication = %v, %v; want only the parent", page, err)
 	}
 }
 

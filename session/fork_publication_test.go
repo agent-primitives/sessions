@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/agent-primitives/sessions/api"
@@ -16,6 +17,7 @@ import (
 	"github.com/agent-primitives/sessions/runtime/local"
 	"github.com/agent-primitives/sessions/session"
 	"github.com/agent-primitives/sessions/sqlitelog"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -126,6 +128,45 @@ func TestForkPublicationFaultLeavesNoVisibleChildren(t *testing.T) {
 				assertForkTombstone(t, store.Store, id)
 			}
 		})
+	}
+}
+
+func TestForkLostReplyLeavesPublishedBatch(t *testing.T) {
+	store := openStore(t, filepath.Join(t.TempDir(), "journal.db"))
+	backend := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = backend.Close() })
+	var dropped atomic.Bool
+	client := serveSessions(t, session.NewService(store, echoRegistry(t, backend)), grpc.UnaryInterceptor(
+		func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+			resp, err := next(ctx, req)
+			if err == nil && info.FullMethod == v1.Sessions_Fork_FullMethodName && dropped.CompareAndSwap(false, true) {
+				return nil, status.Error(codes.Unavailable, "injected loss after publication")
+			}
+			return resp, err
+		}))
+	parent, err := client.CreateSession(t.Context(), &v1.CreateSessionRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := parent.GetMetadata().GetUid()
+	req := &v1.ForkRequest{Session: uid, Count: 2}
+	if _, err := client.Fork(t.Context(), req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("first Fork = %v, want lost reply", err)
+	}
+	page, err := client.ListSessions(t.Context(), &v1.ListSessionsRequest{})
+	if err != nil || len(page.GetSessions()) != 3 {
+		t.Fatalf("after lost reply: List = %v, %v; want parent and both children", page, err)
+	}
+	for _, s := range page.GetSessions() {
+		if s.GetMetadata().GetUid() != uid && s.GetParentUid() != uid {
+			t.Fatalf("unexpected child: %v", s)
+		}
+	}
+	if retry, err := client.Fork(t.Context(), req); err != nil || len(retry.GetChildren()) != 2 {
+		t.Fatalf("retry: Fork = %v, %v; want a new batch", retry, err)
+	}
+	if page, err := client.ListSessions(t.Context(), &v1.ListSessionsRequest{}); err != nil || len(page.GetSessions()) != 5 {
+		t.Errorf("after retry: List = %v, %v; want parent and four children", page, err)
 	}
 }
 

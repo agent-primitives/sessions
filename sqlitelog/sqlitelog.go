@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -91,7 +92,8 @@ CREATE INDEX IF NOT EXISTS sessions_project_created
 // ledger and inventory completeness/evidence columns; version 8 marks a journal whose
 // APPROVAL_RESULT records may carry a verified approver; version 9 adds execution outcomes;
 // version 10 records immutable backend resource identity for cleanup attempts; version 11 marks a
-// journal whose MODEL_CALL and provider-result OUTPUT records may carry ID-correlation fields.
+// journal whose MODEL_CALL and provider-result OUTPUT records may carry ID-correlation fields;
+// version 12 adds hidden fork batches and their recovery owner slots.
 const SchemaVersion = 12
 
 // migrations[i] moves a database from version i+1 to i+2, inside the migration transaction. The
@@ -317,6 +319,9 @@ func WithDefaultProject(project string) Option {
 type Store struct {
 	db             *sql.DB
 	defaultProject string
+	forkOwnerMu    sync.Mutex
+	forkOwner      int
+	forkLock       *forkOwnerLock
 }
 
 // Open opens (creating if needed) the sqlite database at path and migrates it to SchemaVersion.
@@ -409,8 +414,18 @@ func immediateDSN(path string) string {
 	return path[:pos+1] + param + "&" + query
 }
 
-// Close closes the underlying database.
-func (s *Store) Close() error { return s.db.Close() }
+// Close closes the journal and releases fork reservation ownership. The caller must first stop
+// serving requests so in-flight forks cannot continue runtime work after releasing ownership.
+func (s *Store) Close() error {
+	s.forkOwnerMu.Lock()
+	defer s.forkOwnerMu.Unlock()
+	err := s.db.Close()
+	if s.forkLock != nil {
+		err = errors.Join(err, s.forkLock.close())
+		s.forkLock = nil
+	}
+	return err
+}
 
 const (
 	// busyTimeoutPragma makes ordinary statements wait for a contended write lock instead of

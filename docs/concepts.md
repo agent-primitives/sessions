@@ -136,10 +136,9 @@ An unconfigured route keeps existing model behavior. Genuine pre-policy sessions
 zero-event sessions, stay legacy even after policy is configured. SQLite v6 stores independent
 flags in `model_policy`: bit 0 is creation-time policy opt-in, bit 1 marks all new service-created
 sessions; zero remains legacy and bit 0 alone also marks a session eligible. Fork inherits both
-flags alongside `model`; modern child metadata commits with its first fence, even for
-unconfigured parents, so a later clone failure cannot expose a legacy child. Unknown flag bits
-fail Get/List reads. No old
-event or hash changes. Stop all older hosts and embedded CLI readers/writers before upgrading and
+flags alongside `model`. The host durably reserves inherited metadata before provisioning, then
+publishes all children together after the entire fork succeeds. It never exposes a child from a
+failed batch. Unknown flag bits fail Get/List reads. No old event or hash changes. Stop all older hosts and embedded CLI readers/writers before upgrading and
 back up for rollback. Older binaries refuse v6 at open, but already-open old
 writers do not enforce admission. There is no downgrade migration. The reference daemon has no
 binding policy configuration yet; see
@@ -235,8 +234,9 @@ implemented in #88, actors, snapshots and fork-child pins remain retained indefi
 not call `Runtime.Stop`, reclaim resources or report cleanup completion. Metadata and the immutable
 journal preserve route, lineage and snapshot evidence for audit. Do not infer cleanup from gRPC OK.
 
-List hides tombstones before pagination. Get and raw `Sessions.Replay` remain audit reads, including
-`DELETE`; UID, metadata and journal are retained forever. There is no UID reuse, cascade or erasure.
+List hides tombstones before pagination. Get and raw `Sessions.Replay` remain audit reads for
+published sessions, including `DELETE`. Unpublished fork children remain unknown even after they
+are tombstoned. UID, metadata and journal are retained forever. There is no UID reuse, cascade or erasure.
 Existing children and grandchildren retain independent copied prefixes and can continue and fork.
 Exec, Fork (even at a historical sequence), Resume, Suspend and Approve (including exact historical
 decision retries) refuse a deleted UID with

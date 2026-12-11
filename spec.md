@@ -1502,10 +1502,12 @@ records only.
   come from the request only (never merged). `name` is `child_names[i]` or empty. `identity` is
   unset. `parent_uid` and `fork_seq` record lineage. Children are returned in creation order.
 - `OPS-27`: Before checkpointing or allocating child compute, the host MUST durably reserve the
-  entire batch. Children stay absent from `ListSessions`; `GetSession`, `Exec`, `Resume` and
-  `Fork` treat their UIDs as unknown until the whole batch publishes after successful fan-out.
-  On failure the host tombstones the whole batch, and the owning host recovers abandoned batches
-  before serving after restart. Tombstones and allocation evidence are retained, not published.
+  entire batch. Until it publishes after successful fan-out, `ListSessions` omits its children,
+  `Replay` returns no records for them, and `GetSession`, `Exec`, `Resume`, `Fork`, and
+  `DeleteSession` treat their UIDs as unknown. On failure the host tombstones the whole batch.
+  Startup recovery MUST tombstone only abandoned batches, never a batch owned by a live fork
+  writer even if its runtime call is stalled. Tombstones and allocation evidence are retained,
+  not published.
   Identity-bearing runtime resources are left for durable cleanup, not stopped by name; unknown
   outcomes stay pending. Legacy runtimes without that contract retain best-effort `Runtime.Stop`
   for provisioned children. No rollback undoes a committed parent checkpoint. Owned Fork remains
@@ -2549,12 +2551,15 @@ The reference implementation protects the integrity of the record, not access to
     back up the database and WAL before the first version 10 open. An older binary refuses a
     version 10 journal at Open, but one that already has it open is not stopped by the stamp. There
     is no downgrade; restore the backup to roll back.
-  - Version 12 adds hidden fork batches without rewriting existing rows' journals. Stop all
-    older writers and back up the database and WAL before migration. Older binaries refuse v12 on
-    open; the stamp cannot fence already-open writers. There is no downgrade migration. Run one
-    owning host for fork recovery. The daemon tombstones unfinished batches before serving; an
-    embedding host can call `sqlitelog.Store.RecoverForks` after previous writers have stopped.
-    Merely opening a store does not recover batches and never makes them visible.
+  - Version 12 adds hidden fork batches and their recovery owner slots without rewriting existing
+    rows' journals. Stop all older writers and back up the database and WAL before migration.
+    Older binaries refuse v12 on open; the stamp cannot fence already-open writers. There is no
+    downgrade migration. Each reserving Store holds an exclusive SQLite write lock on a separate
+    `JOURNAL.fork-lock.N` slot file until Close or process exit. The daemon (or an embedding host
+    calling `sqlitelog.Store.RecoverForks`) recovers only slots it can lock; it skips live owners.
+    Multiple daemons can continue sharing the journal under SQLite's filesystem locking requirements.
+    Do not remove or replace slot files while any host has the journal open. Merely opening a Store
+    does not recover or expose batches; a new reserver recovers the slot it claims before using it.
   - Version 11 changes no table and rewrites no event. Its stamp marks a journal whose new
     `MODEL_CALL` records may carry `result_correlation = BY_ID` and whose provider-result `OUTPUT`
     records may carry `model_call_id`. Existing calls and outputs retain positional behavior and

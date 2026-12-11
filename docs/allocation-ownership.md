@@ -65,7 +65,9 @@ fork nor a later tracked restore establishes completeness. A host embedding `sql
 `Store.CertifyInventory` only after reconciling every namespace, runtime override and failed-fork
 allocation; its evidence is persisted. Resource confirmation/release never auto-certifies inventory.
 
-Version 10 adds the resource plan tables. The owning daemon recovers unfinished fork reservations
-before serving; an embedding host can call `Store.RecoverForks` at startup, after all writers of
-the prior host have stopped. A plain open never assumes an in-flight batch is abandoned. Rollout steps are in
+Version 10 adds the resource plan tables. At startup the daemon recovers only abandoned fork
+reservations; an embedding host can also call `Store.RecoverForks`. A SQLite lock on a reusable
+`JOURNAL.fork-lock.N` slot distinguishes a live owner from abandonment without a timer. Do not
+remove or replace these files while the journal is open. A plain open does not recover batches.
+Rollout steps are in
 [spec §18](../spec.md#18-versioning-and-compatibility).

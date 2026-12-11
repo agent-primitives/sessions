@@ -72,7 +72,7 @@ func TestAllocationSchemaDoesNotReserveFutureCleanupState(t *testing.T) {
 				openV4Fixture(t, path)
 			}
 			s := deletionStore(t, path)
-			for _, column := range []string{"inventory_complete", "inventory_evidence", "deletion_completed_at", "fork_batch"} {
+			for _, column := range []string{"inventory_complete", "inventory_evidence", "deletion_completed_at", "fork_batch", "fork_owner"} {
 				var count int
 				if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('sessions') WHERE name=?`, column).Scan(&count); err != nil || count != 1 {
 					t.Errorf("required session column %s: count=%d, err=%v", column, count, err)

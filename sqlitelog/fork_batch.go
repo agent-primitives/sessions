@@ -11,7 +11,8 @@ import (
 
 func migrateV11ToV12(tx *sql.Tx) error {
 	_, err := tx.Exec(`ALTER TABLE sessions ADD COLUMN fork_batch TEXT NOT NULL DEFAULT '';
-		CREATE INDEX sessions_unfinished_fork ON sessions(fork_batch)
+		ALTER TABLE sessions ADD COLUMN fork_owner INTEGER NOT NULL DEFAULT 0;
+		CREATE INDEX sessions_unfinished_fork ON sessions(fork_owner, fork_batch)
 		WHERE fork_batch != '' AND deletion_state = 'ACTIVE';`)
 	return err
 }
@@ -22,6 +23,10 @@ func (s *Store) ReserveFork(ctx context.Context, children []SessionMeta) (string
 	if len(children) == 0 || children[0].UID == "" {
 		return "", errors.New("sqlitelog: empty fork reservation")
 	}
+	owner, err := s.forkReservationOwner(ctx)
+	if err != nil {
+		return "", err
+	}
 	batch := children[0].UID
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -29,7 +34,7 @@ func (s *Store) ReserveFork(ctx context.Context, children []SessionMeta) (string
 	}
 	defer tx.Rollback()
 	for _, child := range children {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO sessions(session, fence, fork_batch) VALUES (?, 0, ?)`, child.UID, batch); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sessions(session, fence, fork_batch, fork_owner) VALUES (?, 0, ?, ?)`, child.UID, batch, owner); err != nil {
 			return "", err
 		}
 		if err := s.putSession(tx, child); err != nil {
@@ -71,7 +76,7 @@ func (s *Store) PublishFork(ctx context.Context, batch string, prepare func([]Se
 	if err := prepare(infos); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET fork_batch='' WHERE fork_batch=?`, batch); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET fork_batch='', fork_owner=0 WHERE fork_batch=?`, batch); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -121,13 +126,55 @@ func forkBatchChildren(ctx context.Context, tx *sql.Tx, batch string) ([]string,
 	return children, rows.Err()
 }
 
-// RecoverForks tombstones abandoned batches at startup. Only the owning host may call it, after
-// previous writers have stopped and before accepting new requests. It makes no runtime calls.
+// RecoverForks tombstones only abandoned batches. A busy owner slot is skipped, even if its fork
+// has stalled in a runtime call; ownership does not expire with time. It makes no runtime calls.
 func (s *Store) RecoverForks(ctx context.Context) error {
+	path, err := s.forkJournalPath(ctx)
+	if err != nil || path == "" {
+		return err // In-memory journals have no durable reservations to recover.
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT fork_owner FROM sessions
+		WHERE fork_batch != '' AND deletion_state = 'ACTIVE' ORDER BY fork_owner`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var owners []int
+	for rows.Next() {
+		var owner int
+		if err := rows.Scan(&owner); err != nil {
+			return err
+		}
+		owners = append(owners, owner)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, owner := range owners {
+		if err := s.recoverForkOwner(ctx, path, owner); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) recoverForkOwner(ctx context.Context, path string, owner int) error {
+	lock, err := lockForkOwner(ctx, path, owner)
+	if err != nil || lock == nil {
+		return err // A still-owned slot is not eligible for recovery.
+	}
+	err = s.abortOwnerForks(ctx, owner)
+	return errors.Join(err, lock.close())
+}
+
+// abortOwnerForks is called only while holding the slot. Query again under the lock: the previous
+// holder may have published, or a new holder may have reserved and exited since the first scan.
+func (s *Store) abortOwnerForks(ctx context.Context, owner int) error {
 	for {
 		var batch string
 		err := s.db.QueryRowContext(ctx, `SELECT fork_batch FROM sessions
-			WHERE fork_batch != '' AND deletion_state = 'ACTIVE' ORDER BY fork_batch LIMIT 1`).Scan(&batch)
+			WHERE fork_owner=? AND fork_batch != '' AND deletion_state = 'ACTIVE'
+			ORDER BY fork_batch LIMIT 1`, owner).Scan(&batch)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}

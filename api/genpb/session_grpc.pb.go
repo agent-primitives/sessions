@@ -112,7 +112,8 @@ type SessionsClient interface {
 	// fence or compute-projection changes. Clients must inspect deletion_state, not infer reclamation
 	// from an OK status.
 	//
-	// Empty uid is INVALID_ARGUMENT; an unknown nonempty uid is NOT_FOUND without creating a row.
+	// Empty uid is INVALID_ARGUMENT; an unknown nonempty uid (including an unpublished fork child)
+	// is NOT_FOUND without creating a row.
 	// Overlap with a mutation in the same Registry/host is ABORTED before mutation, without canceling
 	// the holder; retry after it finishes. Storage faults are INTERNAL, cancellation/deadline retain
 	// CANCELLED/DEADLINE_EXCEEDED. An error or lost reply after intent commits cannot undo the hidden
@@ -127,7 +128,7 @@ type SessionsClient interface {
 	// ephemeral Deltas; Replay re-delivers committed records only (read-only).
 	Exec(ctx context.Context, in *ExecRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecUpdate], error)
 	// Raw read-only audit: remains available for deleted published sessions, including their
-	// LIFECYCLE_DELETE records. Unpublished fork children are not replayable. Unlike controller
+	// LIFECYCLE_DELETE records. An unpublished fork child returns no records. Unlike controller
 	// replay, this does not reconstruct or run the harness.
 	Replay(ctx context.Context, in *ReplayRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[LogRecord], error)
 	// Implemented durable approval decisions for STATELESS_REPLAY and REQUIRES_MEMORY_SNAPSHOT
@@ -188,8 +189,9 @@ type SessionsClient interface {
 	Resume(ctx context.Context, in *ResumeRequest, opts ...grpc.CallOption) (*Session, error)
 	// Branch a session at a sequence into 1..128 children (ForkRequest.count).
 	// All children are published together after the entire fan-out succeeds. Before publication
-	// they are absent from ListSessions and return NOT_FOUND from GetSession, Exec, Resume and
-	// Fork. Failed forks never publish children; cleanup intent does not mean compute was reclaimed.
+	// ListSessions omits them, Replay returns no records for them, and GetSession, Exec, Resume,
+	// Fork, and DeleteSession return NOT_FOUND for their UIDs. Failed forks never publish children;
+	// cleanup intent does not mean compute was reclaimed.
 	// A STATELESS_REPLAY fork leaves the parent untouched. Forking a REQUIRES_MEMORY_SNAPSHOT
 	// harness, which only forks at the head, first checkpoints the parent once for the whole fan-out
 	// (it suspends, and a SUSPEND event lands on its chain) and clones every child from that
@@ -418,7 +420,8 @@ type SessionsServer interface {
 	// fence or compute-projection changes. Clients must inspect deletion_state, not infer reclamation
 	// from an OK status.
 	//
-	// Empty uid is INVALID_ARGUMENT; an unknown nonempty uid is NOT_FOUND without creating a row.
+	// Empty uid is INVALID_ARGUMENT; an unknown nonempty uid (including an unpublished fork child)
+	// is NOT_FOUND without creating a row.
 	// Overlap with a mutation in the same Registry/host is ABORTED before mutation, without canceling
 	// the holder; retry after it finishes. Storage faults are INTERNAL, cancellation/deadline retain
 	// CANCELLED/DEADLINE_EXCEEDED. An error or lost reply after intent commits cannot undo the hidden
@@ -433,7 +436,7 @@ type SessionsServer interface {
 	// ephemeral Deltas; Replay re-delivers committed records only (read-only).
 	Exec(*ExecRequest, grpc.ServerStreamingServer[ExecUpdate]) error
 	// Raw read-only audit: remains available for deleted published sessions, including their
-	// LIFECYCLE_DELETE records. Unpublished fork children are not replayable. Unlike controller
+	// LIFECYCLE_DELETE records. An unpublished fork child returns no records. Unlike controller
 	// replay, this does not reconstruct or run the harness.
 	Replay(*ReplayRequest, grpc.ServerStreamingServer[LogRecord]) error
 	// Implemented durable approval decisions for STATELESS_REPLAY and REQUIRES_MEMORY_SNAPSHOT
@@ -494,8 +497,9 @@ type SessionsServer interface {
 	Resume(context.Context, *ResumeRequest) (*Session, error)
 	// Branch a session at a sequence into 1..128 children (ForkRequest.count).
 	// All children are published together after the entire fan-out succeeds. Before publication
-	// they are absent from ListSessions and return NOT_FOUND from GetSession, Exec, Resume and
-	// Fork. Failed forks never publish children; cleanup intent does not mean compute was reclaimed.
+	// ListSessions omits them, Replay returns no records for them, and GetSession, Exec, Resume,
+	// Fork, and DeleteSession return NOT_FOUND for their UIDs. Failed forks never publish children;
+	// cleanup intent does not mean compute was reclaimed.
 	// A STATELESS_REPLAY fork leaves the parent untouched. Forking a REQUIRES_MEMORY_SNAPSHOT
 	// harness, which only forks at the head, first checkpoints the parent once for the whole fan-out
 	// (it suspends, and a SUSPEND event lands on its chain) and clones every child from that

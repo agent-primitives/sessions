@@ -31,8 +31,8 @@ unreleased.
 
 `api.CleanupRuntime` is an optional, non-destructive release contract. Local and remote backends
 opt in using configuration keys; unsupported backends record an empty key instead of guessing a
-safe release route. The ledger runs no cleanup and does not change Fork's rollback semantics. Apart
-from the ledger, a failed `Exec` or `Resume` releases the compute it allocated through
+safe release route. The ledger does not run cleanup. Separately, a failed `Exec` or `Resume`
+releases the compute it allocated through
 `ReleaseSession` when the journal records nothing that owns it (spec `RT-7`).
 
 ## Resource plans
@@ -48,13 +48,14 @@ Exec that re-attaches to an existing actor, drops its plan and is confirmed by i
 other attempt, and a Restore that proves the same UIDs as an earlier attempt replaces it, so the
 ledger does not grow by a row per turn. A Fork child's plan is recorded just before its runtime
 Fork, without publishing the child. A journal records plans only through the optional
-`BeginPlannedAllocation` and `BeginUnpublishedAllocation`. These rows are not released yet;
-teardown is unchanged.
+`BeginPlannedAllocation` and `BeginUnpublishedAllocation`. A failed batch keeps its hidden
+children, tombstones and ownership evidence for a future worker. An unknown create outcome stays
+pending; the host does not use a name-only `Stop` for an identity-bearing runtime.
 
 ## Compatibility
 
-Version 7 adds the allocation ledger and inventory completeness/evidence columns. Fork-publication
-and reaper state are not included. Stop **all** old daemon and embedded writers before migration.
+Version 7 adds the allocation ledger and inventory completeness/evidence columns. Version 12 adds
+fork reservations, not a cleanup worker. Stop **all** old daemon and embedded writers before migration.
 Back up first: there is no downgrade to v0.3.0 or older after migration, and an already-open old
 writer cannot be fenced by a schema stamp.
 
@@ -64,5 +65,7 @@ fork nor a later tracked restore establishes completeness. A host embedding `sql
 `Store.CertifyInventory` only after reconciling every namespace, runtime override and failed-fork
 allocation; its evidence is persisted. Resource confirmation/release never auto-certifies inventory.
 
-Version 10 adds the resource plan tables. Its rollout steps are in
+Version 10 adds the resource plan tables. The owning daemon recovers unfinished fork reservations
+before serving; an embedding host can call `Store.RecoverForks` at startup, after all writers of
+the prior host have stopped. A plain open never assumes an in-flight batch is abandoned. Rollout steps are in
 [spec §18](../spec.md#18-versioning-and-compatibility).

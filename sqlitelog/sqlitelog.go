@@ -92,7 +92,7 @@ CREATE INDEX IF NOT EXISTS sessions_project_created
 // APPROVAL_RESULT records may carry a verified approver; version 9 adds execution outcomes;
 // version 10 records immutable backend resource identity for cleanup attempts; version 11 marks a
 // journal whose MODEL_CALL and provider-result OUTPUT records may carry ID-correlation fields.
-const SchemaVersion = 11
+const SchemaVersion = 12
 
 // migrations[i] moves a database from version i+1 to i+2, inside the migration transaction. The
 // array length is tied to SchemaVersion, so bumping one without the other does not compile.
@@ -107,6 +107,7 @@ var migrations = [SchemaVersion - 1]func(*sql.Tx) error{
 	migrateV8ToV9,
 	migrateCleanupIdentity,
 	migrateV10ToV11,
+	migrateV11ToV12,
 }
 
 // migrateV7ToV8 changes no table and rewrites no event. The stamp alone is the change: this build

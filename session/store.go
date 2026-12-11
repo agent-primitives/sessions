@@ -45,10 +45,14 @@ import (
 type SessionStore interface {
 	// SessionLog returns the journal of session uid. Obtaining the handle writes nothing.
 	SessionLog(uid string) eventlog.SessionJournal
-	// ForkSessionLog returns the journal of a fork child that is not yet published: meta is
-	// committed with the child's first fence (NewFence), so a refused or unprovisioned clone leaves
-	// no session behind.
-	ForkSessionLog(meta sqlitelog.SessionMeta) eventlog.SessionJournal
+	// ReserveFork durably creates all children or none. Children stay hidden from SessionInfo,
+	// ListSessions and public deletion until PublishFork commits the entire batch.
+	ReserveFork(ctx context.Context, children []sqlitelog.SessionMeta) (string, error)
+	// PublishFork calls prepare with every child's metadata in reservation order before commit.
+	// prepare must not call back into the store. If it fails, the batch remains hidden.
+	PublishFork(ctx context.Context, batch string, prepare func([]sqlitelog.SessionInfo) error) error
+	// AbortFork permanently tombstones a still-reserved batch without making it visible.
+	AbortFork(ctx context.Context, batch string) error
 	// SessionInfo returns one session's metadata and its journal projections.
 	SessionInfo(uid string) (sqlitelog.SessionInfo, error)
 	// ListSessions returns one project's ACTIVE sessions, newest first, filtered by owner when

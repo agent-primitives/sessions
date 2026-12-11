@@ -87,9 +87,19 @@ func (f *forwardingStore) SessionLog(uid string) eventlog.SessionJournal {
 	return f.log(f.s.SessionLog(uid))
 }
 
-func (f *forwardingStore) ForkSessionLog(meta sqlitelog.SessionMeta) eventlog.SessionJournal {
-	f.called("ForkSessionLog")
-	return f.log(f.s.ForkSessionLog(meta))
+func (f *forwardingStore) ReserveFork(ctx context.Context, children []sqlitelog.SessionMeta) (string, error) {
+	f.called("ReserveFork")
+	return f.s.ReserveFork(ctx, children)
+}
+
+func (f *forwardingStore) PublishFork(ctx context.Context, batch string, prepare func([]sqlitelog.SessionInfo) error) error {
+	f.called("PublishFork")
+	return f.s.PublishFork(ctx, batch, prepare)
+}
+
+func (f *forwardingStore) AbortFork(ctx context.Context, batch string) error {
+	f.called("AbortFork")
+	return f.s.AbortFork(ctx, batch)
 }
 
 func (f *forwardingStore) SessionInfo(uid string) (sqlitelog.SessionInfo, error) {
@@ -360,7 +370,7 @@ func runLifecycleThroughInterface(t *testing.T, backing *sqlitelog.Store, store 
 		t.Fatalf("listed harnesses %v lack retired %q", listed.GetHarnesses(), name)
 	}
 
-	if missing := store.uncalled("SessionLog", "ForkSessionLog", "SessionInfo", "ListSessions", "PutSession",
+	if missing := store.uncalled("SessionLog", "ReserveFork", "PublishFork", "SessionInfo", "ListSessions",
 		"PutSessionOnActiveHarness", "DeleteSession", "Harness", "ListHarnesses", "RegisterHarness",
 		"CreateHarness", "RetireHarness", "ReserveHarnessNames", "HarnessNameReserved"); len(missing) != 0 {
 		t.Fatalf("lifecycle never called %v through the interface", missing)

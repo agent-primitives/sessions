@@ -129,7 +129,8 @@ message CreateSessionRequest { Session session = 1; }
 message GetSessionRequest { string uid = 1; }
 
 // ListSessions enumerates ACTIVE sessions from the durable store, including sessions that have
-// no events and no live incarnation yet. Permanently tombstoned UIDs are hidden before pagination.
+// no events and no live incarnation yet. Tombstones and unpublished fork children are hidden
+// before pagination; fork children enter the list together when the whole fork commits.
 // Paging is keyset over (create_time DESC, uid ASC), which is
 // stable when a session is created mid-pagination; an offset would skip or repeat rows.
 message ListSessionsRequest {
@@ -383,8 +384,8 @@ message Delta {
 // provide required-mode deployment or transport assembly.
 service Sessions {
   rpc CreateSession(CreateSessionRequest) returns (Session);
-  // GetSession remains available for audit after deletion, including metadata and deletion intent
-  // time.
+  // An unpublished fork child is NOT_FOUND, including after a failed fork. A published session
+  // remains available for audit after deletion, including metadata and deletion intent time.
   rpc GetSession(GetSessionRequest) returns (Session);
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
   // DeleteSession commits irreversible soft-deletion intent for a known UID. The host atomically
@@ -423,8 +424,9 @@ service Sessions {
   // Exec runs one execution/turn. The live stream carries committed LogRecords plus
   // ephemeral Deltas; Replay re-delivers committed records only (read-only).
   rpc Exec(ExecRequest) returns (stream ExecUpdate);
-  // Raw read-only audit: remains available for tombstoned UIDs, including LIFECYCLE_DELETE records.
-  // Unlike controller replay, this does not reconstruct or run the harness.
+  // Raw read-only audit: remains available for deleted published sessions, including their
+  // LIFECYCLE_DELETE records. Unpublished fork children are not replayable. Unlike controller
+  // replay, this does not reconstruct or run the harness.
   rpc Replay(ReplayRequest) returns (stream LogRecord);
 
   // Implemented durable approval decisions for STATELESS_REPLAY and REQUIRES_MEMORY_SNAPSHOT
@@ -487,13 +489,14 @@ service Sessions {
   // approval expiry or automatic decision.
   rpc Resume(ResumeRequest) returns (Session);
 
-  // The differentiator: branch a session at a sequence into 1..128 children (ForkRequest.count).
+  // Branch a session at a sequence into 1..128 children (ForkRequest.count).
+  // All children are published together after the entire fan-out succeeds. Before publication
+  // they are absent from ListSessions and return NOT_FOUND from GetSession, Exec, Resume and
+  // Fork. Failed forks never publish children; cleanup intent does not mean compute was reclaimed.
   // A STATELESS_REPLAY fork leaves the parent untouched. Forking a REQUIRES_MEMORY_SNAPSHOT
   // harness, which only forks at the head, first checkpoints the parent once for the whole fan-out
   // (it suspends, and a SUSPEND event lands on its chain) and clones every child from that
-  // snapshot. If the fan-out then fails, the checkpoint is not rolled back and the parent is not
-  // resumed automatically. A pending approval keeps it parked, and a turn can run on it while the
-  // failed children are stopped. A retry must fork at the new head (at_seq <= 0, or the new head's
-  // seq).
+  // snapshot. A committed checkpoint is not rolled back on failure; the parent is not resumed
+  // automatically. A retry must fork at the new head (at_seq <= 0, or the new head's seq).
   rpc Fork(ForkRequest) returns (ForkResponse);
 }

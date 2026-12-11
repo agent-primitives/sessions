@@ -12,6 +12,9 @@ import (
 	v1 "github.com/agent-primitives/sessions/api/genpb"
 	"github.com/agent-primitives/sessions/placement"
 	"github.com/agent-primitives/sessions/runtime/local"
+	"github.com/agent-primitives/sessions/sqlitelog"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type interruptedPolicyForkBackend struct {
@@ -71,18 +74,50 @@ func checkForkChildModelAdmission(t *testing.T, source string) {
 	}()
 	child := <-backend.second
 	// Always unblock the second clone before reporting a failure, avoiding a stranded handler.
-	info, lookupErr := store.SessionInfo(child)
+	_, lookupErr := store.SessionInfo(child)
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var flags int
-	err = db.QueryRow(`SELECT model_policy FROM sessions WHERE session=?`, child).Scan(&flags)
+	var harness, chosen string
+	err = db.QueryRow(`SELECT model_policy, harness, model FROM sessions WHERE session=?`, child).Scan(&flags, &harness, &chosen)
 	_ = db.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	updates, execErr := collectPublicExec(client, &v1.ExecRequest{Session: child, Harness: "policy", ExpectedLastSeq: &info.LastSeq})
+	updates, execErr := collectPublicExec(client, &v1.ExecRequest{Session: child, Harness: "policy"})
+	release.Do(func() { close(backend.release) })
+	if err := <-forked; err == nil {
+		t.Fatal("second clone did not fail")
+	}
+	wantFlags := 2
+	if source == "policy" {
+		wantFlags = 3
+	}
+	if !errors.Is(lookupErr, sqlitelog.ErrSessionNotFound) || flags != wantFlags || harness != source || chosen != "chosen" {
+		t.Fatalf("reserved child: flags=%d harness=%q model=%q lookup=%v", flags, harness, chosen, lookupErr)
+	}
+	if status.Code(execErr) != codes.NotFound || len(updates) != 0 {
+		t.Fatalf("partial child could execute: %d updates, %v", len(updates), execErr)
+	}
+	if _, err := store.SessionInfo(child); !errors.Is(err, sqlitelog.ErrSessionNotFound) {
+		t.Fatalf("failed child became visible: %v", err)
+	}
+	if err := store.Session(child).Verify(); err != nil {
+		t.Fatal(err)
+	}
+
+	accepted, err := client.Fork(t.Context(), &v1.ForkRequest{Session: parent.GetMetadata().GetUid()})
+	if err != nil || len(accepted.GetChildren()) != 1 {
+		t.Fatalf("retry Fork = %v, %v", accepted, err)
+	}
+	uid := accepted.GetChildren()[0].GetMetadata().GetUid()
+	info, err := store.SessionInfo(uid)
+	if err != nil || info.ModelPolicy != (source == "policy") || !info.ModelPolicyEligible || info.Harness != source || info.Model != "chosen" {
+		t.Fatalf("published child lost policy metadata: %+v, %v", info, err)
+	}
+	updates, execErr = collectPublicExec(client, &v1.ExecRequest{Session: uid, Harness: "policy", ExpectedLastSeq: &info.LastSeq})
 	var outputs []string
 	for _, update := range updates {
 		event := update.GetRecord().GetEvent()
@@ -92,30 +127,7 @@ func checkForkChildModelAdmission(t *testing.T, source string) {
 			}
 		}
 	}
-	release.Do(func() { close(backend.release) })
-	forkErr := <-forked
-	wantFlags := 2
-	if source == "policy" {
-		wantFlags = 3
-	}
-	if lookupErr != nil || info.ModelPolicy != (source == "policy") || !info.ModelPolicyEligible || flags != wantFlags || info.Harness != source || info.Model != "chosen" {
-		t.Fatalf("visible child lost policy metadata: %+v, %v", info, lookupErr)
-	}
 	if execErr != nil || len(outputs) != 1 || outputs[0] != "chosen" {
-		t.Fatalf("partial child executed legacy/default model: %v", outputs)
-	}
-	if forkErr == nil {
-		t.Fatal("second clone did not fail")
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	store = openStore(t, path)
-	info, err = store.SessionInfo(child)
-	if err != nil || info.ModelPolicy != (source == "policy") || !info.ModelPolicyEligible || info.Model != "chosen" {
-		t.Fatalf("failed-fork policy lost after reopen: %+v,%v", info, err)
-	}
-	if err := store.Session(child).Verify(); err != nil {
-		t.Fatal(err)
+		t.Fatalf("published child executed legacy/default model: %v, %v", outputs, execErr)
 	}
 }

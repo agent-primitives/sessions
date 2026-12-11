@@ -1114,10 +1114,10 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   ([a refused capture stays refused](#substrate-v1-a-refused-capture-stays-refused)).
 - A control client without the Tag APIs does not satisfy the optional `SnapshotCloner` interface; a
   stateful fork there fails loudly rather than degrading to a lossy replay-fork.
-- The child fan-out is all-or-nothing. If a child fails to provision, the ones already created are
-  torn down and their tags released before the error returns, since their UIDs are never handed to
-  the caller and an orphan would be unreachable. Teardown runs on a context detached from the
-  caller's, because the likeliest cause of a mid-fan-out failure is the caller's deadline expiring.
+- Sessions publishes the child batch only after every clone and child journal is ready. Failed
+  or abandoned batches stay hidden and are tombstoned for cleanup. The host keeps proven actor
+  and tag UIDs and unresolved attempts, but does not use a name-only `Stop` for an identity-bearing
+  runtime. Tombstoning does not reclaim compute or release tags.
 - The parent checkpoint is not part of that rollback, because it cannot be. Once a stateful fork
   reaches the point of snapshotting, the parent is cold with a SUSPEND event on its chain whether or
   not the children go on to provision. That is a recoverable state (`Resume` brings the parent back),
@@ -1127,9 +1127,9 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   that is *refused* takes the fence path not at all: a request that changes nothing must not
   supersede a turn in flight on the parent. A stateful fork that proceeds does supersede it,
   closing its harness stream before checkpointing; Suspend instead refuses overlap with a turn.
-  Fork holds shared deletion admission through checkpoint, fan-out and rollback, so Delete is
-  refused until it returns. Failed fan-out releases the checkpoint before rollback, allowing new
-  parent turns while the failed children are stopped. Independent Registries or hosts are outside
+  Fork holds shared deletion admission through checkpoint and fan-out. Once all copies are ready,
+  Delete can commit before child publication without invalidating the batch. Independent
+  Registries or hosts are outside
   this local admission. A fork that mints its fence and then aborts on the re-check still supersedes
   the writer that beat it even though it gives up. Closing that needs a read-only fence
   accessor on `eventlog.Store` (`NewFence` is currently the only way to obtain one, and it mutates),

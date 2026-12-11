@@ -215,7 +215,7 @@ FROM sessions s LEFT JOIN approval_executions a
 // state.
 func (s *Store) SessionInfo(uid string) (SessionInfo, error) {
 	row := s.db.QueryRow(sessionSelect+`
-		WHERE s.session = ?`, uid)
+		WHERE s.session = ? AND s.fork_batch = ''`, uid)
 	info, err := scanSession(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SessionInfo{}, fmt.Errorf("%w: %s", ErrSessionNotFound, uid)
@@ -251,7 +251,7 @@ func (s *Store) ListSessions(opts ListOptions) (SessionPage, error) {
 	}
 
 	args := []any{project}
-	where := `WHERE s.project = ? AND s.deletion_state = 'ACTIVE'`
+	where := `WHERE s.project = ? AND s.deletion_state = 'ACTIVE' AND s.fork_batch = ''`
 	if opts.Owner != nil {
 		if !opts.Owner.Valid() {
 			return SessionPage{}, api.ErrInvalidCallerIdentity

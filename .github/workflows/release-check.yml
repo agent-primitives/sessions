@@ -26,6 +26,7 @@ on:
       - hack/claudecode-sbom-check-test.sh
       - hack/install-ko.sh
       - hack/install-ko-test.sh
+      - hack/install-goreleaser.sh
 
 permissions:
   contents: read
@@ -46,15 +47,13 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # As in release.yml: goreleaser drives ko for the images and needs only the binary on PATH.
-      - name: install ko
-        run: hack/install-ko.sh
+      # GoReleaser's ko pipeline calls its linked ko library, not the ko CLI on PATH. Build the
+      # pinned release with the patched ko dependency graph so this snapshot exercises that graph.
+      - name: install patched goreleaser
+        run: hack/install-goreleaser.sh
 
       - name: goreleaser check
-        uses: goreleaser/goreleaser-action@v7
-        with:
-          version: "~> v2"
-          args: check
+        run: goreleaser check
 
       # goreleaser would otherwise take the newest tag of either module as the version, and an
       # integrations/substrate/vX.Y.Z tag is not a valid image tag. See hack/release-tags.sh.
@@ -77,10 +76,7 @@ jobs:
       # local_domain (goreleaser.ko.local/<id>).
       # SBOMs are skipped: they need syft, which only the release job installs.
       - name: snapshot build (no publish)
-        uses: goreleaser/goreleaser-action@v7
-        with:
-          version: "~> v2"
-          args: release --snapshot --clean --skip=sbom
+        run: goreleaser release --snapshot --clean --skip=sbom
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
 

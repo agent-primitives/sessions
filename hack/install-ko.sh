@@ -12,11 +12,12 @@ work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
 module="$(go env GOMODCACHE)/github.com/google/ko@${KO_VERSION}"
-go mod download "github.com/google/ko@${KO_VERSION}"
+(cd "${work}" && GOWORK=off go mod download "github.com/google/ko@${KO_VERSION}")
 cp -R "${module}/." "${work}/"
 chmod -R u+w "${work}"
 (
 	cd "${work}"
+	export GOWORK=off
 	go mod edit -require="golang.org/x/net@${X_NET_VERSION}"
 	go mod download
 	go install -mod=mod .

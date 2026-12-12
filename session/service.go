@@ -1248,6 +1248,9 @@ func suspendError(uid string, err error) error {
 // resumeError maps a Resume failure on session uid, including Exec's recovery of an interrupted
 // turn, to its public status.
 func resumeError(uid string, err error) error {
+	if mapped, ok := handoffAdmissionStatus("resume", err); ok {
+		return mapped
+	}
 	switch {
 	case errors.Is(err, api.ErrModelNotAllowed), errors.Is(err, api.ErrInvalidModelPolicy):
 		return withStatusCause(codes.FailedPrecondition, fmt.Errorf("resume: %w", err))
@@ -1307,26 +1310,40 @@ func admissionInterruptedCode(err error) codes.Code {
 }
 
 func suspendAdmissionStatus(err error) (error, bool) {
+	return handoffAdmissionStatus("suspend", err)
+}
+
+func handoffAdmissionStatus(op string, err error) (error, bool) {
 	kind, cause, ok := placement.AdmissionFailure(err)
 	if !ok {
 		return nil, false
 	}
 	code := codes.Internal
-	message := "suspend: harness admission failed"
+	message := op + ": harness admission failed"
 	reason := ""
 	switch kind {
 	case placement.AdmissionInterrupted:
 		code = admissionInterruptedCode(cause)
-		message = "suspend: " + placement.ErrAdmissionInterrupted.Error()
+		message = op + ": " + placement.ErrAdmissionInterrupted.Error()
 	case placement.AdmissionUnavailable:
 		code = codes.Unavailable
-		message = "suspend: " + placement.ErrHarnessUnavailable.Error()
+		message = op + ": " + placement.ErrHarnessUnavailable.Error()
 		reason = "HARNESS_UNAVAILABLE"
 	case placement.AdmissionDescriptorMismatch, placement.AdmissionInvalidHarnessClass, placement.AdmissionUnplaceable:
 		code = codes.FailedPrecondition
-		message = "suspend: " + cause.Error()
+		message = op + ": " + cause.Error()
 	}
-	return statusErrorReason(code, err, message, reason), true
+	// Only placement's outer compute-guard wrapper is authoritative. A Runtime can return an error
+	// containing its own ComputeLeftRunningError, but that nested value must not supply public text.
+	left, _ := err.(*placement.ComputeLeftRunningError)
+	if left != nil {
+		message += "; " + computeLeftRunningReport(left)
+	}
+	mapped := statusErrorReason(code, err, message, reason)
+	if left != nil {
+		return &leftRunningStatus{statusCause: mapped, left: left}, true
+	}
+	return mapped, true
 }
 
 // checkpointRefusal reports a runtime's api.ErrInvalidCheckpoint refusal of op on session uid as
@@ -1338,6 +1355,9 @@ func checkpointRefusal(op, uid string, err error) error {
 
 // execError maps an Exec failure on session uid to its public status.
 func execError(uid string, err error) error {
+	if mapped, ok := handoffAdmissionStatus("exec", err); ok {
+		return mapped
+	}
 	switch {
 	case errors.Is(err, api.ErrModelNotAllowed), errors.Is(err, api.ErrInvalidModelPolicy):
 		return withStatusCause(codes.FailedPrecondition, err)

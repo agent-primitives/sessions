@@ -68,6 +68,42 @@ type publicGateBackend struct {
 	beforeSnapshot                          func()
 }
 
+type handoffAdmissionBackend struct {
+	*publicGateBackend
+	describeCalls atomic.Int32
+	failAt        atomic.Int32
+	describeErr   error
+}
+
+func (b *handoffAdmissionBackend) Capabilities() api.RuntimeCapabilities {
+	return api.RuntimeCapabilities{MemorySnapshot: true}
+}
+
+func (b *handoffAdmissionBackend) Describe(ctx context.Context) (api.Descriptor, error) {
+	call := b.describeCalls.Add(1)
+	if failAt := b.failAt.Load(); failAt > 0 && call == failAt {
+		return api.Descriptor{}, b.describeErr
+	}
+	desc, err := b.publicGateBackend.Describe(ctx)
+	desc.Capabilities.Resumability = api.ResumabilityRequiresMemorySnapshot
+	return desc, err
+}
+
+func handoffAdmissionRegistry(t *testing.T, h *publicGateHarness) (*placement.Registry, *handoffAdmissionBackend) {
+	t.Helper()
+	inner := &publicGateBackend{Backend: local.New(h)}
+	t.Cleanup(func() { _ = inner.Close() })
+	backend := &handoffAdmissionBackend{publicGateBackend: inner}
+	p := placement.New(backend, nil, placement.WithToolExecutor(func(context.Context, controller.ToolCallContext, api.ToolCall) (api.ToolResult, error) {
+		return api.ToolResult{Output: map[string]any{"ok": true}}, nil
+	}))
+	r, err := placement.NewRegistry("gate", map[string]*placement.Placer{"gate": p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r, backend
+}
+
 func (b *publicGateBackend) Describe(ctx context.Context) (api.Descriptor, error) {
 	b.describes.Add(1)
 	return b.Backend.Describe(ctx)
@@ -735,6 +771,76 @@ func TestApprovalBusyVersusBackendAborted(t *testing.T) {
 	if err != nil || suspended.ComputeState != v1.ComputeState_COMPUTE_COLD {
 		t.Fatalf("snapshot retry=%v %v", suspended, err)
 	}
+}
+
+// Exec and Resume can reach a second placement admission while automatically parking a new gate.
+// A failure there keeps its host-owned status and never exposes the backend's Describe diagnostic.
+func TestApprovalHandoffAdmissionDiagnosticIsNotPublic(t *testing.T) {
+	const private = "https://private.invalid/?token=handoff-describe-secret"
+	assertUnavailable := func(t *testing.T, err error) {
+		t.Helper()
+		st := status.Convert(err)
+		if st.Code() != codes.Unavailable || strings.Contains(st.Message(), private) || len(st.Details()) != 1 {
+			t.Fatalf("handoff admission = %v details=%v, want fixed UNAVAILABLE", err, st.Details())
+		}
+		info, ok := st.Details()[0].(*errdetails.ErrorInfo)
+		if !ok || info.Domain != "agentsessions" || info.Reason != "HARNESS_UNAVAILABLE" || len(info.Metadata) != 0 {
+			t.Fatalf("handoff admission detail=%v, want agentsessions/HARNESS_UNAVAILABLE", st.Details()[0])
+		}
+	}
+
+	t.Run("Exec", func(t *testing.T) {
+		store := openStore(t, ":memory:")
+		r, backend := handoffAdmissionRegistry(t, &publicGateHarness{})
+		backend.describeErr = status.Error(codes.Unavailable, private)
+		backend.failAt.Store(2) // Initial Exec admission succeeds; park admission fails.
+		c := serveRegistry(t, store, r)
+		uid := mustCreate(t, c)
+		_, err := collectPublicExec(c, &v1.ExecRequest{Session: uid})
+		assertUnavailable(t, err)
+		if backend.snapshots.Load() != 0 {
+			t.Fatalf("failed Exec handoff took %d snapshot(s)", backend.snapshots.Load())
+		}
+	})
+
+	t.Run("nested left-running report", func(t *testing.T) {
+		store := openStore(t, ":memory:")
+		r, backend := handoffAdmissionRegistry(t, &publicGateHarness{})
+		backend.describeErr = &placement.ComputeLeftRunningError{
+			Instance: private,
+			Cause:    status.Error(codes.Unavailable, private),
+			Cleanup:  errors.New(private),
+		}
+		backend.failAt.Store(2)
+		c := serveRegistry(t, store, r)
+		uid := mustCreate(t, c)
+		_, err := collectPublicExec(c, &v1.ExecRequest{Session: uid})
+		assertUnavailable(t, err)
+	})
+
+	t.Run("Resume", func(t *testing.T) {
+		store := openStore(t, ":memory:")
+		r, backend := handoffAdmissionRegistry(t, &publicGateHarness{second: true})
+		backend.describeErr = status.Error(codes.Unavailable, private)
+		c := serveRegistry(t, store, r)
+		uid := mustCreate(t, c)
+		frames, err := collectPublicExec(c, &v1.ExecRequest{Session: uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := frames[len(frames)-1].GetSession().GetPendingApproval()
+		if _, err := c.Approve(t.Context(), &v1.ApproveRequest{Session: uid, ExecutionId: ref.ExecutionId,
+			ToolCallId: ref.ToolCallId, RequestSeq: ref.RequestSeq, Approved: proto.Bool(true)}); err != nil {
+			t.Fatal(err)
+		}
+		beforeSnapshots := backend.snapshots.Load()
+		backend.failAt.Store(backend.describeCalls.Load() + 2) // Resume admission, then second park admission.
+		_, err = c.Resume(t.Context(), &v1.ResumeRequest{Session: uid})
+		assertUnavailable(t, err)
+		if backend.snapshots.Load() != beforeSnapshots {
+			t.Fatalf("failed Resume handoff changed snapshots %d -> %d", beforeSnapshots, backend.snapshots.Load())
+		}
+	})
 }
 
 // Over the public API, a transient policy refusal on an approved call is FAILED_PRECONDITION with

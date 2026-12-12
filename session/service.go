@@ -1082,9 +1082,10 @@ func forkError(parent string, err error) (mapped error) {
 		return statusError(codes.Aborted, err, err.Error())
 	case errors.Is(err, api.ErrInvalidCheckpoint):
 		return checkpointRefusal("fork", parent, err)
+	case errors.Is(err, controller.ErrCheckpointIncompleteTurn), errors.Is(err, controller.ErrInvalidExecutionLog), errors.Is(err, controller.ErrReplayDiverged):
+		return controllerEvidenceStatus("fork", err)
 	case errors.Is(err, placement.ErrUnplaceable), errors.Is(err, placement.ErrDescriptorMismatch), errors.Is(err, api.ErrInvalidHarnessClass),
-		errors.Is(err, api.ErrMemoryStateLost), errors.Is(err, controller.ErrCheckpointIncompleteTurn),
-		errors.Is(err, controller.ErrInvalidExecutionLog), errors.Is(err, controller.ErrReplayDiverged):
+		errors.Is(err, api.ErrMemoryStateLost):
 		return statusError(codes.FailedPrecondition, err, err.Error())
 	case errors.Is(err, placement.ErrHarnessUnavailable):
 		return statusError(codes.Unavailable, err, err.Error())
@@ -1239,10 +1240,11 @@ func suspendError(uid string, err error) (mapped error) {
 		return statusError(codes.Aborted, err, err.Error())
 	case errors.Is(err, api.ErrInvalidCheckpoint):
 		return checkpointRefusal("suspend", uid, err)
+	case errors.Is(err, controller.ErrCheckpointIncompleteTurn), errors.Is(err, controller.ErrInvalidExecutionLog), errors.Is(err, controller.ErrReplayDiverged):
+		return controllerEvidenceStatus("suspend", err)
 	// api.ErrMemoryStateLost: the compute the session's turns ran on is gone or replaced; retrying
 	// cannot help.
-	case errors.Is(err, placement.ErrRecordedHarnessNotServed), errors.Is(err, controller.ErrInvalidExecutionLog), errors.Is(err, controller.ErrReplayDiverged), errors.Is(err, controller.ErrCheckpointIncompleteTurn),
-		errors.Is(err, api.ErrMemoryStateLost):
+	case errors.Is(err, placement.ErrRecordedHarnessNotServed), errors.Is(err, api.ErrMemoryStateLost):
 		return statusError(codes.FailedPrecondition, err, fmt.Sprintf("suspend: %v", err))
 	case errors.Is(err, placement.ErrUnknownHarness):
 		return harnessError(err)
@@ -1326,6 +1328,24 @@ func admissionInterruptedCode(err error) codes.Code {
 
 func journalVerificationFailure(err error) bool {
 	return placement.IsJournalVerificationFailure(err)
+}
+
+// controllerEvidenceStatus maps controller-owned evidence classifications without publishing an
+// enclosing Runtime diagnostic. Snapshot and Fork implementations can return these exported
+// sentinels too, but their surrounding text is not host-owned.
+func controllerEvidenceStatus(op string, err error) error {
+	var evidence error
+	switch {
+	case errors.Is(err, controller.ErrCheckpointIncompleteTurn):
+		evidence = controller.ErrCheckpointIncompleteTurn
+	case errors.Is(err, controller.ErrReplayDiverged):
+		evidence = controller.ErrReplayDiverged
+	case errors.Is(err, controller.ErrInvalidExecutionLog):
+		evidence = controller.ErrInvalidExecutionLog
+	default:
+		panic("controllerEvidenceStatus called without a controller evidence sentinel")
+	}
+	return statusError(codes.FailedPrecondition, err, op+": "+evidence.Error())
 }
 
 func suspendAdmissionStatus(err error) (error, bool) {

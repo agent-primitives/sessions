@@ -66,9 +66,10 @@ func (e *ComputeLeftRunningError) Unwrap() error { return e.Cause }
 // Is reports whether target is ErrComputeLeftRunning.
 func (e *ComputeLeftRunningError) Is(target error) bool { return target == ErrComputeLeftRunning }
 
-// ComputeLeftRunningStatus separates placement's trusted report from the cause an operation mapper
-// classifies. untrusted is true when the error chain contains a Runtime-created value of the exported
-// type; callers must not publish that value's fields or Error text.
+// ComputeLeftRunningStatus separates placement's trusted outer report from the cause an operation
+// mapper classifies. untrusted is true when the remaining cause chain contains another value of the
+// exported type; callers retain the trusted outer report but must not publish nested fields or Error
+// text because a Runtime can construct those values.
 func ComputeLeftRunningStatus(err error) (report *ComputeLeftRunningError, untrusted bool, cause error) {
 	if e, ok := err.(*ComputeLeftRunningError); ok {
 		cause := e.Cause
@@ -76,7 +77,7 @@ func ComputeLeftRunningStatus(err error) (report *ComputeLeftRunningError, untru
 			cause = err
 		}
 		if e.reported {
-			return e, false, cause
+			return e, containsComputeLeftRunning(e.Cause, 0), cause
 		}
 		return nil, true, cause
 	}

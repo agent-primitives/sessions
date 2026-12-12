@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -143,6 +144,58 @@ func TestTamperedMemorySuspendDoesNotMintFence(t *testing.T) {
 	if beforeFence != afterFence || snapshots.Load() != 0 {
 		t.Fatalf("tampered Suspend changed fence %d -> %d or took %d snapshot(s)",
 			beforeFence, afterFence, snapshots.Load())
+	}
+}
+
+// Exec and Resume allocate compute before their controller verifies the journal. If verification
+// fails and ownership cannot be trusted, the fixed RT-7 warning survives the DATA_LOSS mapping.
+func TestTamperedJournalReportsComputeLeftRunning(t *testing.T) {
+	for _, operation := range []string{"Exec", "Resume"} {
+		t.Run(operation, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "journal.db")
+			store := openStore(t, path)
+			db := deletionSQL(t, path)
+			inner := local.New(echoagent.Harness{})
+			t.Cleanup(func() { _ = inner.Close() })
+			// Hide CleanupRuntime so placement has to report compute whose ownership a tampered journal
+			// cannot establish.
+			backend := struct{ placement.Backend }{inner}
+			registry, err := placement.NewRegistry("echo", map[string]*placement.Placer{
+				"echo": placement.New(backend, echoagent.Model),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := serveRegistry(t, store, registry)
+			uid := mustCreate(t, client)
+			if err := execOn(t.Context(), client, uid, ""); err != nil {
+				t.Fatal(err)
+			}
+			if operation == "Resume" {
+				if _, err := client.Suspend(t.Context(), &v1.SuspendRequest{Session: uid}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			log := store.Session(uid)
+			head, err := log.Head()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tamperEvent(t, db, uid, head-1, func(ev *api.Event) {
+				ev.Message = api.TextMessage("assistant", "tampered")
+			})
+
+			if operation == "Exec" {
+				err = execOn(t.Context(), client, uid, "")
+			} else {
+				_, err = client.Resume(t.Context(), &v1.ResumeRequest{Session: uid})
+			}
+			message := status.Convert(err).Message()
+			if status.Code(err) != codes.DataLoss || !strings.Contains(message, "may still be running") ||
+				!strings.Contains(message, uid) {
+				t.Fatalf("%s = %v, want DATA_LOSS with fixed compute-left-running report", operation, err)
+			}
+		})
 	}
 }
 

@@ -554,7 +554,7 @@ func (p *Placer) Exec(ctx context.Context, log eventlog.Store, sessionUID string
 			// The park suspends or keeps the compute under the journal's approval gate.
 			return inc, p.handoffPark(operationCtx, log, sessionUID, fence, park, closeInvocation, cfg.observer, guard)
 		}
-		return inc, controllerError(ctx, err)
+		return inc, controllerError(ctx, markControllerJournalVerificationFailure(c, err))
 	}
 	return inc, nil
 }
@@ -848,6 +848,39 @@ func tcpDial(address string, opts []grpc.DialOption) (api.Harness, func() error,
 // retryable once that operation returns; session.Service maps it to codes.Aborted.
 var ErrCheckpointing = errors.New("placement: session is being checkpointed")
 
+type journalVerificationError struct{ cause error }
+
+func (e *journalVerificationError) Error() string { return e.cause.Error() }
+func (e *journalVerificationError) Unwrap() error { return e.cause }
+
+// IsJournalVerificationFailure reports the private marker placement adds at an exact host-owned
+// verification boundary. A Runtime cannot construct this marker by returning either exported
+// tamper sentinel or by calling a controller verification helper itself.
+func IsJournalVerificationFailure(err error) bool {
+	if _, ok := err.(*journalVerificationError); ok {
+		return true
+	}
+	if left, ok := err.(*ComputeLeftRunningError); ok && left.reported {
+		_, ok = left.Cause.(*journalVerificationError)
+		return ok
+	}
+	return false
+}
+
+func markJournalVerificationFailure(err error) error {
+	if err != nil && errors.Is(err, controller.ErrJournalTampered) {
+		return &journalVerificationError{cause: err}
+	}
+	return err
+}
+
+func markControllerJournalVerificationFailure(c *controller.Controller, err error) error {
+	if c != nil && c.IsJournalVerificationFailure(err) {
+		return &journalVerificationError{cause: err}
+	}
+	return err
+}
+
 // liveHarness is one harness connection and its idempotent cleanup.
 type liveHarness struct {
 	harness api.Harness
@@ -1034,7 +1067,7 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 		memoryCheckpoint = desc.Capabilities.Resumability == api.ResumabilityRequiresMemorySnapshot
 		if memoryCheckpoint {
 			if checkpointErr := controller.ValidateCheckpointState(recs); checkpointErr != nil {
-				return api.SnapshotRef{}, checkpointErr
+				return api.SnapshotRef{}, markJournalVerificationFailure(checkpointErr)
 			}
 		}
 	}
@@ -1176,7 +1209,7 @@ func (p *Placer) resumeApproval(log eventlog.Store, sessionUID string, state *co
 	// (CHAIN-12): a tampered journal is refused before a park is reported or, for the repair,
 	// before Describe, a fence or the append.
 	if err := controller.VerifyJournal(log); err != nil {
-		return true, err
+		return true, markJournalVerificationFailure(err)
 	}
 	if state.Request != nil {
 		return true, &api.ApprovalParkedError{Ref: api.ApprovalRef{ExecutionID: state.ExecutionID, ToolCallID: state.Call.ID, RequestSeq: state.Request.Seq}}
@@ -1354,7 +1387,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			// The park suspends or keeps the compute under the journal's approval gate.
 			return p.handoffPark(operationCtx, log, sessionUID, fence, park, closeInvocation, cfg.observer, guard)
 		}
-		return controllerError(ctx, err)
+		return controllerError(ctx, markControllerJournalVerificationFailure(c, err))
 	}
 	head, err := log.Head()
 	if err != nil {
@@ -1403,7 +1436,7 @@ func placementErrorKind(err error) string {
 		return "checkpoint_incomplete_turn"
 	case errors.Is(err, api.ErrMemoryStateLost):
 		return "memory_state_lost"
-	case errors.Is(err, eventlog.ErrTampered):
+	case IsJournalVerificationFailure(err):
 		return "journal_tampered"
 	case errors.Is(err, ErrSessionBusy), errors.Is(err, eventlog.ErrConflict):
 		return "conflict"
@@ -1485,7 +1518,7 @@ func (p *Placer) Fork(ctx context.Context, parent eventlog.Store, parentUID stri
 	// compute (CHAIN-12): a memory-tier fork appends SUSPEND to the parent in forkSource, before
 	// ForkWithComputeInstance would see the tamper.
 	if err := controller.VerifyForkPrefix(parent, atSeq); err != nil {
-		return err
+		return markJournalVerificationFailure(err)
 	}
 	ref, release, err := p.forkSource(ctx, parent, parentUID, atSeq)
 	if err != nil {
@@ -1544,7 +1577,7 @@ func (p *Placer) Fork(ctx context.Context, parent eventlog.Store, parentUID stri
 		// yet, so without it an actor created under the child's name before its first turn would be
 		// attached to as if it held the cloned state. A backend that sets no instance (a stateless
 		// fork) records none, and the child's first turn is not compared.
-		err = controller.ForkWithComputeInstance(parent, child.Log, atSeq, inc.ComputeInstance)
+		err = markJournalVerificationFailure(controller.ForkWithComputeInstance(parent, child.Log, atSeq, inc.ComputeInstance))
 		copyFinished(err, "error_kind", placementErrorKind(err))
 		if err != nil {
 			return abort(err)
@@ -1665,7 +1698,7 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 		return api.SnapshotRef{}, nil, fmt.Errorf("%w: parent advanced from seq %d to %d while the fork was being prepared", eventlog.ErrConflict, atSeq, recs[len(recs)-1].Seq)
 	}
 	if err := controller.ValidateCheckpointState(recs); err != nil {
-		return api.SnapshotRef{}, nil, err
+		return api.SnapshotRef{}, nil, markJournalVerificationFailure(err)
 	}
 	// Atomically prevent a new stream from opening. The operation hold above excludes both running
 	// turns and pre-journal connection preparation, so no stream is cancelled by Fork.

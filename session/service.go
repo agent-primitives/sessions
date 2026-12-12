@@ -1066,13 +1066,18 @@ func (s *Service) Fork(ctx context.Context, req *v1.ForkRequest) (response *v1.F
 // another caller replaced or captured before its resume), or another stateful fork that is
 // checkpointing the parent is Aborted, so the caller knows a retry is meaningful. parent is the
 // forked session's UID.
-func forkError(parent string, err error) error {
+func forkError(parent string, err error) (mapped error) {
+	original := err
+	err, report, untrusted := placement.ComputeLeftRunningStatus(err)
+	defer func() { mapped = finishOperationError("fork", mapped, original, report, untrusted) }()
 	switch {
 	case errors.Is(err, eventlog.ErrDeleted):
 		return withStatusCause(codes.FailedPrecondition, err)
-	case errors.Is(err, eventlog.ErrTampered):
+	case journalVerificationFailure(err):
 		// The parent's copied prefix failed hash-chain verification (CHAIN-12).
-		return statusError(codes.DataLoss, err, err.Error())
+		return statusErrorReason(codes.DataLoss, err, "fork: journal failed hash-chain verification", "")
+	case errors.Is(err, eventlog.ErrTampered):
+		return fixedInternalStatus(err, "fork: external operation failed")
 	case errors.Is(err, placement.ErrSessionBusy):
 		return statusError(codes.Aborted, err, err.Error())
 	case errors.Is(err, api.ErrInvalidCheckpoint):
@@ -1209,7 +1214,10 @@ func (s *Service) Resume(ctx context.Context, req *v1.ResumeRequest) (session *v
 }
 
 // suspendError maps a Suspend failure on session uid to its public status.
-func suspendError(uid string, err error) error {
+func suspendError(uid string, err error) (mapped error) {
+	original := err
+	err, report, untrusted := placement.ComputeLeftRunningStatus(err)
+	defer func() { mapped = finishOperationError("suspend", mapped, original, report, untrusted) }()
 	// An unservable route wraps a stored factory/load diagnostic. Its host-owned routing category
 	// must win before any sentinel nested in that untrusted cause.
 	if placement.IsHarnessUnservableRouteError(err) {
@@ -1222,8 +1230,10 @@ func suspendError(uid string, err error) error {
 	switch {
 	case errors.Is(err, eventlog.ErrDeleted):
 		return withStatusCause(codes.FailedPrecondition, err)
+	case journalVerificationFailure(err):
+		return statusErrorReason(codes.DataLoss, err, "suspend: journal failed hash-chain verification", "")
 	case errors.Is(err, eventlog.ErrTampered):
-		return statusError(codes.DataLoss, err, err.Error())
+		return fixedInternalStatus(err, "suspend: external operation failed")
 	case errors.Is(err, placement.ErrSessionBusy), errors.Is(err, placement.ErrCheckpointing), errors.Is(err, eventlog.ErrConflict), errors.Is(err, eventlog.ErrFenced),
 		errors.Is(err, api.ErrComputeBusy):
 		return statusError(codes.Aborted, err, err.Error())
@@ -1247,7 +1257,10 @@ func suspendError(uid string, err error) error {
 
 // resumeError maps a Resume failure on session uid, including Exec's recovery of an interrupted
 // turn, to its public status.
-func resumeError(uid string, err error) error {
+func resumeError(uid string, err error) (mapped error) {
+	original := err
+	err, report, untrusted := placement.ComputeLeftRunningStatus(err)
+	defer func() { mapped = finishOperationError("resume", mapped, original, report, untrusted) }()
 	if mapped, ok := handoffAdmissionStatus("resume", err); ok {
 		return mapped
 	}
@@ -1256,9 +1269,11 @@ func resumeError(uid string, err error) error {
 		return withStatusCause(codes.FailedPrecondition, fmt.Errorf("resume: %w", err))
 	case errors.Is(err, eventlog.ErrDeleted):
 		return withStatusCause(codes.FailedPrecondition, err)
-	case errors.Is(err, eventlog.ErrTampered):
+	case journalVerificationFailure(err):
 		// The journal failed hash-chain verification (CHAIN-12); retrying cannot help.
-		return statusError(codes.DataLoss, err, err.Error())
+		return statusErrorReason(codes.DataLoss, err, "resume: journal failed hash-chain verification", "")
+	case errors.Is(err, eventlog.ErrTampered):
+		return fixedInternalStatus(err, "resume: external operation failed")
 	case errors.Is(err, placement.ErrSessionBusy), errors.Is(err, eventlog.ErrConflict), errors.Is(err, eventlog.ErrFenced):
 		return statusError(codes.Aborted, err, err.Error())
 	case errors.Is(err, controller.ErrApprovalBlocked), errors.Is(err, controller.ErrApprovalUnavailable), errors.Is(err, controller.ErrMissingToolExecutor), errors.Is(err, controller.ErrToolPolicyRefused), errors.Is(err, controller.ErrInvalidApprovalCall), errors.Is(err, controller.ErrApprovalReceiptReport):
@@ -1309,6 +1324,10 @@ func admissionInterruptedCode(err error) codes.Code {
 	return codes.Canceled
 }
 
+func journalVerificationFailure(err error) bool {
+	return placement.IsJournalVerificationFailure(err)
+}
+
 func suspendAdmissionStatus(err error) (error, bool) {
 	return handoffAdmissionStatus("suspend", err)
 }
@@ -1333,17 +1352,7 @@ func handoffAdmissionStatus(op string, err error) (error, bool) {
 		code = codes.FailedPrecondition
 		message = op + ": " + cause.Error()
 	}
-	// Only placement's outer compute-guard wrapper is authoritative. A Runtime can return an error
-	// containing its own ComputeLeftRunningError, but that nested value must not supply public text.
-	left, _ := err.(*placement.ComputeLeftRunningError)
-	if left != nil {
-		message += "; " + computeLeftRunningReport(left)
-	}
-	mapped := statusErrorReason(code, err, message, reason)
-	if left != nil {
-		return &leftRunningStatus{statusCause: mapped, left: left}, true
-	}
-	return mapped, true
+	return statusErrorReason(code, err, message, reason), true
 }
 
 // checkpointRefusal reports a runtime's api.ErrInvalidCheckpoint refusal of op on session uid as
@@ -1354,7 +1363,10 @@ func checkpointRefusal(op, uid string, err error) error {
 }
 
 // execError maps an Exec failure on session uid to its public status.
-func execError(uid string, err error) error {
+func execError(uid string, err error) (mapped error) {
+	original := err
+	err, report, untrusted := placement.ComputeLeftRunningStatus(err)
+	defer func() { mapped = finishOperationError("exec", mapped, original, report, untrusted) }()
 	if mapped, ok := handoffAdmissionStatus("exec", err); ok {
 		return mapped
 	}
@@ -1363,9 +1375,11 @@ func execError(uid string, err error) error {
 		return withStatusCause(codes.FailedPrecondition, err)
 	case errors.Is(err, eventlog.ErrDeleted):
 		return withStatusCause(codes.FailedPrecondition, err)
-	case errors.Is(err, eventlog.ErrTampered):
+	case journalVerificationFailure(err):
 		// The journal failed hash-chain verification (CHAIN-12); retrying cannot help.
-		return statusError(codes.DataLoss, err, err.Error())
+		return statusErrorReason(codes.DataLoss, err, "exec: journal failed hash-chain verification", "")
+	case errors.Is(err, eventlog.ErrTampered):
+		return fixedInternalStatus(err, "exec: external operation failed")
 	case errors.Is(err, placement.ErrSessionBusy):
 		return statusError(codes.Aborted, err, err.Error())
 	case errors.Is(err, api.ErrInvalidCheckpoint):
@@ -1387,14 +1401,36 @@ func execError(uid string, err error) error {
 	}
 }
 
-// internalStatus handles a runtime failure no operation-specific case classifies. When err reports compute left running (*placement.ComputeLeftRunningError,
-// RT-7), the status carries that report, so internalError can keep it in the fixed message it
-// returns under WithAuthorization.
+// internalStatus handles a runtime failure no operation-specific case classifies. The operation
+// mapper adds any trusted compute-left-running report after selecting the status.
 func internalStatus(err error, msg string) error {
 	mapped := statusError(runtimeFailureCode(err), err, msg)
-	var left *placement.ComputeLeftRunningError
-	errors.As(err, &left)
-	return &leftRunningStatus{statusCause: mapped, left: left}
+	return &leftRunningStatus{statusCause: mapped}
+}
+
+func fixedInternalStatus(err error, msg string) error {
+	return &leftRunningStatus{statusCause: statusError(codes.Internal, err, msg)}
+}
+
+func finishOperationError(op string, mapped, original error, report *placement.ComputeLeftRunningError, untrusted bool) error {
+	if mapped == nil || report == nil && !untrusted {
+		return mapped
+	}
+	st := status.Convert(mapped)
+	message := st.Message()
+	if untrusted {
+		message = op + ": external operation failed"
+	}
+	if report != nil {
+		message += "; " + computeLeftRunningReport(report)
+	}
+	pb := st.Proto()
+	pb.Message = message
+	wrapped := &statusCause{cause: original, status: status.FromProto(pb)}
+	if report != nil {
+		return &leftRunningStatus{statusCause: wrapped, left: report}
+	}
+	return wrapped
 }
 
 // leftRunningStatus marks a runtime/execution boundary even when there is no leftover

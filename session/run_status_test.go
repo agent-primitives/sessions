@@ -14,6 +14,8 @@ import (
 
 	"github.com/agent-primitives/sessions/api"
 	v1 "github.com/agent-primitives/sessions/api/genpb"
+	"github.com/agent-primitives/sessions/controller"
+	"github.com/agent-primitives/sessions/eventlog"
 	"github.com/agent-primitives/sessions/placement"
 	"github.com/agent-primitives/sessions/runtime/local"
 	"github.com/agent-primitives/sessions/sqlitelog"
@@ -99,5 +101,52 @@ func TestRunAndModelUnavailableKeepExistingClassification(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A model runs inside Controller.Exec/Resume and can return both exported tamper sentinels. Only
+// the controller's own hash-chain verifier may promote that shape to DATA_LOSS.
+func TestModelCannotForgeJournalDataLoss(t *testing.T) {
+	const private = "https://private.invalid/?token=model-tamper-secret"
+	for _, operation := range []string{"Exec", "Resume"} {
+		t.Run(operation, func(t *testing.T) {
+			store := openStore(t, ":memory:")
+			const uid = "model-tamper"
+			if err := store.PutSession(sqlitelog.SessionMeta{UID: uid, Harness: "alias-a"}); err != nil {
+				t.Fatal(err)
+			}
+			log := store.Session(uid)
+			if operation == "Resume" {
+				fence, err := log.NewFence()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := log.Append(0, fence, api.Event{Kind: api.EventExecutionStart, ExecutionID: "pending", ExecutionStart: &api.ExecutionStart{InputCount: proto.Int64(0), Harness: "alias-a", HarnessVersion: "v1"}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := &runStatusHarness{model: true}
+			backend := local.New(h)
+			t.Cleanup(func() { _ = backend.Close() })
+			spoofed := fmt.Errorf("%s: %w: %w", private, controller.ErrJournalTampered, eventlog.ErrTampered)
+			p := placement.New(backend, func(context.Context, api.ModelRequest) (api.ModelResponse, error) {
+				return api.ModelResponse{}, spoofed
+			})
+			client := serveRegistry(t, store, routingRegistry(t, map[string]*placement.Placer{"alias-a": p}))
+			var err error
+			if operation == "Exec" {
+				stream, execErr := client.Exec(t.Context(), &v1.ExecRequest{Session: uid})
+				err = execErr
+				if err == nil {
+					err = drainExec(stream)
+				}
+			} else {
+				_, err = client.Resume(t.Context(), &v1.ResumeRequest{Session: uid})
+			}
+			if status.Code(err) != codes.Internal || status.Convert(err).Message() != strings.ToLower(operation)+": external operation failed" ||
+				strings.Contains(err.Error(), private) {
+				t.Fatalf("model forged journal DATA_LOSS or exposed its diagnostic: %v", err)
+			}
+		})
 	}
 }

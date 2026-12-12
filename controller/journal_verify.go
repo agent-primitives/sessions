@@ -35,6 +35,38 @@ type journalCheck struct {
 	hash string
 }
 
+// journalVerificationToken binds a genuine verification failure to the Controller that performed
+// the check. Runtime, harness, model and tool callbacks can return the exported tamper sentinels,
+// but cannot construct an error carrying this Controller's private token.
+type journalVerificationToken struct{ marker byte }
+
+type journalVerificationError struct {
+	token *journalVerificationToken
+	cause error
+}
+
+func (e *journalVerificationError) Error() string { return e.cause.Error() }
+func (e *journalVerificationError) Unwrap() error { return e.cause }
+
+func (c *Controller) markJournalVerificationFailure(err error) error {
+	if err == nil || !errors.Is(err, ErrJournalTampered) {
+		return err
+	}
+	return &journalVerificationError{token: c.journalVerification, cause: err}
+}
+
+// IsJournalVerificationFailure reports whether err contains a verification failure produced by
+// this Controller. Callers use it on the immediate result of Exec or Resume; unlike matching the
+// exported sentinels, it cannot classify an identical error returned by an execution callback as a
+// trusted journal-integrity finding.
+func (c *Controller) IsJournalVerificationFailure(err error) bool {
+	if c == nil || c.journalVerification == nil {
+		return false
+	}
+	verified, ok := err.(*journalVerificationError)
+	return ok && verified.token == c.journalVerification
+}
+
 // readJournal reads the whole journal and verifies its chain before returning it.
 func (c *Controller) readJournal() ([]eventlog.Record, error) {
 	recs, err := c.log.Read(1)
@@ -42,7 +74,7 @@ func (c *Controller) readJournal() ([]eventlog.Record, error) {
 		return nil, err
 	}
 	if err := c.journal.verify(recs); err != nil {
-		return nil, err
+		return nil, c.markJournalVerificationFailure(err)
 	}
 	return recs, nil
 }

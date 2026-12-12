@@ -38,7 +38,7 @@ type journalCheck struct {
 // journalVerificationToken binds a genuine verification failure to the Controller that performed
 // the check. Runtime, harness, model and tool callbacks can return the exported tamper sentinels,
 // but cannot construct an error carrying this Controller's private token.
-type journalVerificationToken struct{ marker byte }
+type journalVerificationToken byte
 
 type journalVerificationError struct {
 	token *journalVerificationToken

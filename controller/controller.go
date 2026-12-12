@@ -246,7 +246,7 @@ func New(log eventlog.Store, model ModelFunc, opts ...Option) (*Controller, erro
 		log:                 log,
 		model:               model,
 		logger:              slog.New(slog.DiscardHandler),
-		journalVerification: &journalVerificationToken{},
+		journalVerification: new(journalVerificationToken),
 	}
 	for _, o := range opts {
 		o(c)

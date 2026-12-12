@@ -1068,7 +1068,7 @@ func (s *Service) Fork(ctx context.Context, req *v1.ForkRequest) (response *v1.F
 // forked session's UID.
 func forkError(parent string, err error) (mapped error) {
 	original := err
-	err, report, untrusted := placement.ComputeLeftRunningStatus(err)
+	report, untrusted, err := placement.ComputeLeftRunningStatus(err)
 	defer func() { mapped = finishOperationError("fork", mapped, original, report, untrusted) }()
 	switch {
 	case errors.Is(err, eventlog.ErrDeleted):
@@ -1216,7 +1216,7 @@ func (s *Service) Resume(ctx context.Context, req *v1.ResumeRequest) (session *v
 // suspendError maps a Suspend failure on session uid to its public status.
 func suspendError(uid string, err error) (mapped error) {
 	original := err
-	err, report, untrusted := placement.ComputeLeftRunningStatus(err)
+	report, untrusted, err := placement.ComputeLeftRunningStatus(err)
 	defer func() { mapped = finishOperationError("suspend", mapped, original, report, untrusted) }()
 	// An unservable route wraps a stored factory/load diagnostic. Its host-owned routing category
 	// must win before any sentinel nested in that untrusted cause.
@@ -1259,7 +1259,7 @@ func suspendError(uid string, err error) (mapped error) {
 // turn, to its public status.
 func resumeError(uid string, err error) (mapped error) {
 	original := err
-	err, report, untrusted := placement.ComputeLeftRunningStatus(err)
+	report, untrusted, err := placement.ComputeLeftRunningStatus(err)
 	defer func() { mapped = finishOperationError("resume", mapped, original, report, untrusted) }()
 	if mapped, ok := handoffAdmissionStatus("resume", err); ok {
 		return mapped
@@ -1365,7 +1365,7 @@ func checkpointRefusal(op, uid string, err error) error {
 // execError maps an Exec failure on session uid to its public status.
 func execError(uid string, err error) (mapped error) {
 	original := err
-	err, report, untrusted := placement.ComputeLeftRunningStatus(err)
+	report, untrusted, err := placement.ComputeLeftRunningStatus(err)
 	defer func() { mapped = finishOperationError("exec", mapped, original, report, untrusted) }()
 	if mapped, ok := handoffAdmissionStatus("exec", err); ok {
 		return mapped

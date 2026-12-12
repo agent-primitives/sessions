@@ -69,18 +69,18 @@ func (e *ComputeLeftRunningError) Is(target error) bool { return target == ErrCo
 // ComputeLeftRunningStatus separates placement's trusted report from the cause an operation mapper
 // classifies. untrusted is true when the error chain contains a Runtime-created value of the exported
 // type; callers must not publish that value's fields or Error text.
-func ComputeLeftRunningStatus(err error) (cause error, report *ComputeLeftRunningError, untrusted bool) {
+func ComputeLeftRunningStatus(err error) (report *ComputeLeftRunningError, untrusted bool, cause error) {
 	if e, ok := err.(*ComputeLeftRunningError); ok {
 		cause := e.Cause
 		if cause == nil {
 			cause = err
 		}
 		if e.reported {
-			return cause, e, false
+			return e, false, cause
 		}
-		return cause, nil, true
+		return nil, true, cause
 	}
-	return err, nil, containsComputeLeftRunning(err, 0)
+	return nil, containsComputeLeftRunning(err, 0), err
 }
 
 func containsComputeLeftRunning(err error, depth int) bool {

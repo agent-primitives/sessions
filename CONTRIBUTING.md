@@ -36,7 +36,7 @@ Run these before pushing; they are the same gates the `ci` workflow enforces.
 | Proto lint | `buf lint` |
 | Go blocks in docs (`docs` workflow, every pull request) | `go run ./hack/doccheck` |
 | Changelog fragment (`changelog` workflow, every pull request, rerun when a label changes) | `go run ./hack/changelog check -base "$(git merge-base upstream/main HEAD)" -head HEAD`, with `origin/main` in a clone without an `upstream` remote (see [Changelog](#changelog)) |
-| Release build (`release-check`, on changes to `.go` files, the root and `integrations/claudecode` `go.mod` and `go.sum`, `Dockerfile`, `LICENSE`, `README.md`, `.goreleaser.yaml`, `.ko.yaml`, the `release` and `release-check` workflows, `hack/release-tags.sh`, `hack/release-tags-test.sh`, `hack/claudecode-sbom-check.sh`, `hack/claudecode-sbom-check-test.sh`) | `hack/release-tags-test.sh`, `hack/claudecode-sbom-check-test.sh`, `goreleaser check`, then `tags="$(hack/release-tags.sh)" && env ${tags} goreleaser release --snapshot --clean --skip=sbom` (bash; needs `ko`; publishes nothing) and a check that `dist/artifacts.json` lists the `agentsessionsd`, `claudecode-harnessnode` and `harnessnode` ko images; `docker build` of `Dockerfile` after `CGO_ENABLED=0 GOOS=linux go build -o agentnode ./cmd/agentnode` |
+| Release build (`release-check`, on changes to `.go` files, the root and `integrations/claudecode` `go.mod` and `go.sum`, `Dockerfile`, `LICENSE`, `README.md`, `.goreleaser.yaml`, `.ko.yaml`, the `release` and `release-check` workflows, `hack/install-goreleaser.sh`, `hack/install-ko.sh`, `hack/install-ko-test.sh`, `hack/release-tags.sh`, `hack/release-tags-test.sh`, `hack/claudecode-sbom-check.sh`, `hack/claudecode-sbom-check-test.sh`) | `hack/install-ko-test.sh`, `hack/release-tags-test.sh`, `hack/claudecode-sbom-check-test.sh`, `hack/install-goreleaser.sh`, then `goreleaser check` and `tags="$(hack/release-tags.sh)" && env ${tags} goreleaser release --snapshot --clean --skip=sbom` (bash; publishes nothing), followed by a check that `dist/artifacts.json` lists the `agentsessionsd`, `claudecode-harnessnode` and `harnessnode` ko images; `docker build` of `Dockerfile` after `CGO_ENABLED=0 GOOS=linux go build -o agentnode ./cmd/agentnode` |
 | Fuzzing (30s per target; nightly longer) | `./hack/fuzz.sh <dir> 30s` for each `<dir>` in `./hack/fuzz.sh --packages`; `hack/fuzz-test.sh` checks the one failure `fuzz.sh` lets pass, the Go 1.26 fuzzing coordinator's own deadline ([golang/go#75804](https://github.com/golang/go/issues/75804)) |
 
 Two gates catch stale generated files, and both fail the build rather than regenerating for you:
@@ -139,7 +139,11 @@ start of the changelog, so both workflows set `GORELEASER_CURRENT_TAG` and `GORE
 from `hack/release-tags.sh`. Run goreleaser locally the same way, so that a failure of the script
 stops the run instead of leaving goreleaser to pick the tags itself:
 
+Install the patched GoReleaser first because its image pipeline uses the ko library linked into the
+binary rather than a `ko` command on `PATH`:
+
 ```bash
+hack/install-goreleaser.sh
 tags="$(hack/release-tags.sh)" && env ${tags} goreleaser release --snapshot --clean
 ```
 

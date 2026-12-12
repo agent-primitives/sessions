@@ -71,7 +71,7 @@ jobs:
       # requires, not by its ../.. replacement, so the release pull request sets that requirement to
       # the release tag. This fails the release, before anything is published, when it did not.
       - name: install ko
-        run: go install github.com/google/ko@latest
+        run: hack/install-ko.sh
 
       - name: claudecode-harnessnode SBOM names the release tag
         run: hack/claudecode-sbom-check.sh "${GITHUB_REF_NAME}"
@@ -106,16 +106,10 @@ jobs:
       # Generates the per-archive SBOMs the goreleaser config asks for.
       - uses: anchore/sbom-action/download-syft@v0
 
-      # ko builds the images straight from the Go packages and pushes them, so the release publishes
-      # binaries and images from one run rather than leaving a deployment to build its own.
-      #
-      # Installed directly rather than through ko-build/setup-ko, because that action always exports
-      # KO_DOCKER_REPO and the variable takes precedence over the per-image repositories in
-      # .goreleaser.yaml. With it set, ko appended an MD5 hash to the derived name (v0.1.1) or, with
-      # bare, collapsed both images onto the one repo (v0.1.2). goreleaser only needs the binary on
-      # PATH; docker/login-action below supplies the registry credential.
-      - name: install ko
-        run: go install github.com/google/ko@latest
+      # GoReleaser builds images through its linked ko library, not the ko CLI on PATH. Build the
+      # pinned release with the patched ko dependency graph so published images use those fixes.
+      - name: install patched goreleaser
+        run: hack/install-goreleaser.sh
 
       - name: log in to ghcr.io
         uses: docker/login-action@v4
@@ -133,10 +127,8 @@ jobs:
           tags="$(hack/release-tags.sh "${GITHUB_REF_NAME}")"
           echo "${tags}" | tee -a "$GITHUB_ENV"
 
-      - uses: goreleaser/goreleaser-action@v7
-        with:
-          version: "~> v2"
-          args: release --clean
+      - name: publish release
+        run: goreleaser release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}

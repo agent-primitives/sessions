@@ -47,7 +47,8 @@ type ComputeLeftRunningError struct {
 	// Cause is the error the operation failed with.
 	Cause error
 	// Cleanup is why the host did not release the compute.
-	Cleanup error
+	Cleanup  error
+	reported bool
 }
 
 // Error reports Cause first, so a message read by prefix reads as it did without the report.
@@ -64,6 +65,43 @@ func (e *ComputeLeftRunningError) Unwrap() error { return e.Cause }
 
 // Is reports whether target is ErrComputeLeftRunning.
 func (e *ComputeLeftRunningError) Is(target error) bool { return target == ErrComputeLeftRunning }
+
+// ComputeLeftRunningStatus separates placement's trusted report from the cause an operation mapper
+// classifies. untrusted is true when the error chain contains a Runtime-created value of the exported
+// type; callers must not publish that value's fields or Error text.
+func ComputeLeftRunningStatus(err error) (cause error, report *ComputeLeftRunningError, untrusted bool) {
+	if e, ok := err.(*ComputeLeftRunningError); ok {
+		cause := e.Cause
+		if cause == nil {
+			cause = err
+		}
+		if e.reported {
+			return cause, e, false
+		}
+		return cause, nil, true
+	}
+	return err, nil, containsComputeLeftRunning(err, 0)
+}
+
+func containsComputeLeftRunning(err error, depth int) bool {
+	if err == nil || depth >= 64 {
+		return false
+	}
+	if _, ok := err.(*ComputeLeftRunningError); ok {
+		return true
+	}
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range wrapped.Unwrap() {
+			if containsComputeLeftRunning(child, depth+1) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return containsComputeLeftRunning(wrapped.Unwrap(), depth+1)
+	}
+	return false
+}
 
 // releaseTimeout bounds the release of compute a failed Resume or Exec left unowned. The release
 // ignores the caller's cancellation, so a turn the caller abandoned is still cleaned up, and runs
@@ -105,7 +143,7 @@ func (g *computeGuard) settle(ctx context.Context, errp *error) {
 	if err == nil || !g.armed {
 		return
 	}
-	left := &ComputeLeftRunningError{Instance: g.inc.ID, ComputeInstance: g.inc.ComputeInstance, Cause: err}
+	left := &ComputeLeftRunningError{Instance: g.inc.ID, ComputeInstance: g.inc.ComputeInstance, Cause: err, reported: true}
 	// Store.Read takes no context, so a cancelled caller still gets an answer.
 	recs, rerr := g.log.Read(1)
 	if rerr != nil {

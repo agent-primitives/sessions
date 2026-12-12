@@ -167,8 +167,7 @@ func (a *authorization) internalError(ctx context.Context, logger *slog.Logger, 
 	if a != nil && status.Code(*err) == codes.Internal {
 		var sanitized *authorizationFailure
 		var host *hostFailure
-		var operation *leftRunningStatus
-		external := errors.As(*err, &operation)
+		operation, external := (*err).(*leftRunningStatus)
 		switch {
 		case !external && errors.As(*err, &sanitized):
 			// Policy failures or an owner lookup already logged at its source.
@@ -186,9 +185,8 @@ func (a *authorization) internalError(ctx context.Context, logger *slog.Logger, 
 				"method", method, "error_kind", "internal", "error_category", category)
 		}
 		msg := "internal error"
-		var left *leftRunningStatus
-		if errors.As(*err, &left) && left.left != nil {
-			msg += "; " + left.report()
+		if operation != nil && operation.left != nil {
+			msg += "; " + operation.report()
 		}
 		*err = status.Error(codes.Internal, msg)
 	}

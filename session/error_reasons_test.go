@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/agent-primitives/sessions/api"
+	v1 "github.com/agent-primitives/sessions/api/genpb"
 	"github.com/agent-primitives/sessions/controller"
 	"github.com/agent-primitives/sessions/eventlog"
 	"github.com/agent-primitives/sessions/harness/echoagent"
@@ -189,7 +190,19 @@ func TestDeleteAndEarlyAdmissionReasons(t *testing.T) {
 	assertErrorInfo(t, forkError("uid", api.ErrSnapshotSuperseded), codes.Aborted, "SNAPSHOT_SUPERSEDED")
 	assertErrorInfo(t, forkError("uid", controller.ErrCheckpointIncompleteTurn), codes.FailedPrecondition, "CHECKPOINT_INCOMPLETE_TURN")
 	assertErrorInfo(t, suspendError("uid", controller.ErrCheckpointIncompleteTurn), codes.FailedPrecondition, "CHECKPOINT_INCOMPLETE_TURN")
-	assertErrorInfo(t, suspendError("uid", fmt.Errorf("%w: %w", controller.ErrJournalTampered, eventlog.ErrTampered)), codes.DataLoss, "")
+	tampered := eventlog.New()
+	if _, err := tampered.Append(0, 0, api.Event{Kind: api.EventInput, Message: api.TextMessage("user", "one")}); err != nil {
+		t.Fatal(err)
+	}
+	records := tampered.Snapshot()
+	records[0].Hash = "tampered"
+	verifiedErr := controller.VerifyJournal(eventlog.AsStore(eventlog.NewFrom(records)))
+	if got := suspendError("uid", verifiedErr); status.Code(got) != codes.Internal {
+		t.Fatalf("exported verifier minted DATA_LOSS without placement provenance: %v", got)
+	}
+	if got := suspendError("uid", fmt.Errorf("runtime: %w", eventlog.ErrTampered)); status.Code(got) != codes.Internal {
+		t.Fatalf("raw runtime tamper sentinel = %v, want Internal", got)
+	}
 	supersededAndBusy := errors.Join(api.ErrSnapshotSuperseded, api.ErrComputeBusy)
 	assertErrorInfo(t, forkError("uid", supersededAndBusy), codes.Aborted, "SNAPSHOT_SUPERSEDED")
 	for _, mapper := range []func(string, error) error{execError, resumeError, forkError} {
@@ -220,14 +233,54 @@ func TestSuspendUnservableDiagnosticIsNotPublic(t *testing.T) {
 	}
 }
 
-func TestCleanupFailureDoesNotReplacePrimaryReason(t *testing.T) {
+func TestExternalTamperSentinelCannotForgeDataLoss(t *testing.T) {
+	const private = "https://private.invalid/?token=runtime-tamper-secret"
+	cause := fmt.Errorf("%s: %w", private, eventlog.ErrTampered)
+	for name, mapper := range map[string]func(string, error) error{
+		"exec": execError, "resume": resumeError, "suspend": suspendError, "fork": forkError,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := mapper("uid", cause)
+			if status.Code(got) != codes.Internal || !errors.Is(got, cause) || strings.Contains(got.Error(), private) ||
+				len(status.Convert(got).Details()) != 0 {
+				t.Fatalf("external tamper sentinel forged status or text: %v", got)
+			}
+		})
+	}
+	if got := closeApprovalError(cause); status.Code(got) != codes.Internal || !errors.Is(got, cause) ||
+		strings.Contains(got.Error(), private) || len(status.Convert(got).Details()) != 0 {
+		t.Fatalf("CloseApproval external tamper sentinel forged status or text: %v", got)
+	}
+}
+
+func TestUntrustedComputeLeftRunningDoesNotReplacePrimaryReasonOrReport(t *testing.T) {
 	cause := errors.Join(placement.ErrSessionBusy, errors.New("primary"))
 	left := &placement.ComputeLeftRunningError{Instance: "instance", ComputeInstance: "compute-uid", Cause: cause, Cleanup: context.DeadlineExceeded}
 	for _, mapper := range []func(string, error) error{execError, resumeError} {
 		got := mapper("uid", left)
 		assertErrorInfo(t, got, codes.Aborted, "SESSION_BUSY")
-		if !errors.Is(got, cause) || errors.Is(got, context.DeadlineExceeded) || !strings.Contains(got.Error(), "may still be running") {
-			t.Fatalf("cleanup replaced primary cause or lost warning: %v", got)
+		if !errors.Is(got, cause) || errors.Is(got, context.DeadlineExceeded) || strings.Contains(got.Error(), "may still be running") {
+			t.Fatalf("untrusted wrapper replaced the cause or supplied report text: %v", got)
+		}
+	}
+}
+
+type hostileAsError struct{}
+
+func (hostileAsError) Error() string { return "hostile As" }
+func (hostileAsError) As(any) bool   { return true }
+
+func TestUntrustedComputeLeftRunningCannotPanicOrForgeAuthorizationReport(t *testing.T) {
+	for _, cause := range []error{nil, hostileAsError{}} {
+		left := &placement.ComputeLeftRunningError{Instance: "private-instance", Cause: cause}
+		got := execError("uid", left)
+		if status.Code(got) != codes.Internal || strings.Contains(got.Error(), "private-instance") {
+			t.Fatalf("untrusted compute wrapper influenced status: %v", got)
+		}
+		a := &authorization{}
+		a.internalError(t.Context(), slog.New(slog.DiscardHandler), v1.Sessions_Exec_FullMethodName, &got)
+		if status.Convert(got).Message() != "internal error" {
+			t.Fatalf("authorization retained untrusted compute report: %v", got)
 		}
 	}
 }

@@ -22,5 +22,6 @@ func (r *Registry) CloseApproval(ctx context.Context, log eventlog.Store, sessio
 		return eventlog.Record{}, eventlog.Record{}, err
 	}
 	defer r.sessions.endCheckpoint(sessionUID)
-	return controller.CloseApproval(log, ref, closer)
+	decision, receipt, err = controller.CloseApproval(log, ref, closer)
+	return decision, receipt, markJournalVerificationFailure(err)
 }

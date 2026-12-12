@@ -627,6 +627,45 @@ func TestComputeGuard(t *testing.T) {
 	}
 }
 
+func TestJournalVerificationProvenanceIsPlacementOwned(t *testing.T) {
+	cause := fmt.Errorf("%w: %w", controller.ErrJournalTampered, eventlog.ErrTampered)
+	if IsJournalVerificationFailure(cause) {
+		t.Fatal("controller error without placement marker was trusted")
+	}
+	marked := markJournalVerificationFailure(cause)
+	if !IsJournalVerificationFailure(marked) || !errors.Is(marked, controller.ErrJournalTampered) ||
+		!errors.Is(marked, eventlog.ErrTampered) {
+		t.Fatalf("placement marker lost provenance or causes: %v", marked)
+	}
+	if IsJournalVerificationFailure(fmt.Errorf("outer: %w", marked)) {
+		t.Fatal("arbitrary wrapping retained placement provenance")
+	}
+	reported := &ComputeLeftRunningError{Cause: marked, reported: true}
+	if !IsJournalVerificationFailure(reported) {
+		t.Fatal("authentic compute-guard wrapper lost placement provenance")
+	}
+	log := eventlog.New()
+	if _, err := log.Append(0, 0, api.Event{Kind: api.EventInput, Message: api.TextMessage("user", "one")}); err != nil {
+		t.Fatal(err)
+	}
+	records := log.Snapshot()
+	records[0].Hash = "tampered"
+	c, err := controller.New(eventlog.AsStore(eventlog.NewFrom(records)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Exec(t.Context(), echoagent.Harness{}, nil, 1)
+	if !c.IsJournalVerificationFailure(err) {
+		t.Fatalf("controller did not recognize its verification failure: %v", err)
+	}
+	if got := markControllerJournalVerificationFailure(c, cause); got != cause {
+		t.Fatalf("controller trusted a callback-style sentinel: %v", got)
+	}
+	if got := markControllerJournalVerificationFailure(c, err); !IsJournalVerificationFailure(got) {
+		t.Fatalf("controller verification did not receive placement provenance: %v", got)
+	}
+}
+
 func runGuardRow(t *testing.T, row guardRow, op guardOp, variant string) {
 	path := filepath.Join(t.TempDir(), "journal.db")
 	store, err := sqlitelog.Open(path)

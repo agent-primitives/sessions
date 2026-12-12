@@ -32,6 +32,7 @@ type memoryBackend struct {
 	*local.Backend
 	onSnapshot  func()
 	onFork      func()
+	snapshotErr error
 	forkErr     error
 	describeErr error
 	descriptor  *api.Descriptor
@@ -141,9 +142,26 @@ func (b *memoryBackend) Snapshot(ctx context.Context, in api.Incarnation, kind a
 	if b.onSnapshot != nil {
 		b.onSnapshot()
 	}
+	if b.snapshotErr != nil {
+		return api.SnapshotRef{}, b.snapshotErr
+	}
 	ref, err := b.Backend.Snapshot(ctx, in, kind)
 	ref.ExternalURI, ref.Memory = "snap-"+in.ID, true
 	return ref, err
+}
+
+func TestMemorySuspendDoesNotTrustRuntimeTamperSentinel(t *testing.T) {
+	const private = "https://private.invalid/?token=snapshot-secret"
+	inner := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = inner.Close() })
+	backend := &memoryBackend{Backend: inner, snapshotErr: fmt.Errorf("%s: %w", private, eventlog.ErrTampered)}
+	c := checkpointClient(t, backend, &parkingModel{called: make(chan struct{})})
+	uid := mustCreate(t, c)
+
+	_, err := c.Suspend(t.Context(), &v1.SuspendRequest{Session: uid})
+	if status.Code(err) != codes.Internal || strings.Contains(err.Error(), private) || status.Code(err) == codes.DataLoss {
+		t.Fatalf("Suspend trusted Runtime tamper sentinel or exposed diagnostic: %v", err)
+	}
 }
 
 // parkingModel parks the first model call until its turn is cancelled and answers the rest.

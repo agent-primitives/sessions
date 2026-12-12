@@ -503,7 +503,7 @@ func (r *Registry) Suspend(ctx context.Context, log eventlog.Store, sessionUID, 
 	}
 	state, records, err := controller.InspectVerifiedApproval(log, 0)
 	if err != nil {
-		return api.SnapshotRef{}, err
+		return api.SnapshotRef{}, markJournalVerificationFailure(err)
 	}
 	name := sessionDefaultName
 	recordedName := state != nil && !state.Inherited && state.Receipt == nil && state.Invocation != nil && state.Invocation.Harness != ""

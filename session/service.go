@@ -584,7 +584,7 @@ func (s *Service) isRegistered(name string) (bool, error) {
 // harnessError distinguishes a known but unservable registration (a host precondition) from an
 // unknown name (a caller mistake). For, not Registry.Has, decides whether it can run.
 func harnessError(err error) error {
-	if errors.Is(err, placement.ErrHarnessUnservable) {
+	if placement.IsHarnessUnservableRouteError(err) {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
 	if errors.Is(err, placement.ErrUnknownHarness) {
@@ -1210,6 +1210,15 @@ func (s *Service) Resume(ctx context.Context, req *v1.ResumeRequest) (session *v
 
 // suspendError maps a Suspend failure on session uid to its public status.
 func suspendError(uid string, err error) error {
+	// An unservable route wraps a stored factory/load diagnostic. Its host-owned routing category
+	// must win before any sentinel nested in that untrusted cause.
+	if placement.IsHarnessUnservableRouteError(err) {
+		return statusErrorReason(codes.FailedPrecondition, err, "suspend: "+placement.ErrHarnessUnservable.Error()+
+			"; possible host/schema version skew; upgrade this host or restart with a compatible version", "")
+	}
+	if mapped, ok := suspendAdmissionStatus(err); ok {
+		return mapped
+	}
 	switch {
 	case errors.Is(err, eventlog.ErrDeleted):
 		return withStatusCause(codes.FailedPrecondition, err)
@@ -1220,13 +1229,9 @@ func suspendError(uid string, err error) error {
 		return statusError(codes.Aborted, err, err.Error())
 	case errors.Is(err, api.ErrInvalidCheckpoint):
 		return checkpointRefusal("suspend", uid, err)
-	case errors.Is(err, placement.ErrUnplaceable), errors.Is(err, placement.ErrDescriptorMismatch), errors.Is(err, api.ErrInvalidHarnessClass):
-		return statusError(codes.FailedPrecondition, err, fmt.Sprintf("suspend: %v", err))
-	case errors.Is(err, placement.ErrHarnessUnavailable):
-		return statusError(codes.Unavailable, err, fmt.Sprintf("suspend: %v", err))
 	// api.ErrMemoryStateLost: the compute the session's turns ran on is gone or replaced; retrying
 	// cannot help.
-	case errors.Is(err, placement.ErrRecordedHarnessNotServed), errors.Is(err, placement.ErrHarnessUnservable), errors.Is(err, controller.ErrInvalidExecutionLog), errors.Is(err, controller.ErrReplayDiverged), errors.Is(err, controller.ErrCheckpointIncompleteTurn),
+	case errors.Is(err, placement.ErrRecordedHarnessNotServed), errors.Is(err, controller.ErrInvalidExecutionLog), errors.Is(err, controller.ErrReplayDiverged), errors.Is(err, controller.ErrCheckpointIncompleteTurn),
 		errors.Is(err, api.ErrMemoryStateLost):
 		return statusError(codes.FailedPrecondition, err, fmt.Sprintf("suspend: %v", err))
 	case errors.Is(err, placement.ErrUnknownHarness):
@@ -1301,6 +1306,29 @@ func admissionInterruptedCode(err error) codes.Code {
 	return codes.Canceled
 }
 
+func suspendAdmissionStatus(err error) (error, bool) {
+	kind, cause, ok := placement.AdmissionFailure(err)
+	if !ok {
+		return nil, false
+	}
+	code := codes.Internal
+	message := "suspend: harness admission failed"
+	reason := ""
+	switch kind {
+	case placement.AdmissionInterrupted:
+		code = admissionInterruptedCode(cause)
+		message = "suspend: " + placement.ErrAdmissionInterrupted.Error()
+	case placement.AdmissionUnavailable:
+		code = codes.Unavailable
+		message = "suspend: " + placement.ErrHarnessUnavailable.Error()
+		reason = "HARNESS_UNAVAILABLE"
+	case placement.AdmissionDescriptorMismatch, placement.AdmissionInvalidHarnessClass, placement.AdmissionUnplaceable:
+		code = codes.FailedPrecondition
+		message = "suspend: " + cause.Error()
+	}
+	return statusErrorReason(code, err, message, reason), true
+}
+
 // checkpointRefusal reports a runtime's api.ErrInvalidCheckpoint refusal of op on session uid as
 // FAILED_PRECONDITION. The runtime's error names the compute and the required and observed
 // fidelity; only the session layer knows the session, so it adds the UID here.
@@ -1359,9 +1387,13 @@ type leftRunningStatus struct {
 // report is the fixed text naming the compute: the incarnation and compute instance the runtime
 // returned, quoted, and no cause, cleanup or request text.
 func (e *leftRunningStatus) report() string {
-	instance := strconv.Quote(e.left.Instance)
-	if e.left.ComputeInstance != "" {
-		instance += " (uid " + strconv.Quote(e.left.ComputeInstance) + ")"
+	return computeLeftRunningReport(e.left)
+}
+
+func computeLeftRunningReport(left *placement.ComputeLeftRunningError) string {
+	instance := strconv.Quote(left.Instance)
+	if left.ComputeInstance != "" {
+		instance += " (uid " + strconv.Quote(left.ComputeInstance) + ")"
 	}
 	return "compute instance " + instance + " may still be running"
 }

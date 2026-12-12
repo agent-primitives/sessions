@@ -89,7 +89,7 @@ func TestRegistryAddAcceptsAPlacerAlreadyInTheRegistry(t *testing.T) {
 	}
 }
 
-// Add, like NewRegistry, must not replace the guard or session set under a Suspend or a stateful
+// Add, like NewRegistry, must not replace the guard or checkpoint set under a Suspend or a stateful
 // fork's checkpoint in progress, and accepts the Placer once it has ended.
 func TestRegistryAddRejectsAPlacerWithACheckpointInProgress(t *testing.T) {
 	for _, tc := range []struct {

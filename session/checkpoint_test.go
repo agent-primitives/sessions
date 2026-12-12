@@ -3,6 +3,7 @@ package session_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,9 +12,11 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/agent-primitives/sessions/api"
 	v1 "github.com/agent-primitives/sessions/api/genpb"
+	"github.com/agent-primitives/sessions/eventlog"
 	"github.com/agent-primitives/sessions/harness/echoagent"
 	"github.com/agent-primitives/sessions/placement"
 	"github.com/agent-primitives/sessions/runtime/local"
@@ -28,12 +31,16 @@ import (
 type memoryBackend struct {
 	*local.Backend
 	onSnapshot  func()
+	onFork      func()
 	forkErr     error
 	describeErr error
 	descriptor  *api.Descriptor
 }
 
 func (b *memoryBackend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOpts) (api.Incarnation, error) {
+	if b.onFork != nil {
+		b.onFork()
+	}
 	if b.forkErr != nil {
 		return api.Incarnation{}, b.forkErr
 	}
@@ -53,15 +60,22 @@ func (b *memoryBackend) Describe(ctx context.Context) (api.Descriptor, error) {
 }
 
 func TestMemorySuspendAdmissionErrors(t *testing.T) {
+	const privateDiagnostic = "https://private.invalid/?token=suspend-describe-secret"
+	spoofedTamper := fmt.Errorf("%s: %w", privateDiagnostic, eventlog.ErrTampered)
+	spoofedUnservable := fmt.Errorf("%s: %w", privateDiagnostic, placement.ErrHarnessUnservable)
 	for _, tc := range []struct {
-		name   string
-		cause  error
-		desc   *api.Descriptor
-		option placement.Option
-		code   codes.Code
-		reason string
+		name       string
+		cause      error
+		desc       *api.Descriptor
+		option     placement.Option
+		code       codes.Code
+		reason     string
+		diagnostic string
 	}{
-		{name: "unavailable", cause: status.Error(codes.Unavailable, "offline"), code: codes.Unavailable, reason: "HARNESS_UNAVAILABLE"},
+		{name: "unavailable", cause: status.Error(codes.Unavailable, privateDiagnostic), code: codes.Unavailable,
+			reason: "HARNESS_UNAVAILABLE", diagnostic: privateDiagnostic},
+		{name: "untrusted typed sentinel", cause: spoofedTamper, code: codes.Internal, diagnostic: privateDiagnostic},
+		{name: "untrusted route sentinel", cause: spoofedUnservable, code: codes.Internal, diagnostic: privateDiagnostic},
 		{name: "descriptor mismatch", option: placement.WithDescriptorID("other"), code: codes.FailedPrecondition},
 		{name: "invalid class", desc: &api.Descriptor{ID: "memory", HarnessClass: api.HarnessClassUnmediated,
 			Capabilities: api.Capabilities{Resumability: api.ResumabilityStatelessReplay}}, code: codes.FailedPrecondition},
@@ -102,6 +116,12 @@ func TestMemorySuspendAdmissionErrors(t *testing.T) {
 				if !ok || info.Domain != "agentsessions" || info.Reason != tc.reason {
 					t.Fatalf("Suspend details=%v, want agentsessions/%s", details, tc.reason)
 				}
+			}
+			if tc.diagnostic != "" && strings.Contains(err.Error(), tc.diagnostic) {
+				t.Fatalf("Suspend exposed the harness Describe diagnostic: %v", err)
+			}
+			if tc.cause == spoofedTamper && status.Code(err) == codes.DataLoss {
+				t.Fatalf("Suspend trusted a typed sentinel from Describe: %v", err)
 			}
 			if snapshots != 0 {
 				t.Fatalf("refused Suspend reached Snapshot %d time(s)", snapshots)
@@ -144,6 +164,12 @@ func (m *parkingModel) model(ctx context.Context, req api.ModelRequest) (api.Mod
 
 func checkpointClient(t *testing.T, backend placement.Backend, model *parkingModel) v1.SessionsClient {
 	t.Helper()
+	client, _ := checkpointHost(t, backend, model)
+	return client
+}
+
+func checkpointHost(t *testing.T, backend placement.Backend, model *parkingModel) (v1.SessionsClient, *sqlitelog.Store) {
+	t.Helper()
 	store, err := sqlitelog.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +179,7 @@ func checkpointClient(t *testing.T, backend placement.Backend, model *parkingMod
 	if err != nil {
 		t.Fatal(err)
 	}
-	return serveRegistry(t, store, r)
+	return serveRegistry(t, store, r), store
 }
 
 func execHi(c v1.SessionsClient, sess string) error {
@@ -250,6 +276,147 @@ func TestHistoricalStatefulForkDuringLiveExecIsFailedPrecondition(t *testing.T) 
 	case <-execErr:
 	case <-time.After(10 * time.Second):
 		t.Fatal("cancelled Exec never returned")
+	}
+}
+
+// The same permanent refusal wins while another checkpoint owns the mark. Retrying the identical
+// historical request after either checkpoint returns cannot make it valid.
+func TestHistoricalStatefulForkDuringCheckpointIsFailedPrecondition(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		checkpoint  func(v1.SessionsClient, string) error
+		outerFences int64
+		outerForks  int32
+	}{
+		{name: "stateful fork", checkpoint: forkParent, outerFences: 2, outerForks: 1},
+		{name: "memory suspend", checkpoint: suspendSession, outerFences: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := local.New(echoagent.Harness{})
+			t.Cleanup(func() { _ = inner.Close() })
+			model := &parkingModel{called: make(chan struct{})}
+			// This test needs a completed turn; consume the model's one-shot parking behavior.
+			model.once.Do(func() {})
+			backend := &memoryBackend{Backend: inner}
+			c, store := checkpointHost(t, backend, model)
+			sess := mustCreate(t, c)
+			if err := execHi(c, sess); err != nil {
+				t.Fatal(err)
+			}
+			current, err := c.GetSession(t.Context(), &v1.GetSessionRequest{Uid: sess})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.GetLastSeq() <= 1 {
+				t.Fatalf("completed turn ended at seq %d, want a historical seq 1", current.GetLastSeq())
+			}
+			log := store.Session(sess)
+			beforeHead, err := log.Head()
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeFence, err := log.NewFence()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var nestedErr error
+			var snapshots, forks atomic.Int32
+			backend.onSnapshot = func() {
+				if snapshots.Add(1) != 1 {
+					return
+				}
+				_, nestedErr = c.Fork(t.Context(), &v1.ForkRequest{Session: sess, AtSeq: 1})
+			}
+			backend.onFork = func() { forks.Add(1) }
+			if err := tc.checkpoint(c, sess); err != nil {
+				t.Fatalf("checkpoint holding the mark: %v", err)
+			}
+			if status.Code(nestedErr) != codes.FailedPrecondition {
+				t.Fatalf("historical Fork during %s = %v, want FailedPrecondition", tc.name, nestedErr)
+			}
+			if details := status.Convert(nestedErr).Details(); len(details) != 0 {
+				t.Fatalf("historical Fork during %s details = %v, want no retryable reason", tc.name, details)
+			}
+			if got := snapshots.Load(); got != 1 {
+				t.Fatalf("%s and refused Fork took %d snapshots, want only the outer checkpoint", tc.name, got)
+			}
+			if got := forks.Load(); got != tc.outerForks {
+				t.Fatalf("%s and refused Fork made %d runtime Fork calls, want %d from the outer call",
+					tc.name, got, tc.outerForks)
+			}
+			if afterHead, headErr := log.Head(); headErr != nil || afterHead != beforeHead+1 {
+				t.Fatalf("%s and refused Fork moved parent head %d -> %d, %v; want one outer SUSPEND",
+					tc.name, beforeHead, afterHead, headErr)
+			}
+			if next, fenceErr := log.NewFence(); fenceErr != nil || next != beforeFence+tc.outerFences+1 {
+				t.Fatalf("%s and refused Fork used an unexpected fence: next = %d, %v, want %d",
+					tc.name, next, fenceErr, beforeFence+tc.outerFences+1)
+			}
+		})
+	}
+}
+
+// An incomplete memory turn that is not locally active has a stable public reason on both
+// checkpoint APIs, and neither refusal reaches the runtime or changes the journal.
+func TestIncompleteMemoryCheckpointHasPublicReason(t *testing.T) {
+	for _, operation := range []string{"Suspend", "Fork"} {
+		t.Run(operation, func(t *testing.T) {
+			inner := local.New(echoagent.Harness{})
+			t.Cleanup(func() { _ = inner.Close() })
+			var snapshots atomic.Int32
+			backend := &memoryBackend{Backend: inner, onSnapshot: func() { snapshots.Add(1) }}
+			store, err := sqlitelog.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			if err := store.PutSession(sqlitelog.SessionMeta{UID: "s", Harness: "echo"}); err != nil {
+				t.Fatal(err)
+			}
+			r, err := placement.NewRegistry("echo", map[string]*placement.Placer{
+				"echo": placement.New(backend, echoagent.Model),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := serveRegistry(t, store, r)
+			log := store.Session("s")
+			fence, err := log.NewFence()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := log.Append(0, fence, api.Event{ExecutionID: "incomplete", Kind: api.EventExecutionStart,
+				ExecutionStart: &api.ExecutionStart{Harness: "echo", InputCount: proto.Int64(0)}}); err != nil {
+				t.Fatal(err)
+			}
+
+			if operation == "Suspend" {
+				_, err = client.Suspend(t.Context(), &v1.SuspendRequest{Session: "s"})
+			} else {
+				_, err = client.Fork(t.Context(), &v1.ForkRequest{Session: "s"})
+			}
+			if status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("%s = %v, want FailedPrecondition", operation, err)
+			}
+			details := status.Convert(err).Details()
+			if len(details) != 1 {
+				t.Fatalf("%s details = %v, want CHECKPOINT_INCOMPLETE_TURN", operation, details)
+			}
+			info, ok := details[0].(*errdetails.ErrorInfo)
+			if !ok || info.Domain != "agentsessions" || info.Reason != "CHECKPOINT_INCOMPLETE_TURN" {
+				t.Fatalf("%s details = %v, want agentsessions/CHECKPOINT_INCOMPLETE_TURN", operation, details)
+			}
+			if got := snapshots.Load(); got != 0 {
+				t.Fatalf("refused %s took %d snapshot(s)", operation, got)
+			}
+			if head, headErr := log.Head(); headErr != nil || head != 1 {
+				t.Fatalf("refused %s head = %d, %v, want unchanged head 1", operation, head, headErr)
+			}
+			if next, fenceErr := log.NewFence(); fenceErr != nil || next != fence+1 {
+				t.Fatalf("refused %s advanced the fence: next = %d, %v, want %d", operation, next, fenceErr, fence+1)
+			}
+		})
 	}
 }
 

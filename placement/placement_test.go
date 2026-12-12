@@ -950,13 +950,15 @@ func TestForkAbortsWhenParentAdvancesUnderIt(t *testing.T) {
 	}
 }
 
-type forkRereadRaceLog struct {
+type forkHeadRaceLog struct {
 	eventlog.Store
-	fences            int
-	beforeFinalReread func()
+	fences                int
+	headsAfterSecondFence int
+	beforeFinalHead       func()
+	reads                 int
 }
 
-func (l *forkRereadRaceLog) NewFence() (int64, error) {
+func (l *forkHeadRaceLog) NewFence() (int64, error) {
 	fence, err := l.Store.NewFence()
 	if err == nil {
 		l.fences++
@@ -964,19 +966,27 @@ func (l *forkRereadRaceLog) NewFence() (int64, error) {
 	return fence, err
 }
 
-func (l *forkRereadRaceLog) Read(from int64) ([]eventlog.Record, error) {
-	if l.fences == 2 && l.beforeFinalReread != nil {
-		hook := l.beforeFinalReread
-		l.beforeFinalReread = nil
-		hook()
+func (l *forkHeadRaceLog) Head() (int64, error) {
+	if l.fences == 2 {
+		l.headsAfterSecondFence++
+		if l.headsAfterSecondFence == 2 && l.beforeFinalHead != nil {
+			hook := l.beforeFinalHead
+			l.beforeFinalHead = nil
+			hook()
+		}
 	}
+	return l.Store.Head()
+}
+
+func (l *forkHeadRaceLog) Read(from int64) ([]eventlog.Record, error) {
+	l.reads++
 	return l.Store.Read(from)
 }
 
-// A peer can append after Fork's final Head check but before its journal reread. That movement is a
-// retryable conflict, even when the new tail is an incomplete turn; Fork must classify the moved
-// head before classifying checkpoint safety and must not reach the runtime.
-func TestForkClassifiesAdvanceBeforeFinalRereadAsConflict(t *testing.T) {
+// A peer can append after Fork's post-fence Head check but before its final Head confirmation. That
+// movement is a retryable conflict, even when the new tail is an incomplete turn; Fork must classify
+// the moved head before checkpointing and must not reach the runtime.
+func TestForkClassifiesAdvanceBeforeFinalHeadAsConflict(t *testing.T) {
 	store, err := sqlitelog.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -985,8 +995,8 @@ func TestForkClassifiesAdvanceBeforeFinalRereadAsConflict(t *testing.T) {
 	parent, peer, child := store.Session("parent"), store.Session("parent"), store.Session("child")
 	head := appendCompletedLegacyTurn(t, parent, "one")
 	raced := false
-	wrapped := &forkRereadRaceLog{Store: parent}
-	wrapped.beforeFinalReread = func() {
+	wrapped := &forkHeadRaceLog{Store: parent}
+	wrapped.beforeFinalHead = func() {
 		raced = true
 		fence, err := peer.NewFence()
 		if err != nil {
@@ -1004,6 +1014,10 @@ func TestForkClassifiesAdvanceBeforeFinalRereadAsConflict(t *testing.T) {
 		[]placement.ForkChild{{UID: "child", Log: child}}, head)
 	if !raced || !errors.Is(err, eventlog.ErrConflict) || errors.Is(err, controller.ErrCheckpointIncompleteTurn) {
 		t.Fatalf("Fork = %v raced=%t, want ErrConflict rather than ErrCheckpointIncompleteTurn", err, raced)
+	}
+	if wrapped.reads != 2 || wrapped.headsAfterSecondFence != 2 {
+		t.Fatalf("Fork used %d full reads and %d post-publication-fence head checks, want two of each",
+			wrapped.reads, wrapped.headsAfterSecondFence)
 	}
 	if len(ctl.calls) != 0 {
 		t.Fatalf("conflicted Fork reached the runtime: %v", ctl.calls)

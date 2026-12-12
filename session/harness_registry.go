@@ -37,9 +37,9 @@ import (
 // harnesses keep the existing no-dial registration behavior.
 //
 // The Placer must be built with placement.WithDescriptorID(spec.GetDescriptorId()), so that every
-// Exec, Resume and Fork refuses a harness that reports another descriptor id. HarnessRegistry
-// checks this and refuses a Placer that does not expect exactly that id, so a factory that drops the
-// option fails closed instead of running turns on whatever answers.
+// Exec, Resume, memory-capable Suspend and Fork refuse a harness that reports another descriptor
+// id. HarnessRegistry checks this and refuses a Placer that does not expect exactly that id, so a
+// factory that drops the option fails closed instead of running turns on whatever answers.
 //
 // The Placer must be new: not used, and not in any Registry. placement.Registry.Add wires it to the
 // registry's shared session guard and checkpoint state, so its sessions cannot overlap calls

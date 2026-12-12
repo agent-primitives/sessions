@@ -43,6 +43,36 @@ func InspectApproval(log eventlog.Store, throughSeq int64) (*ApprovalState, erro
 	return scan.selected, nil
 }
 
+// InspectVerifiedApproval is InspectApproval after verifying the selected prefix's hash chain in
+// the same read. It also returns that verified prefix so a caller that routes from the evidence can
+// bind later work to the same records without another full journal read.
+func InspectVerifiedApproval(log eventlog.Store, throughSeq int64) (*ApprovalState, []eventlog.Record, error) {
+	if throughSeq < 0 {
+		return nil, nil, fmt.Errorf("%w: negative approval cursor", ErrInvalidExecutionLog)
+	}
+	records, err := log.Read(1)
+	if err != nil {
+		return nil, nil, err
+	}
+	prefix := records
+	if throughSeq > 0 {
+		for i, record := range records {
+			if record.Seq > throughSeq {
+				prefix = records[:i]
+				break
+			}
+		}
+	}
+	if err := verifyRecords("", prefix); err != nil {
+		return nil, nil, err
+	}
+	scan, err := scanApprovalRecords(prefix, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	return scan.selected, prefix, nil
+}
+
 // Approve commits only a decision, never an effect or a compute transition. Validation and
 // exact historical retries happen before NewFence, so neither invalid input nor retries evict
 // an existing writer. A new decision uses the head from that same validated scan for append CAS.

@@ -957,16 +957,24 @@ func TestMemorySuspendRefusesAnAbandonedIncompleteTurn(t *testing.T) {
 
 type suspendRaceLog struct {
 	eventlog.Store
-	onSecondRead func()
-	reads        int
+	beforeFirstHead func()
+	heads           int
+	reads           int
 }
 
 func (l *suspendRaceLog) Read(from int64) ([]eventlog.Record, error) {
 	l.reads++
-	if l.reads == 2 && l.onSecondRead != nil {
-		l.onSecondRead()
-	}
 	return l.Store.Read(from)
+}
+
+func (l *suspendRaceLog) Head() (int64, error) {
+	l.heads++
+	if l.heads == 1 && l.beforeFirstHead != nil {
+		hook := l.beforeFirstHead
+		l.beforeFirstHead = nil
+		hook()
+	}
+	return l.Store.Head()
 }
 
 func TestMemorySuspendBindsSnapshotToValidatedHead(t *testing.T) {
@@ -978,7 +986,7 @@ func TestMemorySuspendBindsSnapshotToValidatedHead(t *testing.T) {
 	ctl.actors[ref] = &suspendActor{status: substrate.StatusRunning, worker: true, uid: ctl.newUID()}
 	peer := store.Session("session")
 	wrapped := &suspendRaceLog{Store: log}
-	wrapped.onSecondRead = func() {
+	wrapped.beforeFirstHead = func() {
 		fence, err := peer.NewFence()
 		if err != nil {
 			t.Fatal(err)
@@ -990,8 +998,13 @@ func TestMemorySuspendBindsSnapshotToValidatedHead(t *testing.T) {
 	}
 
 	got, err := p.Suspend(t.Context(), wrapped, "session")
-	if !errors.Is(err, eventlog.ErrConflict) || got != (api.SnapshotRef{}) {
-		t.Fatalf("Suspend = %+v, %v, want pre-snapshot conflict", got, err)
+	if !errors.Is(err, eventlog.ErrConflict) || errors.Is(err, controller.ErrCheckpointIncompleteTurn) ||
+		got != (api.SnapshotRef{}) {
+		t.Fatalf("Suspend = %+v, %v, want pre-snapshot conflict rather than incomplete turn", got, err)
+	}
+	if wrapped.reads != 1 || wrapped.heads != 1 {
+		t.Fatalf("Suspend used %d full reads and %d head checks, want one of each before capture",
+			wrapped.reads, wrapped.heads)
 	}
 	if len(ctl.calls) != 0 {
 		t.Fatalf("conflicted Suspend reached runtime: %v", ctl.calls)

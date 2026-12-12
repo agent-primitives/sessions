@@ -30,8 +30,12 @@ func withStatusCause(code codes.Code, err error) error {
 // statusError constructs fresh host-owned details: backend codes, reasons and metadata
 // are not authoritative. The operation mapper still owns code and message precedence.
 func statusError(code codes.Code, err error, message string) *statusCause {
+	return statusErrorReason(code, err, message, errorReason(code, err))
+}
+
+func statusErrorReason(code codes.Code, err error, message, reason string) *statusCause {
 	st := status.New(code, message)
-	if reason := errorReason(code, err); reason != "" {
+	if reason != "" {
 		// These fixed, valid ErrorInfo strings always marshal successfully.
 		withDetails, detailErr := st.WithDetails(&errdetails.ErrorInfo{Domain: "agentsessions", Reason: reason})
 		if detailErr == nil {

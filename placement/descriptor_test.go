@@ -17,9 +17,9 @@ import (
 // the identity check can refuse it.
 var impostor = api.Descriptor{ID: "impostor", Capabilities: api.Capabilities{Resumability: api.ResumabilityStatelessReplay}}
 
-// A Placer built WithDescriptorID refuses Exec, Resume and Fork on a harness that reports another
-// id, before Restore and before anything is written to the log, and runs them again once the
-// expected harness answers.
+// A Placer built WithDescriptorID refuses Exec, Resume, memory-capable Suspend and Fork on a
+// harness that reports another id, before Restore and before anything is written to the log, and
+// runs them again once the expected harness answers.
 func TestDescriptorIDGatesExecResumeAndFork(t *testing.T) {
 	ctx := context.Background()
 	store, err := sqlitelog.Open(":memory:")

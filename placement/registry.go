@@ -24,6 +24,26 @@ var ErrUnknownHarness = errors.New("placement: unknown harness")
 // registration-load failure: the name remains reserved and visible to operators.
 var ErrHarnessUnservable = errors.New("placement: registered harness is unservable on this host")
 
+type harnessUnservableError struct {
+	harness string
+	cause   error
+}
+
+func (e *harnessUnservableError) Error() string {
+	return fmt.Sprintf("%v: harness %q: %v", ErrHarnessUnservable, e.harness, e.cause)
+}
+func (e *harnessUnservableError) Unwrap() []error {
+	return []error{ErrHarnessUnservable, e.cause}
+}
+
+// IsHarnessUnservableRouteError reports the private wrapper Registry.For returns for an unservable
+// route. It deliberately does not search nested causes, so a backend cannot forge route provenance
+// by wrapping ErrHarnessUnservable in a Describe failure.
+func IsHarnessUnservableRouteError(err error) bool {
+	_, ok := err.(*harnessUnservableError)
+	return ok
+}
+
 // ErrRecordedHarnessNotServed refuses recovery when the pending invocation names a registry entry
 // this host no longer serves. Unlike a caller's unknown name, it is a recovery precondition.
 var ErrRecordedHarnessNotServed = errors.New("placement: recorded harness is not served")
@@ -290,7 +310,7 @@ func (r *Registry) For(harness string) (*Placer, error) {
 	cause, unavailable := r.unavailable[harness]
 	r.mu.RUnlock()
 	if unavailable {
-		return nil, fmt.Errorf("%w: harness %q: %w", ErrHarnessUnservable, harness, cause)
+		return nil, &harnessUnservableError{harness: harness, cause: cause}
 	}
 	if !ok {
 		return nil, fmt.Errorf("%w %q (registered: %v)", ErrUnknownHarness, harness, r.Names())
@@ -465,9 +485,9 @@ func (r *Registry) Approve(ctx context.Context, log eventlog.Store, sessionUID s
 	return controller.Approve(log, decision)
 }
 
-// Suspend routes an owned unreceipted approval to its recorded harness, including retries after an
-// automatic snapshot/append failure. Inherited approvals and ordinary sessions retain their
-// stored-default route.
+// Suspend verifies the journal before it trusts approval evidence to route an owned unreceipted
+// approval to its recorded harness, including retries after an automatic snapshot/append failure.
+// Inherited approvals and ordinary sessions retain their stored-default route.
 func (r *Registry) Suspend(ctx context.Context, log eventlog.Store, sessionUID, sessionDefaultName string, opts ...RegistryResumeOption) (api.SnapshotRef, error) {
 	var cfg registryResumeConfig
 	for _, o := range opts {
@@ -481,7 +501,7 @@ func (r *Registry) Suspend(ctx context.Context, log eventlog.Store, sessionUID, 
 	if err := eventlog.CheckWritable(log); err != nil {
 		return api.SnapshotRef{}, err
 	}
-	state, err := controller.InspectApproval(log, 0)
+	state, records, err := controller.InspectVerifiedApproval(log, 0)
 	if err != nil {
 		return api.SnapshotRef{}, err
 	}
@@ -495,7 +515,7 @@ func (r *Registry) Suspend(ctx context.Context, log eventlog.Store, sessionUID, 
 	}
 	p, err := r.For(name)
 	if err != nil {
-		if recordedName && errors.Is(err, ErrUnknownHarness) {
+		if recordedName && !IsHarnessUnservableRouteError(err) && errors.Is(err, ErrUnknownHarness) {
 			return api.SnapshotRef{}, fmt.Errorf("%w: %w", ErrRecordedHarnessNotServed, err)
 		}
 		return api.SnapshotRef{}, err
@@ -509,7 +529,7 @@ func (r *Registry) Suspend(ctx context.Context, log eventlog.Store, sessionUID, 
 		return api.SnapshotRef{}, err
 	}
 	defer r.sessions.endCheckpoint(sessionUID)
-	return p.suspend(ctx, log, sessionUID, nil)
+	return p.suspend(ctx, log, sessionUID, nil, &suspendJournal{records: records})
 }
 
 // Default is the harness used when a caller names none. session.Service records it on a session

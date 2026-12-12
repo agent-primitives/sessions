@@ -20,15 +20,17 @@ import (
 	"github.com/agent-primitives/sessions/wire"
 )
 
-// A journal whose hash chain fails verification is DATA_LOSS on Exec, Resume and Fork (CHAIN-12),
-// and none of them calls the model or writes the journal.
+// A journal whose hash chain fails verification is DATA_LOSS on Exec, Resume, Suspend and
+// Fork (CHAIN-12), and none of them calls the model or writes the journal.
 func TestTamperedJournalIsDataLoss(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "journal.db")
 	store := openStore(t, path)
 	db := deletionSQL(t, path)
 	var models atomic.Int32
-	backend := local.New(echoagent.Harness{})
-	t.Cleanup(func() { _ = backend.Close() })
+	inner := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = inner.Close() })
+	var snapshots atomic.Int32
+	backend := &memoryBackend{Backend: inner, onSnapshot: func() { snapshots.Add(1) }}
 	registry, err := placement.NewRegistry("echo", map[string]*placement.Placer{"echo": placement.New(backend,
 		func(ctx context.Context, req api.ModelRequest) (api.ModelResponse, error) {
 			models.Add(1)
@@ -68,13 +70,15 @@ func TestTamperedJournalIsDataLoss(t *testing.T) {
 
 	before := journalRows(t, db, uid)
 	models.Store(0)
-	for _, operation := range []string{"Exec", "Resume", "Fork"} {
+	for _, operation := range []string{"Exec", "Resume", "Suspend", "Fork"} {
 		var err error
 		switch operation {
 		case "Exec":
 			err = exec()
 		case "Resume":
 			_, err = client.Resume(t.Context(), &v1.ResumeRequest{Session: uid})
+		case "Suspend":
+			_, err = client.Suspend(t.Context(), &v1.SuspendRequest{Session: uid})
 		case "Fork":
 			_, err = client.Fork(t.Context(), &v1.ForkRequest{Session: uid})
 		}
@@ -85,8 +89,115 @@ func TestTamperedJournalIsDataLoss(t *testing.T) {
 	if n := models.Load(); n != 0 {
 		t.Errorf("model calls = %d", n)
 	}
+	if n := snapshots.Load(); n != 0 {
+		t.Errorf("snapshot calls = %d", n)
+	}
 	if after := journalRows(t, db, uid); !reflect.DeepEqual(after, before) {
 		t.Errorf("journal changed: %d records -> %d", len(before), len(after))
+	}
+}
+
+// Memory Suspend verifies before it mints a publication fence. A tampered refusal must not
+// supersede the journal's current writer even though no event is appended.
+func TestTamperedMemorySuspendDoesNotMintFence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.db")
+	store := openStore(t, path)
+	db := deletionSQL(t, path)
+	inner := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = inner.Close() })
+	var snapshots atomic.Int32
+	registry, err := placement.NewRegistry("echo", map[string]*placement.Placer{
+		"echo": placement.New(&memoryBackend{Backend: inner, onSnapshot: func() { snapshots.Add(1) }}, echoagent.Model),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := serveRegistry(t, store, registry)
+	uid := mustCreate(t, client)
+	if err := execOn(t.Context(), client, uid, ""); err != nil {
+		t.Fatal(err)
+	}
+	log := store.Session(uid)
+	head, err := log.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beforeFence int64
+	if err := db.QueryRow(`SELECT fence FROM sessions WHERE session = ?`, uid).Scan(&beforeFence); err != nil {
+		t.Fatal(err)
+	}
+	tamperEvent(t, db, uid, head-1, func(ev *api.Event) {
+		if ev.Kind != api.EventOutput {
+			t.Fatalf("seq %d is %v, want OUTPUT", head-1, ev.Kind)
+		}
+		ev.Message = api.TextMessage(ev.Message.Role, "tampered")
+	})
+
+	if _, err := client.Suspend(t.Context(), &v1.SuspendRequest{Session: uid}); status.Code(err) != codes.DataLoss {
+		t.Fatalf("Suspend = %v, want DATA_LOSS", err)
+	}
+	var afterFence int64
+	if err := db.QueryRow(`SELECT fence FROM sessions WHERE session = ?`, uid).Scan(&afterFence); err != nil {
+		t.Fatal(err)
+	}
+	if beforeFence != afterFence || snapshots.Load() != 0 {
+		t.Fatalf("tampered Suspend changed fence %d -> %d or took %d snapshot(s)",
+			beforeFence, afterFence, snapshots.Load())
+	}
+}
+
+// Suspend must verify approval evidence before using its recorded harness for routing. Otherwise a
+// changed memory invocation could redirect to a served stateless Placer and skip memory validation.
+func TestTamperedApprovalCannotRerouteSuspendPastVerification(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.db")
+	store := openStore(t, path)
+	db := deletionSQL(t, path)
+	memoryInner := local.New(echoagent.Harness{})
+	statelessInner := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = memoryInner.Close() })
+	t.Cleanup(func() { _ = statelessInner.Close() })
+	var memorySnapshots atomic.Int32
+	memory := &memoryBackend{Backend: memoryInner, onSnapshot: func() { memorySnapshots.Add(1) }}
+	stateless := &publicGateBackend{Backend: statelessInner}
+	registry, err := placement.NewRegistry("memory", map[string]*placement.Placer{
+		"memory":    placement.New(memory, echoagent.Model),
+		"stateless": placement.New(stateless, echoagent.Model),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := serveRegistry(t, store, registry)
+	uid, err := createOn(t.Context(), client, "memory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := store.Session(uid)
+	seedPublicGate(t, log, "memory", api.EventApprovalRequest)
+	var beforeFence int64
+	if err := db.QueryRow(`SELECT fence FROM sessions WHERE session = ?`, uid).Scan(&beforeFence); err != nil {
+		t.Fatal(err)
+	}
+	tamperEvent(t, db, uid, 1, func(ev *api.Event) {
+		if ev.Kind != api.EventExecutionStart || ev.ExecutionStart == nil {
+			t.Fatalf("seq 1 is %v, want EXECUTION_START", ev.Kind)
+		}
+		ev.ExecutionStart.Harness = "stateless"
+	})
+	before := journalRows(t, db, uid)
+
+	if _, err := client.Suspend(t.Context(), &v1.SuspendRequest{Session: uid}); status.Code(err) != codes.DataLoss {
+		t.Fatalf("Suspend = %v, want DATA_LOSS before trusting the tampered route", err)
+	}
+	var afterFence int64
+	if err := db.QueryRow(`SELECT fence FROM sessions WHERE session = ?`, uid).Scan(&afterFence); err != nil {
+		t.Fatal(err)
+	}
+	if beforeFence != afterFence || !reflect.DeepEqual(before, journalRows(t, db, uid)) {
+		t.Fatalf("tampered routed Suspend changed fence or journal: fence %d -> %d", beforeFence, afterFence)
+	}
+	if memorySnapshots.Load() != 0 || stateless.ioCounts() != ([4]int32{}) {
+		t.Fatalf("tampered routed Suspend reached a runtime: memory snapshots=%d stateless IO=%v",
+			memorySnapshots.Load(), stateless.ioCounts())
 	}
 }
 

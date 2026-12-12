@@ -15,7 +15,9 @@ category: Compatibility
 - On a backend that advertises memory snapshots, Suspend now admits the harness before fencing or
   snapshotting. While the caller remains live, an unreachable harness returns `UNAVAILABLE` with
   `agentsessions/HARNESS_UNAVAILABLE`; a descriptor mismatch or invalid harness class returns
-  `FAILED_PRECONDITION`.
+  `FAILED_PRECONDITION`. The Suspend RPC uses fixed host-owned text for unavailable admission and an
+  unservable stored harness instead of exposing backend diagnostics; direct Go errors retain their
+  cause.
 - Fork failures wrapping `controller.ErrInvalidExecutionLog` or `controller.ErrReplayDiverged` now
   return `FAILED_PRECONDITION` instead of `INTERNAL`. Suspend failures wrapping
   `eventlog.ErrTampered` now return `DATA_LOSS` instead of `INTERNAL`.
@@ -31,6 +33,10 @@ category: Compatibility
   suspended incarnation whose newest capture is still uploading is `api.ErrCheckpointPending` until
   it settles; it must then pass the exact identity check, and an unrecorded capture remains
   `api.ErrMemoryStateLost`.
-  Upgrade every such Runtime before, or atomically with, Sessions hosts built with this change. On
-  rollback, roll back Sessions hosts first; do not restore a non-enforcing Runtime while an
+  Before upgrading either component, drain memory checkpoint traffic, then stop every older Sessions
+  host sharing the journal and Runtime. Upgrade externally deployed Runtimes before starting hosts
+  from the release containing this change; where the Runtime is linked into the Sessions daemon,
+  replace the stopped daemon atomically. A mixed host rollout can still let an older host publish an
+  unsafe memory checkpoint. For rollback, drain memory checkpoint traffic and stop all upgraded
+  Sessions hosts before starting older ones. Do not restore a non-enforcing Runtime while an
   unrecorded capture may remain.

@@ -874,6 +874,14 @@ records; there is no new journal field, wire field or API. The refusal names the
 and UID, never a snapshot URI, and is logged at `WARN` (`error_kind=memory_state_lost`, with
 `atespace`, `actor`, `actor_uid` and `actor_status`). Stateless sessions are not checked.
 
+Roll out this admission and quarantine rule without mixed Sessions hosts. First drain memory
+checkpoint traffic and stop every older Sessions host sharing the journal and substrate actors. The
+Substrate Runtime is linked into the Sessions daemon, so replace those stopped daemons atomically;
+do not try a Runtime-first rolling deployment. An older host can still publish a memory checkpoint
+at an incomplete execution, which makes the Runtime's journal comparison accept that unsafe capture.
+For rollback, drain memory checkpoint traffic and stop all upgraded Sessions hosts before starting
+older ones; do not restore a non-enforcing daemon while an unrecorded capture may remain.
+
 It fails closed, so captures the journal missed for other reasons are refused the same way, and
 the session stays refused:
 
@@ -1087,10 +1095,10 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   `api.ErrMemoryStateLost` (FAILED_PRECONDITION), and one holding another snapshot is
   `ErrSnapshotSuperseded`. A tag substrate refuses because another operation holds the parent's
   lease (`ABORTED`) is `substrate.ErrActorBusy`, also ABORTED. The Placer's hold on
-  the parent starts when the fork installs its checkpoint mark and covers the turns this
-  `placement.Registry` drives. It does not stop a request from outside this Registry, or a turn whose
-  `Runtime.Create` or `Runtime.Restore` was already in flight when the mark was installed; this
-  check is what catches those.
+  the parent starts with operation admission before the fork installs its checkpoint mark and
+  covers every turn this `placement.Registry` drives, including one whose `Runtime.Create` or
+  `Runtime.Restore` is already in flight. It does not stop a request from outside this Registry or
+  another host; this check is what catches those.
 - The backend takes one tag per child (`fork-<child-uid>`, atespace-scoped). Each tag owns a full
   copy of the snapshot, and a child borrows its tag's copy until its own first suspend, so the tag
   lives as long as the child and `Stop` deletes it after deleting the child.
@@ -1098,7 +1106,8 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   volumes are rejected.
 - A memory clone reflects the parent's RAM **now**, so it can only realize a fork at the log head.
   Forking a stateful session at a historical seq is refused with `ErrUnplaceable` →
-  `FailedPrecondition` instead of pairing an old prefix with present-day RAM.
+  `FailedPrecondition` instead of pairing an old prefix with present-day RAM, even while another
+  checkpoint owns the parent.
 - A memory clone must come from the actor the parent's turns ran on. When the actor under the
   parent's name has another UID than the parent's journal last recorded, the fork is refused with
   `api.ErrMemoryStateLost` → `FailedPrecondition` before the backend suspends it, or, if it was
@@ -1319,10 +1328,10 @@ taken on the envoy router (at `362637f9` and `fc0e3586`).
   of: while an `Exec` or `Resume` of the session runs, it is refused with `ErrSessionBusy`
   (ABORTED), and once the turn has returned its stream is closed. A stateful `Fork` likewise refuses
   a running or durably incomplete turn before it checkpoints instead of closing that stream.
-  A memory-tier Suspend revalidates the exact head before `SuspendActor`, then takes its publication
-  fence and appends at that head after capture. A peer writer cannot be included after the
-  checkpoint decision, while a peer that only observes the actor busy cannot invalidate the
-  successful capture with an unused fence.
+  A memory-tier Suspend validates the journal and confirms its exact head before `SuspendActor`,
+  then takes its publication fence and appends at that head after capture. A peer writer cannot be
+  included after the checkpoint decision, while a peer that only observes the actor busy cannot
+  invalidate the successful capture with an unused fence.
   `TestSuspendUnderAnIdleHarnessStream` checks the Suspend half on a live cluster. Both cover turns
   any Placer of this process's `placement.Registry` drives; a turn driven outside this Registry is
   fenced by the log, but its stream stays open until it next touches the log and can still stall a

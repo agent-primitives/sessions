@@ -59,6 +59,43 @@ var ErrDescriptorMismatch = errors.New("placement: harness is not the expected o
 // ended the check, it is ErrAdmissionInterrupted instead: the same expired call cannot succeed.
 var ErrHarnessUnavailable = errors.New("placement: harness unavailable")
 
+// AdmissionKind is the host-owned classification of a harness descriptor admission failure.
+type AdmissionKind uint8
+
+const (
+	AdmissionUnknown AdmissionKind = iota
+	AdmissionInterrupted
+	AdmissionUnavailable
+	AdmissionDescriptorMismatch
+	AdmissionInvalidHarnessClass
+	AdmissionUnplaceable
+)
+
+// admissionError marks a failure returned by the harness descriptor admission boundary. It is
+// private so an external Runtime cannot forge the host-owned category. The cause remains available
+// through errors.Is/errors.As and AdmissionFailure.
+type admissionError struct {
+	kind  AdmissionKind
+	cause error
+}
+
+func (e *admissionError) Error() string { return e.cause.Error() }
+func (e *admissionError) Unwrap() error { return e.cause }
+
+// AdmissionFailure returns the host-owned admission category and underlying cause when err contains
+// a marker created by placement's descriptor gate. External packages cannot construct that marker.
+func AdmissionFailure(err error) (AdmissionKind, error, bool) {
+	switch e := err.(type) {
+	case *admissionError:
+		return e.kind, e.cause, true
+	case interface{ Unwrap() error }:
+		if admission, ok := e.Unwrap().(*admissionError); ok {
+			return admission.kind, admission.cause, true
+		}
+	}
+	return AdmissionUnknown, nil, false
+}
+
 // describeTimeout bounds how long admission waits for a harness to describe itself. Describe is a
 // small unary call that every harness answers without doing any work, so a harness that has not
 // answered in this long is treated as unavailable rather than left to hold the call.
@@ -523,15 +560,20 @@ func (p *Placer) Exec(ctx context.Context, log eventlog.Store, sessionUID string
 }
 
 // admit is the placement gate (honest degradation), shared by every path that drives a harness:
-// Exec, Resume and Fork. It reads the harness descriptor and refuses a harness the backend cannot
-// host BEFORE provisioning any compute or writing to the log, e.g. a REQUIRES_MEMORY_SNAPSHOT harness
-// on a filesystem-only backend.
+// Exec, Resume, memory-capable Suspend and Fork. It reads the harness descriptor and refuses a
+// harness the backend cannot host BEFORE provisioning any compute or writing to the log, e.g. a
+// REQUIRES_MEMORY_SNAPSHOT harness on a filesystem-only backend.
 //
 // It runs on every path, not once per session, because the descriptor is not guaranteed to be fixed:
 // a backend that asks a live harness reports whatever harness is answering, and that can change
 // between an interrupted turn and its Resume. Replaying into a harness the backend cannot host is the "resumed
 // wrongly" case this gate exists to prevent.
 func (p *Placer) admit(ctx context.Context, sessionUID string) (api.Descriptor, error) {
+	desc, err := p.gate(ctx, sessionUID, "resolve_execution_path", p.backend.Describe)
+	return desc, unwrapAdmissionError(err)
+}
+
+func (p *Placer) admitSuspend(ctx context.Context, sessionUID string) (api.Descriptor, error) {
 	return p.gate(ctx, sessionUID, "resolve_execution_path", p.backend.Describe)
 }
 
@@ -556,8 +598,16 @@ func (p *Placer) recheck(ctx context.Context, sessionUID string, har api.Harness
 		return nil
 	}
 	desc, err := p.gate(ctx, sessionUID, "verify_execution_harness", har.Describe)
+	err = unwrapAdmissionError(err)
 	if err == nil {
 		err = refuseStatefulOverride(desc, override)
+	}
+	return err
+}
+
+func unwrapAdmissionError(err error) error {
+	if admission, ok := err.(*admissionError); ok {
+		return admission.cause
 	}
 	return err
 }
@@ -574,9 +624,16 @@ func (p *Placer) gate(ctx context.Context, sessionUID, op string, describe func(
 	defer cancel()
 	desc, err = describe(dctx)
 	if err != nil {
+		kind := AdmissionUnknown
+		switch c := status.Code(err); {
+		case ctx.Err() != nil:
+			kind = AdmissionInterrupted
+		case dctx.Err() != nil || c == codes.Unavailable || c == codes.DeadlineExceeded:
+			kind = AdmissionUnavailable
+		}
 		err = describeError(ctx, err, dctx.Err() != nil)
 		resolveFinished(err, "error_kind", "describe_harness_failed")
-		return api.Descriptor{}, err
+		return api.Descriptor{}, &admissionError{kind: kind, cause: err}
 	}
 	// Identity before capabilities: a harness that is not the expected one is refused for that,
 	// whatever it declares.
@@ -588,7 +645,7 @@ func (p *Placer) gate(ctx context.Context, sessionUID, op string, describe func(
 			"harness_id", desc.ID,
 			"expected_harness_id", p.descriptorID,
 		)
-		return api.Descriptor{}, err
+		return api.Descriptor{}, &admissionError{kind: AdmissionDescriptorMismatch, cause: err}
 	}
 	if err = api.ValidateDescriptor(desc); err != nil {
 		resolveFinished(err,
@@ -598,7 +655,7 @@ func (p *Placer) gate(ctx context.Context, sessionUID, op string, describe func(
 			"harness_class", desc.HarnessClass,
 			"resumability", desc.Capabilities.Resumability,
 		)
-		return api.Descriptor{}, err
+		return api.Descriptor{}, &admissionError{kind: AdmissionInvalidHarnessClass, cause: err}
 	}
 	if !controller.CanPlace(desc.Capabilities, p.backend.Capabilities()) {
 		err = fmt.Errorf("%w: harness %q needs %s but the runtime provides MemorySnapshot=%v",
@@ -610,7 +667,7 @@ func (p *Placer) gate(ctx context.Context, sessionUID, op string, describe func(
 			"resumability", desc.Capabilities.Resumability,
 			"runtime_memory_snapshot", p.backend.Capabilities().MemorySnapshot,
 		)
-		return api.Descriptor{}, err
+		return api.Descriptor{}, &admissionError{kind: AdmissionUnplaceable, cause: err}
 	}
 	resolveFinished(nil,
 		"decision", "accepted",
@@ -921,7 +978,7 @@ func (p *Placer) Suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	}
 	defer p.sessions.endCheckpoint(sessionUID)
 
-	return p.suspend(ctx, log, sessionUID, nil)
+	return p.suspend(ctx, log, sessionUID, nil, nil)
 }
 
 // suspend runs with the shared session guard already held. A nil cursor gives public Suspend a
@@ -931,7 +988,12 @@ type suspendCursor struct {
 	observer    controller.Observer
 }
 
-func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID string, cursor *suspendCursor) (ref api.SnapshotRef, err error) {
+type suspendJournal struct {
+	// records were verified before Registry.Suspend used approval evidence to choose a Placer.
+	records []eventlog.Record
+}
+
+func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID string, cursor *suspendCursor, journal *suspendJournal) (ref api.SnapshotRef, err error) {
 	// Applies to public, recorded-route and automatic approval snapshots alike.
 	if err := eventlog.CheckWritable(log); err != nil {
 		return api.SnapshotRef{}, err
@@ -941,9 +1003,14 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	// the session's state on the chain. Pass the instance the journal last recorded for this
 	// Placer's harness so the backend refuses another actor (api.ErrMemoryStateLost); the session
 	// guard the caller holds keeps any turn of this Registry from recording a newer one meanwhile.
-	recs, err := log.Read(1)
-	if err != nil {
-		return api.SnapshotRef{}, fmt.Errorf("placement: read session journal: %w", err)
+	var recs []eventlog.Record
+	if journal == nil {
+		recs, err = log.Read(1)
+		if err != nil {
+			return api.SnapshotRef{}, fmt.Errorf("placement: read session journal: %w", err)
+		}
+	} else {
+		recs = journal.records
 	}
 	head := int64(0)
 	if len(recs) > 0 {
@@ -960,7 +1027,7 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	// memory-only checkpoint rule. Backends without memory snapshots keep Suspend's no-admission path.
 	memoryCheckpoint := false
 	if p.backend.Capabilities().MemorySnapshot {
-		desc, describeErr := p.admit(ctx, sessionUID)
+		desc, describeErr := p.admitSuspend(ctx, sessionUID)
 		if describeErr != nil {
 			return api.SnapshotRef{}, describeErr
 		}
@@ -983,15 +1050,12 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 		if currentHead != head {
 			return api.SnapshotRef{}, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend was being prepared", eventlog.ErrConflict, head, currentHead)
 		}
-	} else if memoryCheckpoint {
-		// Public Suspend confirms that the append-only journal still has the records validated above.
-		current, err := log.Read(1)
+	} else if memoryCheckpoint || journal != nil {
+		// Public memory Suspend and every Registry-routed Suspend confirm that the append-only journal
+		// still has the records whose checkpoint state or route was validated above.
+		currentHead, err := log.Head()
 		if err != nil {
-			return api.SnapshotRef{}, fmt.Errorf("placement: reread session journal: %w", err)
-		}
-		currentHead := int64(0)
-		if len(current) > 0 {
-			currentHead = current[len(current)-1].Seq
+			return api.SnapshotRef{}, fmt.Errorf("placement: reread session head: %w", err)
 		}
 		if currentHead != head {
 			return api.SnapshotRef{}, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend was being prepared", eventlog.ErrConflict, head, currentHead)
@@ -1010,9 +1074,10 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 		}
 		return api.SnapshotRef{}, err
 	}
-	if cursor == nil && memoryCheckpoint {
+	if cursor == nil && (memoryCheckpoint || journal != nil) {
 		// Fence only after capture. A peer that observes the actor transitioning can return busy
-		// without invalidating this successful capture merely by minting a newer, unused fence.
+		// without invalidating this successful capture merely by minting a newer, unused fence. A
+		// routed stateless Suspend also binds publication to the verified routing evidence.
 		fence, err = log.NewFence()
 		if err != nil {
 			return api.SnapshotRef{}, err
@@ -1027,7 +1092,7 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	}
 	_, appendFinished := observability.BeginDebug(ctx, p.logger, "placement", "append_suspend_event", "session_uid", sessionUID)
 	lc := api.Lifecycle{Kind: api.LifecycleSuspend, Snapshot: &ref}
-	if cursor == nil && !memoryCheckpoint {
+	if cursor == nil && !memoryCheckpoint && journal == nil {
 		err = appendLifecycle(log, lc)
 	} else {
 		var record eventlog.Record
@@ -1063,7 +1128,7 @@ func (p *Placer) handoffPark(ctx context.Context, log eventlog.Store, sessionUID
 	if err := closeInvocation(); err != nil {
 		return err
 	}
-	if _, err := p.suspend(ctx, log, sessionUID, &suspendCursor{head: state.Head, fence: fence, observer: observer}); err != nil {
+	if _, err := p.suspend(ctx, log, sessionUID, &suspendCursor{head: state.Head, fence: fence, observer: observer}, nil); err != nil {
 		return err
 	}
 	guard.disarm()
@@ -1542,12 +1607,10 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 	if desc.Capabilities.Resumability != api.ResumabilityRequiresMemorySnapshot {
 		return api.SnapshotRef{Local: parentUID}, func() {}, nil
 	}
-	if err := p.refuseDuringCheckpoint(parentUID); err != nil {
-		return api.SnapshotRef{}, nil, err
-	}
 	// A memory snapshot captures the parent's RAM as it is now, so a historical fork can never
-	// succeed. Refuse it before operation admission, whose busy result would incorrectly invite a
-	// retry. The check under admission below closes movement after this preflight.
+	// succeed. Refuse it before operation or checkpoint contention, whose busy result would
+	// incorrectly invite a retry. The check under admission below closes movement after this
+	// preflight.
 	head, err := parent.Head()
 	if err != nil {
 		return api.SnapshotRef{}, nil, err
@@ -1555,6 +1618,9 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 	if atSeq != head {
 		return api.SnapshotRef{}, nil, fmt.Errorf("%w: harness %q requires %s, which can only fork at the log head (%d), not seq %d",
 			ErrUnplaceable, desc.ID, desc.Capabilities.Resumability, head, atSeq)
+	}
+	if err := p.refuseDuringCheckpoint(parentUID); err != nil {
+		return api.SnapshotRef{}, nil, err
 	}
 	// Exclude a local turn through the read-to-mark window. If another checkpoint already owns the
 	// session, retain ErrCheckpointing rather than reporting its operation hold as ordinary traffic.
@@ -1650,15 +1716,11 @@ func (p *Placer) forkSource(ctx context.Context, parent eventlog.Store, parentUI
 	// from it would run without it: a child's own compute is a clone with its own instance, which its
 	// FORK marker records in place of the parent's. Pass the instance the journal last recorded so
 	// the backend refuses a replacement (api.ErrMemoryStateLost). The records already validated
-	// above are the history the SUSPEND append below extends under its CAS on atSeq; this final read
-	// confirms that the append-only journal still has that head.
-	current, err := parent.Read(1)
+	// above are the history the SUSPEND append below extends under its CAS on atSeq; this final head
+	// check confirms that the append-only journal still has that head.
+	rereadHead, err := parent.Head()
 	if err != nil {
-		return api.SnapshotRef{}, nil, fmt.Errorf("placement: read parent journal: %w", err)
-	}
-	rereadHead := int64(0)
-	if len(current) > 0 {
-		rereadHead = current[len(current)-1].Seq
+		return api.SnapshotRef{}, nil, fmt.Errorf("placement: read parent head: %w", err)
 	}
 	if rereadHead != atSeq {
 		return api.SnapshotRef{}, nil, fmt.Errorf("%w: parent advanced from seq %d to %d while the fork was being prepared", eventlog.ErrConflict, atSeq, rereadHead)

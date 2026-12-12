@@ -199,6 +199,27 @@ func TestDeleteAndEarlyAdmissionReasons(t *testing.T) {
 	}
 }
 
+func TestSuspendUnservableDiagnosticIsNotPublic(t *testing.T) {
+	const private = "https://private.invalid/?token=unservable-secret"
+	backend := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = backend.Close() })
+	r, err := placement.NewRegistry("echo", map[string]*placement.Placer{
+		"echo": placement.New(backend, echoagent.Model),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.MarkUnavailable("bad", fmt.Errorf("%s: %w: %w", private, eventlog.ErrTampered, placement.ErrUnknownHarness)); err != nil {
+		t.Fatal(err)
+	}
+	_, cause := r.For("bad")
+	got := suspendError("uid", cause)
+	if status.Code(got) != codes.FailedPrecondition || !errors.Is(got, cause) || strings.Contains(got.Error(), private) ||
+		len(status.Convert(got).Details()) != 0 {
+		t.Fatalf("mapped unservable Suspend lost its cause or exposed its diagnostic: %v", got)
+	}
+}
+
 func TestCleanupFailureDoesNotReplacePrimaryReason(t *testing.T) {
 	cause := errors.Join(placement.ErrSessionBusy, errors.New("primary"))
 	left := &placement.ComputeLeftRunningError{Instance: "instance", ComputeInstance: "compute-uid", Cause: cause, Cleanup: context.DeadlineExceeded}

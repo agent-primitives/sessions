@@ -663,9 +663,9 @@ func testCheckpointRefusesANewTurn(t *testing.T, checkpoint func(*placement.Plac
 	}
 }
 
-// NewRegistry replaces each Placer's session set. Replacing it under a running turn would orphan
-// the turn's connection, so a checkpoint through the registry would neither end nor refuse it.
-// NewRegistry must reject a Placer with a turn in progress and accept it again once the turn ends.
+// NewRegistry replaces each Placer's operation guard and checkpoint set. Replacing them under a
+// running turn would orphan its operation admission, so a checkpoint through the registry would not
+// refuse it. NewRegistry must reject a Placer with a turn in progress and accept it once it ends.
 func TestNewRegistryRejectsAPlacerWithATurnInProgress(t *testing.T) {
 	hs := startHarnessServer(t, echoagent.Harness{})
 	store, err := sqlitelog.Open(":memory:")

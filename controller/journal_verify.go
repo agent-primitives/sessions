@@ -11,10 +11,10 @@ import (
 
 // ErrJournalTampered refuses a journal whose hash chain fails verification (CHAIN-12). Exec,
 // Replay, Resume and Outputs return it before they run a harness, call a model or tool, serve a
-// recorded effect or append; Fork returns it before it fences or writes the child, and
-// VerifyForkPrefix before a placer checkpoints the parent or provisions a child. The returned
-// error also wraps eventlog.ErrTampered (which is sqlitelog.ErrTampered) and names the first bad
-// seq.
+// recorded effect or append; Suspend returns it before routing or snapshotting; Fork returns it
+// before it fences or writes the child; and VerifyForkPrefix returns it before a placer checkpoints
+// the parent or provisions a child. The returned error also wraps eventlog.ErrTampered (which is
+// sqlitelog.ErrTampered) and names the first bad seq.
 //
 // The chain is unkeyed, so this catches storage corruption and edits that do not recompute the
 // hashes. A writer that rewrites events and recomputes every later hash is not detected, and

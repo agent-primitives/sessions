@@ -576,11 +576,13 @@ reads the catalog that registration writes; the reference daemon does.
 - `CHAIN-12`: A host MUST verify a session's records per `CHAIN-9` and `CHAIN-10` before
   reconstruction (§8.5) serves them, recovery (§8.6) re-drives them, `Exec` (§11.4) appends a new
   execution after them, an approval-request repair (`APR-13`) appends to them, or `Fork` (§11.7)
-  copies them into a child. On a mismatch it MUST refuse before the harness runs, before any model
-  or tool call, and before the operation appends anything (for `Fork`, also before the parent is
-  checkpointed and before any child is provisioned, fenced or written: copying re-hashes the prefix,
-  so an unchecked copy would turn a changed record into a child chain that verifies); the session
-  service reports `DATA_LOSS`. Recovery refuses even when its no-op case (`EXE-20`) would apply.
+  copies them into a child, or `Sessions.Suspend` uses them to choose a route or take a memory
+  snapshot. On a mismatch it MUST refuse before the harness runs, before any model or tool call, and
+  before the operation appends anything (for `Suspend`, also before routing or snapshotting; for
+  `Fork`, also before the parent is checkpointed and before any child is provisioned, fenced or
+  written: copying re-hashes the prefix, so an unchecked copy would turn a changed record into a
+  child chain that verifies); the session service reports `DATA_LOSS`. Recovery refuses even when
+  its no-op case (`EXE-20`) would apply.
 - The reference controller (`controller.ErrJournalTampered`, wrapping `eventlog.ErrTampered`, which
   is `sqlitelog.ErrTampered`) verifies the whole journal on its first read and afterwards only the
   records appended since, after checking that the last verified record still has the same seq and
@@ -594,9 +596,11 @@ reads the catalog that registration writes; the reference daemon does.
   recorded-harness routing, admission, `Restore` and the fence mint. A tampered record that makes
   one of those steps fail is reported with that step's error, not `DATA_LOSS`. `Fork` checks the
   copied records `1..at_seq` before admission, the memory-tier parent snapshot and `SUSPEND`
-  (`OPS-25`) and any per-child `Runtime.Fork` (`OPS-24`), and the controller checks them again
-  before each child is fenced. `Approve` and the `Replay` RPC (§6.6) do not verify; `Replay` returns
-  the stored hashes so the caller can. `GetSession` and the session frame `Exec` sends before the
+  (`OPS-25`) and any per-child `Runtime.Fork` (`OPS-24`), and placement checks them before a
+  `Suspend` trusts approval evidence for routing or takes a memory-tier snapshot; the controller
+  checks the fork prefix again before each child is fenced. `Approve` and the `Replay` RPC (§6.6) do
+  not verify; `Replay` returns the stored hashes so the caller can. `GetSession` and the session
+  frame `Exec` sends before the
   turn report the stored session row, including `pending_approval`, not journal records, and are not
   gated.
 - The chain is unkeyed. `CHAIN-12` catches storage corruption and edits that do not recompute the
@@ -1416,12 +1420,13 @@ records only.
 
 - `OPS-17`: `Suspend` MUST call the runtime's `Snapshot(EXTERNAL)`, then append
   `LIFECYCLE_SUSPEND` carrying the returned `SnapshotRef`. It takes no caller cursor. For a memory
-  checkpoint the host revalidates the journal before Snapshot, mints a fresh publication fence after
-  Snapshot, and appends with a compare-and-swap on that exact head. A peer that writes nothing while
-  the capture runs cannot invalidate it with an unused fence. A peer append after capture can move
-  the head and fail the post-capture check or append CAS; a newer fence minted after the publication
-  fence can also fence out `SUSPEND`. In either case the capture remains unrecorded and MUST be
-  quarantined under `RT-4i`. A peer append never widens the accepted checkpoint boundary.
+  checkpoint the host validates the journal and confirms its head is unchanged before Snapshot,
+  mints a fresh publication fence after Snapshot, and appends with a compare-and-swap on that exact
+  head. A peer that writes nothing while the capture runs cannot invalidate it with an unused fence.
+  A peer append after capture can move the head and fail the post-capture check or append CAS; a
+  newer fence minted after the publication fence can also fence out `SUSPEND`. In either case the
+  capture remains unrecorded and MUST be quarantined under `RT-4i`. A peer append never widens the
+  accepted checkpoint boundary.
   `compute_state` becomes `COMPUTE_COLD` after a successful append.
 - Before a `REQUIRES_MEMORY_SNAPSHOT` Suspend, the host applies the incomplete-turn check in
   `OPS-3`. A refusal takes no snapshot and appends no lifecycle record. A `STATELESS_REPLAY`
@@ -1494,12 +1499,12 @@ records only.
   under a new child fence, and appends `LIFECYCLE_FORK`. The child's `compute_state` is
   `COMPUTE_COLD`.
 - `OPS-25`: `REQUIRES_MEMORY_SNAPSHOT` fork: `at_seq` other than the head MUST be
-  `FAILED_PRECONDITION` before any side effect. It applies `OPS-3`, installs the checkpoint mark
-  while still holding transient operation admission, fences the parent, re-checks the head (moved is
-  `ABORTED`), snapshots once, appends `SUSPEND` to the parent with compare-and-swap at `at_seq`, and
-  clones every child from that one snapshot. It never ends a local turn or pre-journal harness
-  preparation. A snapshot without an external handle is `FAILED_PRECONDITION`; the parent's
-  `SUSPEND` remains committed.
+  `FAILED_PRECONDITION` before any side effect and before operation or checkpoint contention is
+  reported. It applies `OPS-3`, installs the checkpoint mark while still holding transient operation
+  admission, fences the parent, re-checks the head (moved is `ABORTED`), snapshots once, appends
+  `SUSPEND` to the parent with compare-and-swap at `at_seq`, and clones every child from that one
+  snapshot. It never ends a local turn or pre-journal harness preparation. A snapshot without an
+  external handle is `FAILED_PRECONDITION`; the parent's `SUSPEND` remains committed.
 - `OPS-26`: Children inherit `project`, `harness`, `model`, `annotations`, and `origin`. `labels`
   come from the request only (never merged). `name` is `child_names[i]` or empty. `identity` is
   unset. `parent_uid` and `fork_seq` record lineage. Children are returned in creation order.
@@ -1572,7 +1577,7 @@ does not erase data or reclaim compute.
 | Any `Describe` error in the stored harness's half of the memory-tier override check (`OPS-7`) while the caller's context is live | `UNAVAILABLE` |
 | Preparing `Harness.Connect` for a new `Exec` fails with `UNAVAILABLE` or `DEADLINE_EXCEEDED` while the caller is live (`EXE-45`) | `UNAVAILABLE` |
 | Caller deadline or cancellation that ends admission, compute allocation/start, any `Describe` above, Connect preparation, a `Suspend` or `Fork` runtime operation, or `DeleteSession`, unless a more specific lifecycle refusal above applies | `DEADLINE_EXCEEDED` or `CANCELLED` |
-| Journal hash chain fails verification on `Exec`, `Resume` (including an `APR-13` park or request repair) or `Fork` (`CHAIN-12`) | `DATA_LOSS` |
+| Journal hash chain fails verification on `Exec`, `Resume` (including an `APR-13` park or request repair), `Suspend`, or `Fork` (`CHAIN-12`) | `DATA_LOSS` |
 | `Cancel` | `UNIMPLEMENTED` |
 | Any other failure | `INTERNAL` |
 
@@ -2455,6 +2460,14 @@ The reference implementation protects the integrity of the record, not access to
 - A server built before `ResumeRequest.expected_last_seq` (`OPS-29`) ignores the field, and the
   API has no capability query. A client cannot learn from the API that the check ran; it needs to
   know which server version is deployed.
+- The memory-checkpoint admission and quarantine rules in `OPS-3`, `OPS-17`, and `RT-4i` have no
+  journal feature bit that can stop an already-running older host. Before upgrading either
+  component, drain memory checkpoint traffic, then stop every older Sessions host sharing its
+  journal and compute. Upgrade separately deployed Runtimes before starting enforcing hosts; where
+  the Runtime is linked into the host, replace the stopped binary atomically. A mixed host rollout
+  can let an older host publish an unsafe checkpoint at an incomplete execution. For rollback, drain
+  memory checkpoint traffic and stop the enforcing hosts before starting older ones; do not restore
+  a non-enforcing Runtime while an unrecorded capture may remain.
 - Journal compatibility:
   - `CHAIN-2` and the canonical options in `CHAIN-1` are compatibility surface. Changing them
     invalidates every existing chain and requires a migration and new golden vectors.

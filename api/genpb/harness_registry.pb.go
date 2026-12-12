@@ -312,11 +312,11 @@ type HarnessSpec struct {
 	// The contract the harness declares. resumability is required. Placement still gates every turn
 	// on the capabilities the harness reports through Describe.
 	Capabilities *Capabilities `protobuf:"bytes,3,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
-	// Expected HarnessDescriptor.id. When set, Exec, Resume and Fork are refused with
-	// FAILED_PRECONDITION, before anything is journaled, if the harness's Describe reports a different
-	// id. It is checked on every call, not at registration. Empty means not checked. The id is what
-	// the harness reports about itself, so this catches an address that reaches the wrong harness; it
-	// is not authentication.
+	// Expected HarnessDescriptor.id. When set, Exec, Resume, memory-capable Suspend and Fork are
+	// refused with FAILED_PRECONDITION, before anything is journaled, if the harness's Describe
+	// reports a different id. It is checked on every call, not at registration. Empty means not
+	// checked. The id is what the harness reports about itself, so this catches an address that
+	// reaches the wrong harness; it is not authentication.
 	DescriptorId  string `protobuf:"bytes,4,opt,name=descriptor_id,json=descriptorId,proto3" json:"descriptor_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

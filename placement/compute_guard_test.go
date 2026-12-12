@@ -666,6 +666,16 @@ func TestJournalVerificationProvenanceIsPlacementOwned(t *testing.T) {
 	}
 }
 
+func TestComputeLeftRunningStatusRejectsNestedUntrustedReport(t *testing.T) {
+	nested := &ComputeLeftRunningError{Instance: "runtime-secret", Cause: ErrSessionBusy, Cleanup: errors.New("cleanup-secret")}
+	cause := fmt.Errorf("dial: %w", nested)
+	outer := &ComputeLeftRunningError{Instance: "host-instance", Cause: cause, reported: true}
+	report, untrusted, gotCause := ComputeLeftRunningStatus(outer)
+	if report != outer || !untrusted || gotCause != cause {
+		t.Fatalf("status = report %p untrusted=%t cause=%v, want trusted outer report and untrusted nested cause", report, untrusted, gotCause)
+	}
+}
+
 func runGuardRow(t *testing.T, row guardRow, op guardOp, variant string) {
 	path := filepath.Join(t.TempDir(), "journal.db")
 	store, err := sqlitelog.Open(path)

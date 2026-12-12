@@ -16,6 +16,7 @@ import (
 
 	"github.com/agent-primitives/sessions/api"
 	v1 "github.com/agent-primitives/sessions/api/genpb"
+	"github.com/agent-primitives/sessions/controller"
 	"github.com/agent-primitives/sessions/eventlog"
 	"github.com/agent-primitives/sessions/harness/echoagent"
 	"github.com/agent-primitives/sessions/placement"
@@ -161,6 +162,59 @@ func TestMemorySuspendDoesNotTrustRuntimeTamperSentinel(t *testing.T) {
 	_, err := c.Suspend(t.Context(), &v1.SuspendRequest{Session: uid})
 	if status.Code(err) != codes.Internal || strings.Contains(err.Error(), private) || status.Code(err) == codes.DataLoss {
 		t.Fatalf("Suspend trusted Runtime tamper sentinel or exposed diagnostic: %v", err)
+	}
+}
+
+func TestCheckpointRuntimeControllerSentinelDiagnosticsAreNotPublic(t *testing.T) {
+	const private = "https://private.invalid/?token=checkpoint-controller-secret"
+	for _, tc := range []struct {
+		name       string
+		snapshot   error
+		fork       error
+		operation  func(v1.SessionsClient, string) error
+		wantReason string
+	}{
+		{
+			name: "suspend snapshot invalid execution", snapshot: fmt.Errorf("%s: %w", private, controller.ErrInvalidExecutionLog),
+			operation: func(c v1.SessionsClient, uid string) error {
+				_, err := c.Suspend(t.Context(), &v1.SuspendRequest{Session: uid})
+				return err
+			},
+		},
+		{
+			name: "fork snapshot incomplete turn", snapshot: fmt.Errorf("%s: %w", private, controller.ErrCheckpointIncompleteTurn),
+			operation: forkParent, wantReason: "CHECKPOINT_INCOMPLETE_TURN",
+		},
+		{
+			name: "fork clone replay divergence", fork: fmt.Errorf("%s: %w", private, controller.ErrReplayDiverged),
+			operation: forkParent,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := local.New(echoagent.Harness{})
+			t.Cleanup(func() { _ = inner.Close() })
+			backend := &memoryBackend{Backend: inner, snapshotErr: tc.snapshot, forkErr: tc.fork}
+			client := checkpointClient(t, backend, &parkingModel{called: make(chan struct{})})
+			uid := mustCreate(t, client)
+			err := tc.operation(client, uid)
+			if status.Code(err) != codes.FailedPrecondition || strings.Contains(err.Error(), private) {
+				t.Fatalf("operation exposed Runtime diagnostic or lost code: %v", err)
+			}
+			details := status.Convert(err).Details()
+			if tc.wantReason == "" {
+				if len(details) != 0 {
+					t.Fatalf("details = %v, want none", details)
+				}
+				return
+			}
+			if len(details) != 1 {
+				t.Fatalf("details = %v, want %s", details, tc.wantReason)
+			}
+			info, ok := details[0].(*errdetails.ErrorInfo)
+			if !ok || info.GetDomain() != "agentsessions" || info.GetReason() != tc.wantReason {
+				t.Fatalf("details = %v, want agentsessions/%s", details, tc.wantReason)
+			}
+		})
 	}
 }
 

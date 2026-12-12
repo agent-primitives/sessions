@@ -1343,7 +1343,7 @@ func controllerEvidenceStatus(op string, err error) error {
 	case errors.Is(err, controller.ErrInvalidExecutionLog):
 		evidence = controller.ErrInvalidExecutionLog
 	default:
-		panic("controllerEvidenceStatus called without a controller evidence sentinel")
+		return fixedInternalStatus(err, op+": external operation failed")
 	}
 	return statusError(codes.FailedPrecondition, err, op+": "+evidence.Error())
 }

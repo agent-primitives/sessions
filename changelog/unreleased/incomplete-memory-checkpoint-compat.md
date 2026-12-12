@@ -19,8 +19,11 @@ category: Compatibility
   unservable stored harness instead of exposing backend diagnostics; direct Go errors retain their
   cause.
 - Fork failures wrapping `controller.ErrInvalidExecutionLog` or `controller.ErrReplayDiverged` now
-  return `FAILED_PRECONDITION` instead of `INTERNAL`. Suspend failures wrapping
-  `eventlog.ErrTampered` now return `DATA_LOSS` instead of `INTERNAL`.
+  return `FAILED_PRECONDITION` instead of `INTERNAL`. Suspend failures from host hash-chain
+  verification now return `DATA_LOSS` instead of `INTERNAL`. Exec, Resume, Fork and CloseApproval
+  errors from a Runtime, harness or executor that only wrap `eventlog.ErrTampered` now return
+  `INTERNAL` instead of `DATA_LOSS`. A genuine `DATA_LOSS` response now uses fixed host-owned text
+  without the failing sequence detail.
 - A custom memory `api.Runtime` serving `REQUIRES_MEMORY_SNAPSHOT` harnesses whose compute can
   retain captures must compare its held capture with `SessionSpec.RecordedCheckpoint`,
   `Incarnation.RecordedCheckpoint`, or the ref passed to `Restore`, and return

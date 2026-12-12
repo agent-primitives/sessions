@@ -75,6 +75,13 @@ func TestOrdinaryLifecycleJournalContentionIsAborted(t *testing.T) {
 }
 
 func TestCloseApprovalErrorMapping(t *testing.T) {
+	tampered := eventlog.New()
+	if _, err := tampered.Append(0, 0, api.Event{Kind: api.EventInput, Message: api.TextMessage("user", "one")}); err != nil {
+		t.Fatal(err)
+	}
+	records := tampered.Snapshot()
+	records[0].Hash = "tampered"
+	verifiedErr := controller.VerifyJournal(eventlog.AsStore(eventlog.NewFrom(records)))
 	for _, tc := range []struct {
 		cause error
 		want  codes.Code
@@ -83,7 +90,8 @@ func TestCloseApprovalErrorMapping(t *testing.T) {
 		{placement.ErrCheckpointing, codes.Aborted},
 		{eventlog.ErrConflict, codes.Aborted},
 		{eventlog.ErrFenced, codes.Aborted},
-		{eventlog.ErrTampered, codes.DataLoss},
+		{eventlog.ErrTampered, codes.Internal},
+		{verifiedErr, codes.Internal},
 		{controller.ErrInvalidApprovalDecision, codes.FailedPrecondition},
 		{controller.ErrInvalidExecutionLog, codes.FailedPrecondition},
 		{eventlog.ErrDeleted, codes.FailedPrecondition},

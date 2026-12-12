@@ -24,10 +24,11 @@ verification. Truncating the tail, or replacing the whole log, leaves a chain th
 detecting it needs an external anchor such as a recorded head hash. The canonicalization is
 language-neutral by design: `hack/verify_chain.py` is an independent Python implementation that
 reproduces the Go hashes, so an auditor does not have to trust the Go binary that wrote the journal.
-The host checks the chain itself before it uses a journal: `Exec`, reconstruction, recovery and
-`Fork` refuse a journal that fails verification (`DATA_LOSS`) before running the harness, calling a
-model or tool, or appending, and `Fork` before checkpointing the parent or provisioning a child, so
-a record changed in storage is not served, extended or copied.
+The host checks the chain itself before it uses a journal: `Exec`, reconstruction, recovery,
+`Suspend`, and `Fork` refuse a journal that fails verification (`DATA_LOSS`) before running the
+harness, calling a model or tool, appending, or taking a memory checkpoint. `Suspend` verifies before
+it trusts approval evidence to choose a harness. `Fork` refuses before checkpointing the parent or
+provisioning a child, so a record changed in storage is not served, extended, snapshotted, or copied.
 
 **A superseded writer cannot corrupt a session.** Each incarnation holds a fencing token, and the log
 rejects an append carrying a stale one. A process that was presumed dead and then wakes up cannot

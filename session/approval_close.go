@@ -70,9 +70,12 @@ func (s *Service) CloseApproval(ctx context.Context, req *v1.CloseApprovalReques
 // closeApprovalError maps errors as approvalError does, plus DATA_LOSS for a journal that fails
 // chain verification, which CloseApproval checks before it chooses a record to write.
 func closeApprovalError(err error) error {
-	if errors.Is(err, eventlog.ErrTampered) {
+	if placement.IsJournalVerificationFailure(err) {
 		// The journal failed hash-chain verification (CHAIN-12); retrying cannot help.
-		return status.Error(codes.DataLoss, err.Error())
+		return statusErrorReason(codes.DataLoss, err, "close approval: journal failed hash-chain verification", "")
+	}
+	if errors.Is(err, eventlog.ErrTampered) {
+		return statusErrorReason(codes.Internal, err, "close approval: external operation failed", "")
 	}
 	if mapped := approvalError(err); status.Code(mapped) != codes.Internal {
 		return mapped

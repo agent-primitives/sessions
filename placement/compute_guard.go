@@ -47,7 +47,8 @@ type ComputeLeftRunningError struct {
 	// Cause is the error the operation failed with.
 	Cause error
 	// Cleanup is why the host did not release the compute.
-	Cleanup error
+	Cleanup  error
+	reported bool
 }
 
 // Error reports Cause first, so a message read by prefix reads as it did without the report.
@@ -64,6 +65,44 @@ func (e *ComputeLeftRunningError) Unwrap() error { return e.Cause }
 
 // Is reports whether target is ErrComputeLeftRunning.
 func (e *ComputeLeftRunningError) Is(target error) bool { return target == ErrComputeLeftRunning }
+
+// ComputeLeftRunningStatus separates placement's trusted outer report from the cause an operation
+// mapper classifies. untrusted is true when the remaining cause chain contains another value of the
+// exported type; callers retain the trusted outer report but must not publish nested fields or Error
+// text because a Runtime can construct those values.
+func ComputeLeftRunningStatus(err error) (report *ComputeLeftRunningError, untrusted bool, cause error) {
+	if e, ok := err.(*ComputeLeftRunningError); ok {
+		cause := e.Cause
+		if cause == nil {
+			cause = err
+		}
+		if e.reported {
+			return e, containsComputeLeftRunning(e.Cause, 0), cause
+		}
+		return nil, true, cause
+	}
+	return nil, containsComputeLeftRunning(err, 0), err
+}
+
+func containsComputeLeftRunning(err error, depth int) bool {
+	if err == nil || depth >= 64 {
+		return false
+	}
+	if _, ok := err.(*ComputeLeftRunningError); ok {
+		return true
+	}
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range wrapped.Unwrap() {
+			if containsComputeLeftRunning(child, depth+1) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return containsComputeLeftRunning(wrapped.Unwrap(), depth+1)
+	}
+	return false
+}
 
 // releaseTimeout bounds the release of compute a failed Resume or Exec left unowned. The release
 // ignores the caller's cancellation, so a turn the caller abandoned is still cleaned up, and runs
@@ -105,7 +144,7 @@ func (g *computeGuard) settle(ctx context.Context, errp *error) {
 	if err == nil || !g.armed {
 		return
 	}
-	left := &ComputeLeftRunningError{Instance: g.inc.ID, ComputeInstance: g.inc.ComputeInstance, Cause: err}
+	left := &ComputeLeftRunningError{Instance: g.inc.ID, ComputeInstance: g.inc.ComputeInstance, Cause: err, reported: true}
 	// Store.Read takes no context, so a cancelled caller still gets an answer.
 	recs, rerr := g.log.Read(1)
 	if rerr != nil {
@@ -148,9 +187,8 @@ func (g *computeGuard) settle(ctx context.Context, errp *error) {
 		// the operation. A takeover by a caller's own stale cursor moves nothing and is not this.
 		left.Cleanup = fmt.Errorf("release skipped: the journal moved past seq %d during the operation", g.headBefore)
 	case errors.Is(err, ErrCheckpointing):
-		// Including a checkpoint that superseded this turn (errSuperseded): a stateful Fork may
-		// still be snapshotting the compute, or may fail before it suspends it, and only the
-		// Fork's SUSPEND record would show which.
+		// A checkpoint may still be snapshotting the compute, or may fail before it suspends it, and
+		// only its SUSPEND record would show which.
 		left.Cleanup = errors.New("release skipped: a checkpoint of the session may hold it")
 	case errors.Is(err, eventlog.ErrFenced):
 		left.Cleanup = errors.New("release skipped: a newer writer fenced this operation")

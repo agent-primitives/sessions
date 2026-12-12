@@ -157,6 +157,7 @@ func (s *liveSink) completeApproval(ctx context.Context, state *ApprovalState) (
 		if err != nil {
 			// The call no longer matches what was approved. Refuse before dialing and write no
 			// receipt: this is evidence failure, not an executor outcome.
+			err = s.c.markJournalVerificationFailure(err)
 			s.guard.stop = err
 			return api.ToolResult{}, err
 		}

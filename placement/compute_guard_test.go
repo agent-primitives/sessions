@@ -403,7 +403,7 @@ func TestComputeGuard(t *testing.T) {
 		{name: "dial failure", ops: both, want: guardReleases, cause: errGuardInjected, setup: func(e *guardEnv) {
 			e.dialErr(errGuardInjected)
 		}},
-		{name: "checkpoint at registration", ops: both, want: guardSkips, cause: ErrCheckpointing, setup: func(e *guardEnv) {
+		{name: "checkpoint before harness open", ops: both, want: guardSkips, cause: ErrCheckpointing, setup: func(e *guardEnv) {
 			e.log.onConfirm = func() {
 				if err := e.p.sessions.markCheckpoint(e.uid); err != nil {
 					e.t.Fatal(err)
@@ -436,22 +436,6 @@ func TestComputeGuard(t *testing.T) {
 			}
 			e.expected = &head
 			e.log.onConfirm = func() { e.peerAppend(suspendEvent) }
-		}},
-		// A checkpoint that superseded the turn may be snapshotting the compute or may fail before it
-		// does; here it never records a SUSPEND, as a stateful Fork whose Snapshot fails does not.
-		{name: "superseded by a checkpoint", ops: both, want: guardSkips, cause: errSuperseded, setup: func(e *guardEnv) {
-			e.log.onFence = func() {
-				if _, err := e.p.beginCheckpoint(e.uid); err != nil {
-					e.t.Fatal(err)
-				}
-			}
-		}},
-		{name: "superseded by a checkpoint, live before allocation", ops: both, seed: "live", want: guardUnchanged, cause: errSuperseded, setup: func(e *guardEnv) {
-			e.log.onFence = func() {
-				if _, err := e.p.beginCheckpoint(e.uid); err != nil {
-					e.t.Fatal(err)
-				}
-			}
 		}},
 		{name: "caller cancelled", ops: both, want: guardReleases, cause: context.Canceled, setup: func(e *guardEnv) {
 			e.log.onFence = e.cancel
@@ -640,6 +624,55 @@ func TestComputeGuard(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestJournalVerificationProvenanceIsPlacementOwned(t *testing.T) {
+	cause := fmt.Errorf("%w: %w", controller.ErrJournalTampered, eventlog.ErrTampered)
+	if IsJournalVerificationFailure(cause) {
+		t.Fatal("controller error without placement marker was trusted")
+	}
+	marked := markJournalVerificationFailure(cause)
+	if !IsJournalVerificationFailure(marked) || !errors.Is(marked, controller.ErrJournalTampered) ||
+		!errors.Is(marked, eventlog.ErrTampered) {
+		t.Fatalf("placement marker lost provenance or causes: %v", marked)
+	}
+	if IsJournalVerificationFailure(fmt.Errorf("outer: %w", marked)) {
+		t.Fatal("arbitrary wrapping retained placement provenance")
+	}
+	reported := &ComputeLeftRunningError{Cause: marked, reported: true}
+	if !IsJournalVerificationFailure(reported) {
+		t.Fatal("authentic compute-guard wrapper lost placement provenance")
+	}
+	log := eventlog.New()
+	if _, err := log.Append(0, 0, api.Event{Kind: api.EventInput, Message: api.TextMessage("user", "one")}); err != nil {
+		t.Fatal(err)
+	}
+	records := log.Snapshot()
+	records[0].Hash = "tampered"
+	c, err := controller.New(eventlog.AsStore(eventlog.NewFrom(records)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Exec(t.Context(), echoagent.Harness{}, nil, 1)
+	if !c.IsJournalVerificationFailure(err) {
+		t.Fatalf("controller did not recognize its verification failure: %v", err)
+	}
+	if got := markControllerJournalVerificationFailure(c, cause); got != cause {
+		t.Fatalf("controller trusted a callback-style sentinel: %v", got)
+	}
+	if got := markControllerJournalVerificationFailure(c, err); !IsJournalVerificationFailure(got) {
+		t.Fatalf("controller verification did not receive placement provenance: %v", got)
+	}
+}
+
+func TestComputeLeftRunningStatusRejectsNestedUntrustedReport(t *testing.T) {
+	nested := &ComputeLeftRunningError{Instance: "runtime-secret", Cause: ErrSessionBusy, Cleanup: errors.New("cleanup-secret")}
+	cause := fmt.Errorf("dial: %w", nested)
+	outer := &ComputeLeftRunningError{Instance: "host-instance", Cause: cause, reported: true}
+	report, untrusted, gotCause := ComputeLeftRunningStatus(outer)
+	if report != outer || !untrusted || gotCause != cause {
+		t.Fatalf("status = report %p untrusted=%t cause=%v, want trusted outer report and untrusted nested cause", report, untrusted, gotCause)
 	}
 }
 

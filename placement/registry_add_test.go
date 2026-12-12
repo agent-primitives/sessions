@@ -38,13 +38,13 @@ func TestSuspendRefusesAStreamOpenedByAnAddedPlacer(t *testing.T) {
 }
 
 // A Placer added to a running host shares the checkpoint state: a stateful fork through the
-// static harness ends a parent turn running through the added one, and the reverse.
-func TestForkEndsAParentStreamOpenedByAnAddedPlacer(t *testing.T) {
-	testCheckpointEndsOpenStream(t, forkCheckpoint, addedPair)
+// static harness refuses a parent turn running through the added one, and the reverse.
+func TestForkRefusesAParentStreamOpenedByAnAddedPlacer(t *testing.T) {
+	testForkRefusesOpenStream(t, addedPair)
 }
 
-func TestForkThroughAnAddedPlacerEndsAStaticPlacersStream(t *testing.T) {
-	testCheckpointEndsOpenStream(t, forkCheckpoint, addedPairReversed)
+func TestForkThroughAnAddedPlacerRefusesAStaticPlacersStream(t *testing.T) {
+	testForkRefusesOpenStream(t, addedPairReversed)
 }
 
 func TestForkRefusesAParentTurnOnAnAddedPlacer(t *testing.T) {
@@ -89,7 +89,7 @@ func TestRegistryAddAcceptsAPlacerAlreadyInTheRegistry(t *testing.T) {
 	}
 }
 
-// Add, like NewRegistry, must not replace the guard or session set under a Suspend or a stateful
+// Add, like NewRegistry, must not replace the guard or checkpoint set under a Suspend or a stateful
 // fork's checkpoint in progress, and accepts the Placer once it has ended.
 func TestRegistryAddRejectsAPlacerWithACheckpointInProgress(t *testing.T) {
 	for _, tc := range []struct {

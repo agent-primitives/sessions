@@ -24,6 +24,26 @@ var ErrUnknownHarness = errors.New("placement: unknown harness")
 // registration-load failure: the name remains reserved and visible to operators.
 var ErrHarnessUnservable = errors.New("placement: registered harness is unservable on this host")
 
+type harnessUnservableError struct {
+	harness string
+	cause   error
+}
+
+func (e *harnessUnservableError) Error() string {
+	return fmt.Sprintf("%v: harness %q: %v", ErrHarnessUnservable, e.harness, e.cause)
+}
+func (e *harnessUnservableError) Unwrap() []error {
+	return []error{ErrHarnessUnservable, e.cause}
+}
+
+// IsHarnessUnservableRouteError reports the private wrapper Registry.For returns for an unservable
+// route. It deliberately does not search nested causes, so a backend cannot forge route provenance
+// by wrapping ErrHarnessUnservable in a Describe failure.
+func IsHarnessUnservableRouteError(err error) bool {
+	_, ok := err.(*harnessUnservableError)
+	return ok
+}
+
 // ErrRecordedHarnessNotServed refuses recovery when the pending invocation names a registry entry
 // this host no longer serves. Unlike a caller's unknown name, it is a recovery precondition.
 var ErrRecordedHarnessNotServed = errors.New("placement: recorded harness is not served")
@@ -78,21 +98,20 @@ func WithReservedNames(names ...string) RegistryOption {
 // caller does not specify one, and must itself be registered: a default that resolves to nothing
 // would turn every unqualified request into an error at call time rather than at startup.
 //
-// The placers are switched to the Registry's shared session guard and its shared set of
-// per-session connections and checkpoint marks; Add does the same for a Placer added later.
+// The placers are switched to the Registry's shared session guard and its shared set of per-session
+// checkpoint marks; Add does the same for a Placer added later.
 // session.Service routes a turn by ExecRequest.harness but a Suspend or Fork by the session's
 // recorded harness, so the two can land on different Placers; sharing them is what lets Suspend
-// refuse a turn (ErrSessionBusy), and a stateful fork end and refuse one, whichever Placer runs it.
+// refuse a turn and a stateful fork refuse a journaled incomplete turn, whichever Placer runs it.
 // Separate Registries do not fence each other.
 //
 // NewRegistry rejects a Placer that already belongs to a registry, and one with an operation in
-// progress: an Exec, Suspend or Resume holding the session guard, an open harness connection, or a
-// checkpoint mark. Replacing its guard and set would orphan them, so a later Suspend would not be
-// refused by that operation and a later checkpoint would neither end nor refuse its turn. A Placer
-// that has run operations and is now idle holds nothing and is accepted. The check cannot see an
-// operation that starts while NewRegistry runs, and the guard and set are replaced without
-// synchronization, so NewRegistry must not run concurrently with any method of the placers it is
-// given: build the registry before serving.
+// progress: an Exec, Suspend or Resume holding the session guard, or a checkpoint mark. Replacing
+// its guard and set would orphan them, so a later Suspend would not be refused by that operation and
+// a later checkpoint would neither end nor refuse its turn. A Placer that has run operations and is
+// now idle holds nothing and is accepted. The check cannot see an operation that starts while
+// NewRegistry runs, and the guard and set are replaced without synchronization, so NewRegistry must
+// not run concurrently with any method of the placers it is given: build the registry before serving.
 func NewRegistry(defaultHarness string, placers map[string]*Placer, opts ...RegistryOption) (*Registry, error) {
 	if len(placers) == 0 {
 		return nil, errors.New("placement: registry needs at least one harness")
@@ -150,14 +169,13 @@ func NewRegistry(defaultHarness string, placers map[string]*Placer, opts ...Regi
 // static or not: the caller decides whether a repeat registration is the same harness before it
 // builds a Placer, and an existing entry is never replaced.
 //
-// On success p shares the Registry's session guard and its per-session connections and checkpoint
-// marks, exactly as the Placers given to NewRegistry do: an operation on a session through p and
-// one through any other Placer in this Registry refuse to overlap with ErrSessionBusy, and a
-// stateful fork through either ends and refuses a turn through the other. Add refuses a p that
-// belongs to another Registry or has an operation in progress, as NewRegistry does; the check
-// cannot see an operation that starts while Add runs, so p must not be in use until Add returns.
-// Adding a Placer already in this Registry under another name shares nothing new. A refused p is
-// left untouched.
+// On success p shares the Registry's session guard and its per-session checkpoint marks, exactly as
+// the Placers given to NewRegistry do: an operation on a session through p and one through any other
+// Placer in this Registry refuse to overlap with ErrSessionBusy, and a stateful fork through either
+// refuses a turn through the other without ending it. Add refuses a p that belongs to another
+// Registry or has an operation in progress, as NewRegistry does; the check cannot see an operation
+// that starts while Add runs, so p must not be in use until Add returns. Adding a Placer already in
+// this Registry under another name shares nothing new. A refused p is left untouched.
 func (r *Registry) Add(name string, p *Placer) error {
 	if name == "" || p == nil {
 		return errors.New("placement: Add needs a name and a placer")
@@ -292,7 +310,7 @@ func (r *Registry) For(harness string) (*Placer, error) {
 	cause, unavailable := r.unavailable[harness]
 	r.mu.RUnlock()
 	if unavailable {
-		return nil, fmt.Errorf("%w: harness %q: %w", ErrHarnessUnservable, harness, cause)
+		return nil, &harnessUnservableError{harness: harness, cause: cause}
 	}
 	if !ok {
 		return nil, fmt.Errorf("%w %q (registered: %v)", ErrUnknownHarness, harness, r.Names())
@@ -467,9 +485,9 @@ func (r *Registry) Approve(ctx context.Context, log eventlog.Store, sessionUID s
 	return controller.Approve(log, decision)
 }
 
-// Suspend routes an owned unreceipted approval to its recorded harness, including retries after an
-// automatic snapshot/append failure. Inherited approvals and ordinary sessions retain their
-// stored-default route.
+// Suspend verifies the journal before it trusts approval evidence to route an owned unreceipted
+// approval to its recorded harness, including retries after an automatic snapshot/append failure.
+// Inherited approvals and ordinary sessions retain their stored-default route.
 func (r *Registry) Suspend(ctx context.Context, log eventlog.Store, sessionUID, sessionDefaultName string, opts ...RegistryResumeOption) (api.SnapshotRef, error) {
 	var cfg registryResumeConfig
 	for _, o := range opts {
@@ -483,9 +501,9 @@ func (r *Registry) Suspend(ctx context.Context, log eventlog.Store, sessionUID, 
 	if err := eventlog.CheckWritable(log); err != nil {
 		return api.SnapshotRef{}, err
 	}
-	state, err := controller.InspectApproval(log, 0)
+	state, records, err := controller.InspectVerifiedApproval(log, 0)
 	if err != nil {
-		return api.SnapshotRef{}, err
+		return api.SnapshotRef{}, markJournalVerificationFailure(err)
 	}
 	name := sessionDefaultName
 	recordedName := state != nil && !state.Inherited && state.Receipt == nil && state.Invocation != nil && state.Invocation.Harness != ""
@@ -497,7 +515,7 @@ func (r *Registry) Suspend(ctx context.Context, log eventlog.Store, sessionUID, 
 	}
 	p, err := r.For(name)
 	if err != nil {
-		if recordedName && errors.Is(err, ErrUnknownHarness) {
+		if recordedName && !IsHarnessUnservableRouteError(err) && errors.Is(err, ErrUnknownHarness) {
 			return api.SnapshotRef{}, fmt.Errorf("%w: %w", ErrRecordedHarnessNotServed, err)
 		}
 		return api.SnapshotRef{}, err
@@ -511,7 +529,7 @@ func (r *Registry) Suspend(ctx context.Context, log eventlog.Store, sessionUID, 
 		return api.SnapshotRef{}, err
 	}
 	defer r.sessions.endCheckpoint(sessionUID)
-	return p.suspend(ctx, log, sessionUID, nil)
+	return p.suspend(ctx, log, sessionUID, nil, &suspendJournal{records: records})
 }
 
 // Default is the harness used when a caller names none. session.Service records it on a session

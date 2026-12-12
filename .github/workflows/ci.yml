@@ -227,6 +227,10 @@ jobs:
         if: needs.changes.outputs.decision != 'skip'
         run: hack/substrate-image-test.sh
 
+      - name: patched ko installer self-test
+        if: needs.changes.outputs.decision != 'skip'
+        run: hack/install-ko-test.sh
+
       # The atespace and access-policy provisioning hack/provision-e2e-access.sh and the substrate
       # examples share.
       - name: substrate script helpers self-test

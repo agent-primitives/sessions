@@ -24,6 +24,8 @@ on:
       - hack/release-tags-test.sh
       - hack/claudecode-sbom-check.sh
       - hack/claudecode-sbom-check-test.sh
+      - hack/install-ko.sh
+      - hack/install-ko-test.sh
 
 permissions:
   contents: read
@@ -46,7 +48,7 @@ jobs:
 
       # As in release.yml: goreleaser drives ko for the images and needs only the binary on PATH.
       - name: install ko
-        run: go install github.com/google/ko@latest
+        run: hack/install-ko.sh
 
       - name: goreleaser check
         uses: goreleaser/goreleaser-action@v7

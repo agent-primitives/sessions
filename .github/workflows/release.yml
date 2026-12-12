@@ -71,7 +71,7 @@ jobs:
       # requires, not by its ../.. replacement, so the release pull request sets that requirement to
       # the release tag. This fails the release, before anything is published, when it did not.
       - name: install ko
-        run: hack/install-ko.sh
+        run: go install github.com/google/ko@latest
 
       - name: claudecode-harnessnode SBOM names the release tag
         run: hack/claudecode-sbom-check.sh "${GITHUB_REF_NAME}"
@@ -115,7 +115,7 @@ jobs:
       # bare, collapsed both images onto the one repo (v0.1.2). goreleaser only needs the binary on
       # PATH; docker/login-action below supplies the registry credential.
       - name: install ko
-        run: hack/install-ko.sh
+        run: go install github.com/google/ko@latest
 
       - name: log in to ghcr.io
         uses: docker/login-action@v4

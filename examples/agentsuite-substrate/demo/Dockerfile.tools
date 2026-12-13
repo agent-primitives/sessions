@@ -3,16 +3,28 @@
 # show uses to print files syntax-highlighted (Debian installs it as batcat). It runs with the host's
 # network and Docker socket, so kind, its registry on 127.0.0.1:5001 and the instance metadata
 # endpoint are all the host's.
-FROM golang:1.27.4
+FROM golang:1.27.5
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends python3 zstd jq xz-utils bat \
 	&& ln -s /usr/bin/batcat /usr/local/bin/bat \
 	&& rm -rf /var/lib/apt/lists/*
 COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker:28-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
-# The versions substrate's hack/tools pin at the commit the adapter's go.mod uses.
+# The versions substrate's hack/tools pin at the commit the adapter's go.mod uses. No released ko
+# contains the December 2026 x/net fix yet, so build an immutable upstream revision with that one
+# dependency overlaid, as hack/install-ko.sh does for CI and release jobs.
 RUN GOBIN=/usr/local/bin go install sigs.k8s.io/kind@v0.33.0 \
-	&& GOBIN=/usr/local/bin go install github.com/google/ko@v0.19.1 \
+	&& KO_VERSION=v0.19.2-0.20261202214604-c207c9c16be4 \
+	&& go mod download "github.com/google/ko@${KO_VERSION}" \
+	&& cp -R "$(go env GOMODCACHE)/github.com/google/ko@${KO_VERSION}/." /tmp/ko \
+	&& chmod -R u+w /tmp/ko \
+	&& cd /tmp/ko \
+	&& go mod edit -require=golang.org/x/net@v0.64.0 \
+	&& go mod download \
+	&& GOBIN=/usr/local/bin go install -mod=mod . \
+	&& go version -m /usr/local/bin/ko | grep 'go1.27.5' \
+	&& go version -m /usr/local/bin/ko | grep 'golang.org/x/net.*v0.64.0' \
+	&& rm -rf /tmp/ko \
 	&& rm -rf /root/go /root/.cache
 # The client at the kind node image's Kubernetes version, checked against its published sha256.
 ARG KUBECTL_VERSION=v1.37.0

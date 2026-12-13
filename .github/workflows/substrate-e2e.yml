@@ -229,10 +229,6 @@ jobs:
           # the root go.sum only and would restore over the same paths.
           cache: false
 
-      - name: Setup ko
-        if: needs.changes.outputs.decision != 'skip'
-        uses: ko-build/setup-ko@v0.10
-
       - name: Clone agent-substrate
         # The release whose images are installed (`version`: SUBSTRATE_VERSION, or the canary's
         # newer tag) and the commit its tag names (`commit`), for the manifests and tools. The
@@ -284,6 +280,10 @@ jobs:
         with:
           path: _substrate/bin/microvm-assets
           key: microvm-assets-${{ hashFiles('_substrate/manifests/ate-install/sandboxconfig-microvm.yaml.tmpl') }}
+
+      - name: Install ko
+        if: needs.changes.outputs.decision != 'skip'
+        run: hack/install-ko.sh
 
       - name: Enable KVM
         # Grant /dev/kvm via the udev rule substrate's CI uses: both tiers run on micro-VMs (kata +
@@ -480,8 +480,8 @@ jobs:
             go.sum
             integrations/substrate/go.sum
 
-      - name: Setup ko
-        uses: ko-build/setup-ko@v0.10
+      - name: Install ko
+        run: hack/install-ko.sh
 
       - name: Offline example regressions
         working-directory: examples/substrate-kind

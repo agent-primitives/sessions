@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-bin="$(mktemp -d)"
+bin="$(mktemp -d "${TMPDIR:-/tmp}/sessions-ko-test.XXXXXX")"
 trap 'rm -rf "${bin}"' EXIT
 
 worktree_state() {

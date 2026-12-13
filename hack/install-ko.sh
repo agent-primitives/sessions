@@ -8,7 +8,7 @@ readonly X_NET_VERSION=v0.64.0
 readonly GOTOOLCHAIN=go1.27.5
 export GOTOOLCHAIN
 
-work="$(mktemp -d)"
+work="$(mktemp -d "${TMPDIR:-/tmp}/sessions-ko.XXXXXX")"
 trap 'rm -rf "${work}"' EXIT
 
 module="$(go env GOMODCACHE)/github.com/google/ko@${KO_VERSION}"

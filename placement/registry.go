@@ -501,7 +501,7 @@ func (r *Registry) Suspend(ctx context.Context, log eventlog.Store, sessionUID, 
 	if err := eventlog.CheckWritable(log); err != nil {
 		return api.SnapshotRef{}, err
 	}
-	state, records, err := controller.InspectVerifiedApproval(log, 0)
+	state, records, err := controller.InspectVerifiedApproval(log)
 	if err != nil {
 		return api.SnapshotRef{}, markJournalVerificationFailure(err)
 	}

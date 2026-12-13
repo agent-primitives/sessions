@@ -85,8 +85,11 @@ func ComputeLeftRunningStatus(err error) (report *ComputeLeftRunningError, untru
 }
 
 func containsComputeLeftRunning(err error, depth int) bool {
-	if err == nil || depth >= 64 {
+	if err == nil {
 		return false
+	}
+	if depth >= 64 {
+		return true
 	}
 	if _, ok := err.(*ComputeLeftRunningError); ok {
 		return true

@@ -668,11 +668,16 @@ func TestJournalVerificationProvenanceIsPlacementOwned(t *testing.T) {
 
 func TestComputeLeftRunningStatusRejectsNestedUntrustedReport(t *testing.T) {
 	nested := &ComputeLeftRunningError{Instance: "runtime-secret", Cause: ErrSessionBusy, Cleanup: errors.New("cleanup-secret")}
-	cause := fmt.Errorf("dial: %w", nested)
-	outer := &ComputeLeftRunningError{Instance: "host-instance", Cause: cause, reported: true}
-	report, untrusted, gotCause := ComputeLeftRunningStatus(outer)
-	if report != outer || !untrusted || gotCause != cause {
-		t.Fatalf("status = report %p untrusted=%t cause=%v, want trusted outer report and untrusted nested cause", report, untrusted, gotCause)
+	for _, wrappers := range []int{1, 64} {
+		cause := error(nested)
+		for range wrappers {
+			cause = fmt.Errorf("dial: %w", cause)
+		}
+		outer := &ComputeLeftRunningError{Instance: "host-instance", Cause: cause, reported: true}
+		report, untrusted, gotCause := ComputeLeftRunningStatus(outer)
+		if report != outer || !untrusted || gotCause != cause {
+			t.Fatalf("%d wrappers: status = report %p untrusted=%t cause=%v, want trusted outer report and untrusted nested cause", wrappers, report, untrusted, gotCause)
+		}
 	}
 }
 

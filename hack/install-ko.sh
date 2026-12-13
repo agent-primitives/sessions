@@ -28,5 +28,5 @@ if [[ -z "${bin}" ]]; then
 	bin="$(go env GOPATH)/bin"
 fi
 metadata="$(go version -m "${bin}/ko")"
-grep -q "go1.27.5" <<<"${metadata}"
+test "${metadata%%$'\n'*}" = "${bin}/ko: ${GOTOOLCHAIN}"
 grep -q $'\tdep\tgolang.org/x/net\tv0.64.0\t' <<<"${metadata}"

@@ -31,7 +31,7 @@ if [[ -z "${bin}" ]]; then
 	bin="$(go env GOPATH)/bin"
 fi
 metadata="$(go version -m "${bin}/goreleaser")"
-grep -q "go1.27.5" <<<"${metadata}"
+test "${metadata%%$'\n'*}" = "${bin}/goreleaser: ${GOTOOLCHAIN}"
 grep -q $'\tdep\tgithub.com/google/ko\t'"${KO_VERSION}"$'\t' <<<"${metadata}"
 grep -q $'\tdep\tgolang.org/x/net\t'"${X_NET_VERSION}"$'\t' <<<"${metadata}"
 version="$("${bin}/goreleaser" --version)"

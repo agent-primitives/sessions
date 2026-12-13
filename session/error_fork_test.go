@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/agent-primitives/sessions/api"
@@ -138,55 +139,60 @@ func TestForkKeepsPrimaryFailureWhenDeadlineLapsesInTeardown(t *testing.T) {
 		{name: "deadline lapses during the child's resume", lapseInResume: true, code: codes.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
-			defer cancel()
-			ctl := &actorControl{status: map[string]substrate.ActorStatus{}, snapshots: map[string]string{}}
-			var liveAtFailure bool
-			ctl.resumeErr = func(string) error {
-				if tc.lapseInResume {
-					<-ctx.Done()
-					// A gRPC ControlClient reports the caller's deadline as a status, not context.DeadlineExceeded.
-					return status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+			// The deadline is synctest fake time: it advances only once every goroutine in the bubble is
+			// durably blocked, here on ctx.Done() in the child's resume or teardown, never while the
+			// fork is still running, however slow the machine.
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+				defer cancel()
+				ctl := &actorControl{status: map[string]substrate.ActorStatus{}, snapshots: map[string]string{}}
+				var liveAtFailure bool
+				ctl.resumeErr = func(string) error {
+					if tc.lapseInResume {
+						<-ctx.Done()
+						// A gRPC ControlClient reports the caller's deadline as a status, not context.DeadlineExceeded.
+						return status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+					}
+					liveAtFailure = ctx.Err() == nil
+					return primary
 				}
-				liveAtFailure = ctx.Err() == nil
-				return primary
-			}
-			// The child's teardown suspends it first, and outlasts the caller's deadline.
-			ctl.onSuspend = func(string) { <-ctx.Done() }
-			desc, err := echoagent.Harness{}.Describe(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			desc.Capabilities.Resumability = api.ResumabilityStatelessReplay
-			backend := substrate.New(ctl, "space", substrate.ObjectRef{Atespace: "space", Name: "echo"}, desc)
-			store := openStore(t, ":memory:")
-			if err := store.PutSession(sqlitelog.SessionMeta{UID: "parent", Harness: "echo"}); err != nil {
-				t.Fatal(err)
-			}
+				// The child's teardown suspends it first, and outlasts the caller's deadline.
+				ctl.onSuspend = func(string) { <-ctx.Done() }
+				desc, err := echoagent.Harness{}.Describe(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				desc.Capabilities.Resumability = api.ResumabilityStatelessReplay
+				backend := substrate.New(ctl, "space", substrate.ObjectRef{Atespace: "space", Name: "echo"}, desc)
+				store := openStore(t, ":memory:")
+				if err := store.PutSession(sqlitelog.SessionMeta{UID: "parent", Harness: "echo"}); err != nil {
+					t.Fatal(err)
+				}
 
-			_, err = session.NewService(store, echoRegistry(t, backend)).Fork(ctx, &v1.ForkRequest{Session: "parent", Count: 1})
-			if !tc.lapseInResume && !liveAtFailure {
-				t.Fatal("the child's resume ran after the caller's deadline; the test needs a longer one")
-			}
-			if ctx.Err() == nil {
-				t.Fatal("the caller's deadline did not lapse during the fork")
-			}
-			if status.Code(err) != tc.code || errors.Is(err, primary) != tc.retainsPrimary {
-				t.Fatalf("fork=%v, want %s (retaining the primary failure: %v)", err, tc.code, tc.retainsPrimary)
-			}
-			details := status.Convert(err).Details()
-			if tc.reason == "" {
-				if len(details) != 0 {
-					t.Fatalf("caller failure got a reason: %v", details)
+				_, err = session.NewService(store, echoRegistry(t, backend)).Fork(ctx, &v1.ForkRequest{Session: "parent", Count: 1})
+				if !tc.lapseInResume && !liveAtFailure {
+					t.Fatal("the caller's deadline lapsed before the child's resume: something on the fork path waited on fake time")
 				}
-				return
-			}
-			if len(details) != 1 {
-				t.Fatalf("lost primary reason: %v", details)
-			}
-			if info, ok := details[0].(*errdetails.ErrorInfo); !ok || info.Domain != "agentsessions" || info.Reason != tc.reason {
-				t.Fatalf("details=%v, want agentsessions/%s", details, tc.reason)
-			}
+				if ctx.Err() == nil {
+					t.Fatal("the caller's deadline did not lapse during the fork")
+				}
+				if status.Code(err) != tc.code || errors.Is(err, primary) != tc.retainsPrimary {
+					t.Fatalf("fork=%v, want %s (retaining the primary failure: %v)", err, tc.code, tc.retainsPrimary)
+				}
+				details := status.Convert(err).Details()
+				if tc.reason == "" {
+					if len(details) != 0 {
+						t.Fatalf("caller failure got a reason: %v", details)
+					}
+					return
+				}
+				if len(details) != 1 {
+					t.Fatalf("lost primary reason: %v", details)
+				}
+				if info, ok := details[0].(*errdetails.ErrorInfo); !ok || info.Domain != "agentsessions" || info.Reason != tc.reason {
+					t.Fatalf("details=%v, want agentsessions/%s", details, tc.reason)
+				}
+			})
 		})
 	}
 }

@@ -576,11 +576,13 @@ reads the catalog that registration writes; the reference daemon does.
 - `CHAIN-12`: A host MUST verify a session's records per `CHAIN-9` and `CHAIN-10` before
   reconstruction (§8.5) serves them, recovery (§8.6) re-drives them, `Exec` (§11.4) appends a new
   execution after them, an approval-request repair (`APR-13`) appends to them, or `Fork` (§11.7)
-  copies them into a child. On a mismatch it MUST refuse before the harness runs, before any model
-  or tool call, and before the operation appends anything (for `Fork`, also before the parent is
-  checkpointed and before any child is provisioned, fenced or written: copying re-hashes the prefix,
-  so an unchecked copy would turn a changed record into a child chain that verifies); the session
-  service reports `DATA_LOSS`. Recovery refuses even when its no-op case (`EXE-20`) would apply.
+  copies them into a child, or `Sessions.Suspend` uses them to choose a route or take a memory
+  snapshot. On a mismatch it MUST refuse before the harness runs, before any model or tool call, and
+  before the operation appends anything (for `Suspend`, also before routing or snapshotting; for
+  `Fork`, also before the parent is checkpointed and before any child is provisioned, fenced or
+  written: copying re-hashes the prefix, so an unchecked copy would turn a changed record into a
+  child chain that verifies); the session service reports `DATA_LOSS`. Recovery refuses even when
+  its no-op case (`EXE-20`) would apply.
 - The reference controller (`controller.ErrJournalTampered`, wrapping `eventlog.ErrTampered`, which
   is `sqlitelog.ErrTampered`) verifies the whole journal on its first read and afterwards only the
   records appended since, after checking that the last verified record still has the same seq and
@@ -594,9 +596,11 @@ reads the catalog that registration writes; the reference daemon does.
   recorded-harness routing, admission, `Restore` and the fence mint. A tampered record that makes
   one of those steps fail is reported with that step's error, not `DATA_LOSS`. `Fork` checks the
   copied records `1..at_seq` before admission, the memory-tier parent snapshot and `SUSPEND`
-  (`OPS-25`) and any per-child `Runtime.Fork` (`OPS-24`), and the controller checks them again
-  before each child is fenced. `Approve` and the `Replay` RPC (§6.6) do not verify; `Replay` returns
-  the stored hashes so the caller can. `GetSession` and the session frame `Exec` sends before the
+  (`OPS-25`) and any per-child `Runtime.Fork` (`OPS-24`), and placement checks them before a
+  `Suspend` trusts approval evidence for routing or takes a memory-tier snapshot; the controller
+  checks the fork prefix again before each child is fenced. `Approve` and the `Replay` RPC (§6.6) do
+  not verify; `Replay` returns the stored hashes so the caller can. `GetSession` and the session
+  frame `Exec` sends before the
   turn report the stored session row, including `pending_approval`, not journal records, and are not
   gated.
 - The chain is unkeyed. `CHAIN-12` catches storage corruption and edits that do not recompute the
@@ -1333,11 +1337,21 @@ records only.
   only for a `Resume` with `expected_last_seq` set (`OPS-29`); otherwise it can append
   `APPROVAL_REQUEST` under a new fence during a checkpoint. TODO(spike): Should the call-only
   approval repair refuse with `ABORTED` during a checkpoint?
-- `OPS-3`: A `REQUIRES_MEMORY_SNAPSHOT` fork MUST end any in-flight execution on the parent; that
-  execution fails with `ABORTED`.
-- `CreateSession`, `GetSession`, `ListSessions`, and `Replay` take no guard. `Fork` (either tier)
-  does not take the `OPS-1` session guard, only the deletion exclusion (`OPS-30`). A
-  `REQUIRES_MEMORY_SNAPSHOT` fork holds the checkpoint mark instead (`OPS-2`).
+- `OPS-3`: A `REQUIRES_MEMORY_SNAPSHOT` fork MUST refuse a locally active parent execution with
+  `ABORTED`, without ending its harness stream, fencing it, snapshotting or writing. A trailing
+  execution that is not complete (`EXE-6`; `EXE-29` for the legacy execution) and is not locally
+  active MUST be `FAILED_PRECONDITION` (`CHECKPOINT_INCOMPLETE_TURN`) before those effects. This
+  includes a turn still running through another writer that shares the journal; once the execution
+  becomes complete, a retry passes this completeness check. Its RAM may contain a mutation not
+  represented by the journal, and recovery could apply it again. The approval park in `APR-3` is an
+  intentional exception while it remains undecided, as are an inherited unresolved gate that
+  recovery refuses and a partial input prefix that never reached `Harness.Run`. A decided
+  unreceipted gate is refused: a prior recovery may have changed RAM before failing without a receipt.
+- `CreateSession`, `GetSession`, `ListSessions`, and `Replay` take no guard. Every Fork takes only
+  the deletion exclusion (`OPS-30`) for its full operation. A `REQUIRES_MEMORY_SNAPSHOT` fork also
+  takes the `OPS-1` session guard transiently through validation and checkpoint-mark installation,
+  then releases it while retaining the checkpoint mark (`OPS-2`) through the fan-out. Thus an active
+  or pre-journal local turn is refused, while a later operation sees checkpoint-in-progress.
 
 ### 11.2 Create, Get, List
 
@@ -1423,15 +1437,27 @@ records only.
 
 ### 11.5 Suspend
 
-- `OPS-17`: `Suspend` MUST call the runtime's `Snapshot(EXTERNAL)`, then mint a fence and append
-  `LIFECYCLE_SUSPEND` carrying the returned `SnapshotRef` at the current head. It takes no
-  caller cursor. `compute_state` becomes `COMPUTE_COLD`.
+- `OPS-17`: `Suspend` MUST call the runtime's `Snapshot(EXTERNAL)`, then append
+  `LIFECYCLE_SUSPEND` carrying the returned `SnapshotRef`. It takes no caller cursor. For a memory
+  checkpoint the host validates the journal and confirms its head is unchanged before Snapshot,
+  mints a fresh publication fence after Snapshot, and appends with a compare-and-swap on that exact
+  head. A peer that writes nothing while the capture runs cannot invalidate it with an unused fence.
+  A peer append after capture can move the head and fail the post-capture check or append CAS; a
+  newer fence minted after the publication fence can also fence out `SUSPEND`. In either case the
+  capture remains unrecorded and MUST be quarantined under `RT-4i`. A peer append never widens the
+  accepted checkpoint boundary.
+  `compute_state` becomes `COMPUTE_COLD` after a successful append.
+- Before a `REQUIRES_MEMORY_SNAPSHOT` Suspend, the host applies the incomplete-turn check in
+  `OPS-3`. A refusal takes no snapshot and appends no lifecycle record. A `STATELESS_REPLAY`
+  Suspend remains allowed because recovery reconstructs the required harness state from the journal,
+  regardless of whether the runtime retained process memory in its checkpoint.
 - `OPS-18`: `Suspend` routes to the stored harness, except that an owned unreceipted approval routes
   to its recorded harness (`OPS-8`).
-- The reference host accepts `Suspend` on a session that is already cold or has never run, and
-  appends another `SUSPEND`. `Resume` without a prior `Suspend` is also accepted. The host does not
-  check either case itself; whether the call succeeds is up to the backend (`RT-4b`, `RT-4c`). With
-  `runtime/local` and `runtime/remote` both succeed. With `runtime/substrate`, both fail when no
+- Except for an `OPS-3` incomplete-turn refusal, the reference host accepts `Suspend` on a session
+  that is already cold or has never run, and appends another `SUSPEND`. `Resume` without a prior
+  `Suspend` is also accepted. The host does not check either case itself; whether the call succeeds
+  is up to the backend (`RT-4b`, `RT-4c`). `runtime/local` and `runtime/remote` both succeed. With
+  `runtime/substrate`, both fail when no
   actor exists for the session uid, for example a fresh session before any `Create` reached
   `CreateActor` (a fork child gets its actor from `Fork`): `SuspendActor` and `ResumeActor` return
   `NOT_FOUND` and no marker is appended. For a `REQUIRES_MEMORY_SNAPSHOT` harness the backend
@@ -1492,11 +1518,12 @@ records only.
   under a new child fence, and appends `LIFECYCLE_FORK`. The child's `compute_state` is
   `COMPUTE_COLD`.
 - `OPS-25`: `REQUIRES_MEMORY_SNAPSHOT` fork: `at_seq` other than the head MUST be
-  `FAILED_PRECONDITION` before any side effect. The host then takes the checkpoint mark, fences the
-  parent, ends its open streams, re-checks the head (moved is `ABORTED`), snapshots once, appends
+  `FAILED_PRECONDITION` before any side effect and before operation or checkpoint contention is
+  reported. It applies `OPS-3`, installs the checkpoint mark while still holding transient operation
+  admission, fences the parent, re-checks the head (moved is `ABORTED`), snapshots once, appends
   `SUSPEND` to the parent with compare-and-swap at `at_seq`, and clones every child from that one
-  snapshot. A snapshot without an external handle is `FAILED_PRECONDITION`; the parent's `SUSPEND`
-  remains committed.
+  snapshot. It never ends a local turn or pre-journal harness preparation. A snapshot without an
+  external handle is `FAILED_PRECONDITION`; the parent's `SUSPEND` remains committed.
 - `OPS-26`: Children inherit `project`, `harness`, `model`, `annotations`, and `origin`. `labels`
   come from the request only (never merged). `name` is `child_names[i]` or empty. `identity` is
   unset. `parent_uid` and `fork_seq` record lineage. Children are returned in creation order.
@@ -1562,14 +1589,14 @@ does not erase data or reclaim compute.
 | Missing required field, bad page token, unknown harness name, fork `count > 128`, `child_names` length mismatch, fork `identity` set | `INVALID_ARGUMENT` |
 | Unknown session (Get, Exec, Suspend, Resume, Fork, Approve, Delete) | `NOT_FOUND` |
 | Compare-and-swap conflict, stale fence, session busy (including an overlap with `DeleteSession`, `OPS-30`), checkpoint in progress, snapshot superseded, compute busy with another operation (`api.ErrComputeBusy`) | `ABORTED` |
-| Unplaceable harness, descriptor mismatch, pin violation, memory-tier override (`OPS-7`), retired or unservable harness, static harness name with a registration row, approval state violation, inherited intent, undeclared trailing tool intent (`TOOL-10`), memory fork at a historical `seq`, deleted session (`OPS-34`), memory-tier compute gone or replaced (`api.ErrMemoryStateLost`, `RT-4e`, `RT-4h`), invalid, stale or local-only runtime checkpoint (`api.ErrInvalidCheckpoint`) | `FAILED_PRECONDITION` |
-| A suspended actor's newest checkpoint still uploading to durable storage on `Exec`, `Suspend`, `Resume` or `Fork` (`api.ErrCheckpointPending`); once it completes, `Suspend` again to record it before `Resume` | `UNAVAILABLE` |
+| Unplaceable harness, descriptor mismatch, pin violation, memory-tier override (`OPS-7`), retired or unservable harness, static harness name with a registration row, approval state violation, inherited intent, undeclared trailing tool intent (`TOOL-10`), memory fork at a historical `seq`, memory checkpoint with an incomplete turn (`OPS-3`), deleted session (`OPS-34`), memory-tier compute gone or replaced (`api.ErrMemoryStateLost`, `RT-4e`, `RT-4h`), invalid, stale or local-only runtime checkpoint (`api.ErrInvalidCheckpoint`) | `FAILED_PRECONDITION` |
+| A suspended actor's newest checkpoint still uploading to durable storage on `Exec`, `Suspend`, `Resume` or `Fork` (`api.ErrCheckpointPending`), unless permanent memory loss is already proven (`RT-4i`). For `STATELESS_REPLAY` or VOLUMES-only compute, once the upload completes, `Suspend` again to record it before `Resume`. For `REQUIRES_MEMORY_SNAPSHOT`, waiting alone does not validate an unrecorded capture: it becomes `api.ErrMemoryStateLost` unless the original publisher records the matching `SUSPEND`. | `UNAVAILABLE` |
 | Harness `Describe` (admission `RT-1`, the `RT-3` recheck, or a `Describe` during the turn) could not reach the harness while the caller's context is live: the peer returned `UNAVAILABLE` or `DEADLINE_EXCEEDED`; or, on admission and the recheck, the host's own bound expired; or, during the turn, the error wraps `context.DeadlineExceeded` | `UNAVAILABLE` |
 | Any other `Describe` error on those paths, for example a peer `UNIMPLEMENTED` or `INTERNAL`, or a plain error from an in-process harness (during the turn, even one returned after the host's bound expired) | `INTERNAL` |
 | Any `Describe` error in the stored harness's half of the memory-tier override check (`OPS-7`) while the caller's context is live | `UNAVAILABLE` |
 | Preparing `Harness.Connect` for a new `Exec` fails with `UNAVAILABLE` or `DEADLINE_EXCEEDED` while the caller is live (`EXE-45`) | `UNAVAILABLE` |
 | Caller deadline or cancellation that ends admission, compute allocation/start, any `Describe` above, Connect preparation, a `Suspend` or `Fork` runtime operation, or `DeleteSession`, unless a more specific lifecycle refusal above applies | `DEADLINE_EXCEEDED` or `CANCELLED` |
-| Journal hash chain fails verification on `Exec`, `Resume` (including an `APR-13` park or request repair) or `Fork` (`CHAIN-12`) | `DATA_LOSS` |
+| Journal hash chain fails verification on `Exec`, `Resume` (including an `APR-13` park or request repair), `Suspend`, or `Fork` (`CHAIN-12`) | `DATA_LOSS` |
 | `Cancel` | `UNIMPLEMENTED` |
 | Any other failure | `INTERNAL` |
 
@@ -1586,15 +1613,15 @@ or an unclassified error may supply none.
 | Code | Condition → reason (first matching condition within the code wins) |
 |---|---|
 | `ABORTED` | Append-CAS conflict → `STALE_CURSOR`; local session contention → `SESSION_BUSY`; fork snapshot superseded → `SNAPSHOT_SUPERSEDED`; compute contention → `COMPUTE_BUSY`; checkpoint in progress → `CHECKPOINT_IN_PROGRESS`; superseded writer fence → `FENCED` |
-| `FAILED_PRECONDITION` | Deleted session → `SESSION_DELETED`; lost memory-tier state → `MEMORY_STATE_LOST`; refused checkpoint → `CHECKPOINT_INVALID`; known invalid compute configuration → `COMPUTE_CONFIG_INVALID` |
+| `FAILED_PRECONDITION` | Deleted session → `SESSION_DELETED`; incomplete memory checkpoint boundary → `CHECKPOINT_INCOMPLETE_TURN`; lost memory-tier state → `MEMORY_STATE_LOST`; refused runtime checkpoint → `CHECKPOINT_INVALID`; known invalid compute configuration → `COMPUTE_CONFIG_INVALID` |
 | `UNAVAILABLE` | Checkpoint uploading → `CHECKPOINT_PENDING`; unreachable harness → `HARNESS_UNAVAILABLE`; compute unavailable → `COMPUTE_UNAVAILABLE` |
 | `RESOURCE_EXHAUSTED` | No eligible compute capacity → `COMPUTE_RESOURCE_EXHAUSTED` |
 
 A stale cursor requires reading the head before retrying. Session/compute contention can be
-retried after the current operation finishes; a superseded fence needs a new writer. A checkpoint
-that fenced an in-flight turn reports CHECKPOINT_IN_PROGRESS rather than its incidental fence
-or canceled model call. Deleted sessions and lost memory state retain FAILED_PRECONDITION, not a
-retryable compute outage. Other existing preconditions retain their codes without a reason.
+retried after the current operation finishes; a superseded fence needs a new writer. Contention
+with a checkpoint holder reports CHECKPOINT_IN_PROGRESS; an independently stale writer reports
+FENCED. Deleted sessions and lost memory state retain FAILED_PRECONDITION, not a retryable compute
+outage. Other existing preconditions retain their codes without a reason.
 
 The Go runtime SPI's `ErrComputeUnavailable`, `ErrComputeResourceExhausted` and
 `ErrComputeConfigInvalid` explicitly classify compute-start failures. Existing lifecycle refusals
@@ -1830,7 +1857,9 @@ requirement on a host or on other harnesses.
 - A refusal at the repeated check of a cursor-checked `Resume` leaves its early fence minted, so
   older writers are superseded (`LOG-12`) even though `Resume` refused.
 - `Fork` opens no execution connection and does not repeat admission.
-- `Suspend` applies no admission check.
+- On a backend that advertises `memory_snapshot`, `Suspend` runs admission to determine whether the
+  harness is `REQUIRES_MEMORY_SNAPSHOT` and must apply `OPS-3`; a refusal occurs before a fence,
+  snapshot or lifecycle append. A backend without memory snapshots retains no Suspend admission.
 
 ### 13.3 Runtime SPI
 
@@ -1922,13 +1951,23 @@ The reference host takes it as `placement.Backend` in
   session, as `RT-5` reads it), or none. `Create` gets a reader for it in
   `SessionSpec.RecordedCheckpoint`, `Snapshot` gets it in `Incarnation.RecordedCheckpoint` (from
   `Suspend` and a stateful fork's capture of the parent), and `Restore` gets it as its ref. A
-  backend whose compute can hold a snapshot the journal never recorded MAY refuse, with
-  `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) and before it resumes, attaches to or suspends
-  anything, compute that holds another one; `runtime/substrate` does for a
-  `REQUIRES_MEMORY_SNAPSHOT` harness (§13.4). A backend MAY also refuse that way, from `Create` or
-  `Restore`, compute its resume reports holding another one; that compute is left running and not
-  handed out, and the host records nothing. From a stateful `Fork` it MAY refuse a clone its resume
-  reports holding a capture of its own, since the child records none; that refusal is
+  backend serving a `REQUIRES_MEMORY_SNAPSHOT` harness whose compute can hold a snapshot the journal
+  never recorded MUST refuse, with `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) and before it
+  resumes, attaches to or suspends anything, compute that holds another one;
+  `runtime/substrate` does (§13.4). This obligation does not apply to a `STATELESS_REPLAY`
+  checkpoint, whose required harness state recovery reconstructs from the journal (`EXE-7`). Such a
+  backend MUST repeat this check on compute its `Create` or `Restore` resume reports before handing
+  it out, and refuse compute that then holds another checkpoint; that compute is left running and
+  not handed out, and the host records nothing. A checkpoint identity used for these comparisons
+  MUST identify one immutable capture generation: distinct captures cannot reuse an identity, and a
+  backend that cannot prove exact equality (or no capture when none is recorded) MUST refuse with
+  `api.ErrMemoryStateLost`. A more specific `api.ErrComputeBusy` refusal or proven permanent loss (a
+  replaced or missing instance, or memory not restored) takes precedence. Otherwise, an
+  otherwise-placeable suspended incarnation whose newest capture is still uploading MUST be
+  `api.ErrCheckpointPending` (`UNAVAILABLE`) before attaching, resuming or recapturing. Once the
+  upload settles, exact identity is required; an unrecorded capture is `api.ErrMemoryStateLost`, so
+  waiting does not make it valid. From a stateful `Fork` it MAY refuse a clone its resume reports
+  holding a capture of its own, since the child records none; that refusal is
   `api.ErrComputeBusy` (`ABORTED`), not `api.ErrMemoryStateLost`, since the parent keeps its
   snapshot and a retry clones a new child. A clone the backend cannot show holds none (its client
   does not report it) is refused with `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) instead,
@@ -1971,7 +2010,9 @@ The reference host takes it as `placement.Backend` in
   it (§13.1). The reference host calls only `Snapshot(EXTERNAL)`,
   and every in-repo backend refuses `LOCAL`. The host stores the ref on the `LIFECYCLE_SUSPEND`
   record (`snapshot_local`, `snapshot_external_uri`, `snapshot_memory`, `snapshot_sealed`); there
-  is no side table.
+  is no side table. For a `REQUIRES_MEMORY_SNAPSHOT` backend that can retain captures,
+  `external_uri` or another field in the ref MUST be a stable identity for that exact immutable
+  capture generation, so `RT-4i` can distinguish a later unrecorded capture.
 - Cold is the session's `compute_state`, which the host derives from the journal (`OPS-17`), not
   a runtime `Status`. A backend with per-session compute suspends it in `Snapshot`; a backend with
   none releases nothing, and its `Status` can still report `LIVE` (§13.4).
@@ -2019,9 +2060,7 @@ The reference host takes it as `placement.Backend` in
     (`api.ErrMemoryStateLost`), and `LIVE` is the replaced instance. The host returns the error
     unchanged.
   - Another owner may hold it: a record committed during the call, or the call failed on a
-    checkpoint in progress, a newer fence, or a deleted session. A checkpoint that superseded the
-    turn (`OPS-2`) counts as in progress: a stateful fork may still be snapshotting the compute, or
-    may fail before it suspends it. The host releases nothing.
+    checkpoint in progress, a newer fence, or a deleted session. The host releases nothing.
   - The owner is unknown: the host cannot read the journal or verify its chain, the journal ends
     before the head it had when the call began (a lost tail can leave a prefix that verifies and
     reads `LIVE`), the journal reads `LIVE` but does not attribute every turn to one harness, or
@@ -2498,6 +2537,14 @@ The reference implementation protects the integrity of the record, not access to
 - A server built before `ResumeRequest.expected_last_seq` (`OPS-29`) ignores the field, and the
   API has no capability query. A client cannot learn from the API that the check ran; it needs to
   know which server version is deployed.
+- The memory-checkpoint admission and quarantine rules in `OPS-3`, `OPS-17`, and `RT-4i` have no
+  journal feature bit that can stop an already-running older host. Before upgrading either
+  component, drain memory checkpoint traffic, then stop every older Sessions host sharing its
+  journal and compute. Upgrade separately deployed Runtimes before starting enforcing hosts; where
+  the Runtime is linked into the host, replace the stopped binary atomically. A mixed host rollout
+  can let an older host publish an unsafe checkpoint at an incomplete execution. For rollback, drain
+  memory checkpoint traffic and stop the enforcing hosts before starting older ones; do not restore
+  a non-enforcing Runtime while an unrecorded capture may remain.
 - Journal compatibility:
   - `CHAIN-2` and the canonical options in `CHAIN-1` are compatibility surface. Changing them
     invalidates every existing chain and requires a migration and new golden vectors.

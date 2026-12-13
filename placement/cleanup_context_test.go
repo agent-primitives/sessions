@@ -23,7 +23,7 @@ func (l *contextAllocationLog) ConfirmAllocation(context.Context, string, api.In
 }
 
 // Treating every wrapped deadline as caller cancellation would hide independent confirmation
-// failures; treating checkpoint cancellation as caller cancellation would lose the retry path.
+// failures.
 func TestAllocationContextFailureBoundaries(t *testing.T) {
 	p := &Placer{}
 	for _, tc := range []struct {
@@ -33,14 +33,12 @@ func TestAllocationContextFailureBoundaries(t *testing.T) {
 		effectErr   error
 		confirmErr  error
 		interrupted bool
-		superseded  bool
 	}{
 		{name: "caller during start", cancelCause: context.Canceled, effectErr: context.Canceled, interrupted: true},
 		{name: "tracked caller during start", tracked: true, cancelCause: context.Canceled, effectErr: context.Canceled, interrupted: true},
 		{name: "peer deadline", effectErr: context.DeadlineExceeded},
 		{name: "independent confirmation deadline", tracked: true, confirmErr: context.DeadlineExceeded},
 		{name: "caller ended but confirmation failed", tracked: true, cancelCause: context.Canceled, confirmErr: context.DeadlineExceeded},
-		{name: "checkpoint superseded start", cancelCause: errSuperseded, effectErr: context.Canceled, superseded: true},
 		// The runtime's own teardown outlasted the caller after a failure the caller was live for.
 		{name: "caller ended during runtime teardown", cancelCause: context.Canceled, effectErr: callerctx.MarkLive(api.ErrComputeUnavailable)},
 	} {
@@ -57,10 +55,10 @@ func TestAllocationContextFailureBoundaries(t *testing.T) {
 				}
 				return api.Incarnation{ID: "instance"}, tc.effectErr
 			})
-			if errors.Is(err, ErrAdmissionInterrupted) != tc.interrupted || errors.Is(err, ErrCheckpointing) != tc.superseded {
-				t.Fatalf("allocation=%v: interrupted=%v superseded=%v", err, tc.interrupted, tc.superseded)
+			if errors.Is(err, ErrAdmissionInterrupted) != tc.interrupted {
+				t.Fatalf("allocation=%v: interrupted=%v", err, tc.interrupted)
 			}
-			if tc.effectErr != nil && !tc.superseded && !errors.Is(err, tc.effectErr) {
+			if tc.effectErr != nil && !errors.Is(err, tc.effectErr) {
 				t.Fatalf("lost start cause: %v", err)
 			}
 			if tc.confirmErr != nil && !errors.Is(err, tc.confirmErr) {

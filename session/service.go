@@ -584,7 +584,7 @@ func (s *Service) isRegistered(name string) (bool, error) {
 // harnessError distinguishes a known but unservable registration (a host precondition) from an
 // unknown name (a caller mistake). For, not Registry.Has, decides whether it can run.
 func harnessError(err error) error {
-	if errors.Is(err, placement.ErrHarnessUnservable) {
+	if placement.IsHarnessUnservableRouteError(err) {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
 	if errors.Is(err, placement.ErrUnknownHarness) {
@@ -1066,17 +1066,24 @@ func (s *Service) Fork(ctx context.Context, req *v1.ForkRequest) (response *v1.F
 // another caller replaced or captured before its resume), or another stateful fork that is
 // checkpointing the parent is Aborted, so the caller knows a retry is meaningful. parent is the
 // forked session's UID.
-func forkError(parent string, err error) error {
+func forkError(parent string, err error) (mapped error) {
+	original := err
+	report, untrusted, err := placement.ComputeLeftRunningStatus(err)
+	defer func() { mapped = finishOperationError("fork", mapped, original, report, untrusted) }()
 	switch {
 	case errors.Is(err, eventlog.ErrDeleted):
 		return withStatusCause(codes.FailedPrecondition, err)
-	case errors.Is(err, eventlog.ErrTampered):
+	case journalVerificationFailure(err):
 		// The parent's copied prefix failed hash-chain verification (CHAIN-12).
-		return statusError(codes.DataLoss, err, err.Error())
+		return statusErrorReason(codes.DataLoss, err, "fork: journal failed hash-chain verification", "")
+	case errors.Is(err, eventlog.ErrTampered):
+		return fixedInternalStatus(err, "fork: external operation failed")
 	case errors.Is(err, placement.ErrSessionBusy):
 		return statusError(codes.Aborted, err, err.Error())
 	case errors.Is(err, api.ErrInvalidCheckpoint):
 		return checkpointRefusal("fork", parent, err)
+	case errors.Is(err, controller.ErrCheckpointIncompleteTurn), errors.Is(err, controller.ErrInvalidExecutionLog), errors.Is(err, controller.ErrReplayDiverged):
+		return controllerEvidenceStatus("fork", err)
 	case errors.Is(err, placement.ErrUnplaceable), errors.Is(err, placement.ErrDescriptorMismatch), errors.Is(err, api.ErrInvalidHarnessClass),
 		errors.Is(err, api.ErrMemoryStateLost):
 		return statusError(codes.FailedPrecondition, err, err.Error())
@@ -1208,19 +1215,36 @@ func (s *Service) Resume(ctx context.Context, req *v1.ResumeRequest) (session *v
 }
 
 // suspendError maps a Suspend failure on session uid to its public status.
-func suspendError(uid string, err error) error {
+func suspendError(uid string, err error) (mapped error) {
+	original := err
+	report, untrusted, err := placement.ComputeLeftRunningStatus(err)
+	defer func() { mapped = finishOperationError("suspend", mapped, original, report, untrusted) }()
+	// An unservable route wraps a stored factory/load diagnostic. Its host-owned routing category
+	// must win before any sentinel nested in that untrusted cause.
+	if placement.IsHarnessUnservableRouteError(err) {
+		return statusErrorReason(codes.FailedPrecondition, err, "suspend: "+placement.ErrHarnessUnservable.Error()+
+			"; possible host/schema version skew; upgrade this host or restart with a compatible version", "")
+	}
+	if mapped, ok := suspendAdmissionStatus(err); ok {
+		return mapped
+	}
 	switch {
 	case errors.Is(err, eventlog.ErrDeleted):
 		return withStatusCause(codes.FailedPrecondition, err)
+	case journalVerificationFailure(err):
+		return statusErrorReason(codes.DataLoss, err, "suspend: journal failed hash-chain verification", "")
+	case errors.Is(err, eventlog.ErrTampered):
+		return fixedInternalStatus(err, "suspend: external operation failed")
 	case errors.Is(err, placement.ErrSessionBusy), errors.Is(err, placement.ErrCheckpointing), errors.Is(err, eventlog.ErrConflict), errors.Is(err, eventlog.ErrFenced),
 		errors.Is(err, api.ErrComputeBusy):
 		return statusError(codes.Aborted, err, err.Error())
 	case errors.Is(err, api.ErrInvalidCheckpoint):
 		return checkpointRefusal("suspend", uid, err)
+	case errors.Is(err, controller.ErrCheckpointIncompleteTurn), errors.Is(err, controller.ErrInvalidExecutionLog), errors.Is(err, controller.ErrReplayDiverged):
+		return controllerEvidenceStatus("suspend", err)
 	// api.ErrMemoryStateLost: the compute the session's turns ran on is gone or replaced; retrying
 	// cannot help.
-	case errors.Is(err, placement.ErrRecordedHarnessNotServed), errors.Is(err, placement.ErrHarnessUnservable), errors.Is(err, controller.ErrInvalidExecutionLog), errors.Is(err, controller.ErrReplayDiverged),
-		errors.Is(err, api.ErrMemoryStateLost):
+	case errors.Is(err, placement.ErrRecordedHarnessNotServed), errors.Is(err, api.ErrMemoryStateLost):
 		return statusError(codes.FailedPrecondition, err, fmt.Sprintf("suspend: %v", err))
 	case errors.Is(err, placement.ErrUnknownHarness):
 		return harnessError(err)
@@ -1235,15 +1259,23 @@ func suspendError(uid string, err error) error {
 
 // resumeError maps a Resume failure on session uid, including Exec's recovery of an interrupted
 // turn, to its public status.
-func resumeError(uid string, err error) error {
+func resumeError(uid string, err error) (mapped error) {
+	original := err
+	report, untrusted, err := placement.ComputeLeftRunningStatus(err)
+	defer func() { mapped = finishOperationError("resume", mapped, original, report, untrusted) }()
+	if mapped, ok := handoffAdmissionStatus("resume", err); ok {
+		return mapped
+	}
 	switch {
 	case errors.Is(err, api.ErrModelNotAllowed), errors.Is(err, api.ErrInvalidModelPolicy):
 		return withStatusCause(codes.FailedPrecondition, fmt.Errorf("resume: %w", err))
 	case errors.Is(err, eventlog.ErrDeleted):
 		return withStatusCause(codes.FailedPrecondition, err)
-	case errors.Is(err, eventlog.ErrTampered):
+	case journalVerificationFailure(err):
 		// The journal failed hash-chain verification (CHAIN-12); retrying cannot help.
-		return statusError(codes.DataLoss, err, err.Error())
+		return statusErrorReason(codes.DataLoss, err, "resume: journal failed hash-chain verification", "")
+	case errors.Is(err, eventlog.ErrTampered):
+		return fixedInternalStatus(err, "resume: external operation failed")
 	case errors.Is(err, placement.ErrSessionBusy), errors.Is(err, eventlog.ErrConflict), errors.Is(err, eventlog.ErrFenced):
 		return statusError(codes.Aborted, err, err.Error())
 	case errors.Is(err, controller.ErrApprovalBlocked), errors.Is(err, controller.ErrApprovalUnavailable), errors.Is(err, controller.ErrMissingToolExecutor), errors.Is(err, controller.ErrToolPolicyRefused), errors.Is(err, controller.ErrInvalidApprovalCall), errors.Is(err, controller.ErrApprovalReceiptReport):
@@ -1266,8 +1298,8 @@ func resumeError(uid string, err error) error {
 	case errors.Is(err, placement.ErrHarnessUnavailable):
 		return statusError(codes.Unavailable, err, fmt.Sprintf("resume: %v", err))
 	case errors.Is(err, placement.ErrCheckpointing), errors.Is(err, api.ErrComputeBusy):
-		// A stateful Fork of this session superseded this Resume's turn, or the session's compute
-		// is in the middle of another operation; retry once it completes.
+		// A checkpoint mark refused this Resume, or the session's compute is in the middle of another
+		// operation; retry once it completes.
 		return statusError(codes.Aborted, err, fmt.Sprintf("resume: %v", err))
 	case errors.Is(err, api.ErrCheckpointPending):
 		return statusError(codes.Unavailable, err, fmt.Sprintf("resume: session %q: %v", uid, err))
@@ -1294,6 +1326,55 @@ func admissionInterruptedCode(err error) codes.Code {
 	return codes.Canceled
 }
 
+func journalVerificationFailure(err error) bool {
+	return placement.IsJournalVerificationFailure(err)
+}
+
+// controllerEvidenceStatus maps controller-owned evidence classifications without publishing an
+// enclosing Runtime diagnostic. Snapshot and Fork implementations can return these exported
+// sentinels too, but their surrounding text is not host-owned.
+func controllerEvidenceStatus(op string, err error) error {
+	var evidence error
+	switch {
+	case errors.Is(err, controller.ErrCheckpointIncompleteTurn):
+		evidence = controller.ErrCheckpointIncompleteTurn
+	case errors.Is(err, controller.ErrReplayDiverged):
+		evidence = controller.ErrReplayDiverged
+	case errors.Is(err, controller.ErrInvalidExecutionLog):
+		evidence = controller.ErrInvalidExecutionLog
+	default:
+		return fixedInternalStatus(err, op+": external operation failed")
+	}
+	return statusError(codes.FailedPrecondition, err, op+": "+evidence.Error())
+}
+
+func suspendAdmissionStatus(err error) (error, bool) {
+	return handoffAdmissionStatus("suspend", err)
+}
+
+func handoffAdmissionStatus(op string, err error) (error, bool) {
+	kind, cause, ok := placement.AdmissionFailure(err)
+	if !ok {
+		return nil, false
+	}
+	code := codes.Internal
+	message := op + ": harness admission failed"
+	reason := ""
+	switch kind {
+	case placement.AdmissionInterrupted:
+		code = admissionInterruptedCode(cause)
+		message = op + ": " + placement.ErrAdmissionInterrupted.Error()
+	case placement.AdmissionUnavailable:
+		code = codes.Unavailable
+		message = op + ": " + placement.ErrHarnessUnavailable.Error()
+		reason = "HARNESS_UNAVAILABLE"
+	case placement.AdmissionDescriptorMismatch, placement.AdmissionInvalidHarnessClass, placement.AdmissionUnplaceable:
+		code = codes.FailedPrecondition
+		message = op + ": " + cause.Error()
+	}
+	return statusErrorReason(code, err, message, reason), true
+}
+
 // checkpointRefusal reports a runtime's api.ErrInvalidCheckpoint refusal of op on session uid as
 // FAILED_PRECONDITION. The runtime's error names the compute and the required and observed
 // fidelity; only the session layer knows the session, so it adds the UID here.
@@ -1302,15 +1383,23 @@ func checkpointRefusal(op, uid string, err error) error {
 }
 
 // execError maps an Exec failure on session uid to its public status.
-func execError(uid string, err error) error {
+func execError(uid string, err error) (mapped error) {
+	original := err
+	report, untrusted, err := placement.ComputeLeftRunningStatus(err)
+	defer func() { mapped = finishOperationError("exec", mapped, original, report, untrusted) }()
+	if mapped, ok := handoffAdmissionStatus("exec", err); ok {
+		return mapped
+	}
 	switch {
 	case errors.Is(err, api.ErrModelNotAllowed), errors.Is(err, api.ErrInvalidModelPolicy):
 		return withStatusCause(codes.FailedPrecondition, err)
 	case errors.Is(err, eventlog.ErrDeleted):
 		return withStatusCause(codes.FailedPrecondition, err)
-	case errors.Is(err, eventlog.ErrTampered):
+	case journalVerificationFailure(err):
 		// The journal failed hash-chain verification (CHAIN-12); retrying cannot help.
-		return statusError(codes.DataLoss, err, err.Error())
+		return statusErrorReason(codes.DataLoss, err, "exec: journal failed hash-chain verification", "")
+	case errors.Is(err, eventlog.ErrTampered):
+		return fixedInternalStatus(err, "exec: external operation failed")
 	case errors.Is(err, placement.ErrSessionBusy):
 		return statusError(codes.Aborted, err, err.Error())
 	case errors.Is(err, api.ErrInvalidCheckpoint):
@@ -1332,14 +1421,36 @@ func execError(uid string, err error) error {
 	}
 }
 
-// internalStatus handles a runtime failure no operation-specific case classifies. When err reports compute left running (*placement.ComputeLeftRunningError,
-// RT-7), the status carries that report, so internalError can keep it in the fixed message it
-// returns under WithAuthorization.
+// internalStatus handles a runtime failure no operation-specific case classifies. The operation
+// mapper adds any trusted compute-left-running report after selecting the status.
 func internalStatus(err error, msg string) error {
 	mapped := statusError(runtimeFailureCode(err), err, msg)
-	var left *placement.ComputeLeftRunningError
-	errors.As(err, &left)
-	return &leftRunningStatus{statusCause: mapped, left: left}
+	return &leftRunningStatus{statusCause: mapped}
+}
+
+func fixedInternalStatus(err error, msg string) error {
+	return &leftRunningStatus{statusCause: statusError(codes.Internal, err, msg)}
+}
+
+func finishOperationError(op string, mapped, original error, report *placement.ComputeLeftRunningError, untrusted bool) error {
+	if mapped == nil || report == nil && !untrusted {
+		return mapped
+	}
+	st := status.Convert(mapped)
+	message := st.Message()
+	if untrusted {
+		message = op + ": external operation failed"
+	}
+	if report != nil {
+		message += "; " + computeLeftRunningReport(report)
+	}
+	pb := st.Proto()
+	pb.Message = message
+	wrapped := &statusCause{cause: original, status: status.FromProto(pb)}
+	if report != nil {
+		return &leftRunningStatus{statusCause: wrapped, left: report}
+	}
+	return wrapped
 }
 
 // leftRunningStatus marks a runtime/execution boundary even when there is no leftover
@@ -1352,9 +1463,13 @@ type leftRunningStatus struct {
 // report is the fixed text naming the compute: the incarnation and compute instance the runtime
 // returned, quoted, and no cause, cleanup or request text.
 func (e *leftRunningStatus) report() string {
-	instance := strconv.Quote(e.left.Instance)
-	if e.left.ComputeInstance != "" {
-		instance += " (uid " + strconv.Quote(e.left.ComputeInstance) + ")"
+	return computeLeftRunningReport(e.left)
+}
+
+func computeLeftRunningReport(left *placement.ComputeLeftRunningError) string {
+	instance := strconv.Quote(left.Instance)
+	if left.ComputeInstance != "" {
+		instance += " (uid " + strconv.Quote(left.ComputeInstance) + ")"
 	}
 	return "compute instance " + instance + " may still be running"
 }

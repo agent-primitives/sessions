@@ -2,6 +2,7 @@ package session_test
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -62,6 +63,36 @@ func TestExecReportsComputeLeftRunningWithUnchangedCode(t *testing.T) {
 	}
 	if b.creates.Load() != 1 {
 		t.Fatalf("creates = %d, want 1", b.creates.Load())
+	}
+}
+
+func TestExecDoesNotPublishNestedRuntimeComputeReport(t *testing.T) {
+	const private = "https://private.invalid/?token=runtime-compute-secret"
+	inner := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = inner.Close() })
+	backend := &unreachableBackend{Backend: inner}
+	nested := &placement.ComputeLeftRunningError{
+		Instance: private,
+		Cause:    fmt.Errorf("%s: %w", private, placement.ErrSessionBusy),
+		Cleanup:  fmt.Errorf("cleanup failed: %s", private),
+	}
+	p := placement.New(backend, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return nil, nil, nested
+	}))
+	r, err := placement.NewRegistry("echo", map[string]*placement.Placer{"echo": p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newClientWithRegistry(t, r)
+	uid := mustCreate(t, client)
+	stream, err := client.Exec(t.Context(), &v1.ExecRequest{Session: uid})
+	if err == nil {
+		err = drainExec(stream)
+	}
+	message := status.Convert(err).Message()
+	if status.Code(err) != codes.Aborted || strings.Contains(message, private) ||
+		!strings.Contains(message, "may still be running") || !strings.Contains(message, uid) {
+		t.Fatalf("Exec = %v, want sanitized ABORTED with the authentic outer compute report", err)
 	}
 }
 

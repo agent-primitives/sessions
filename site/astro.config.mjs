@@ -21,6 +21,10 @@ export default defineConfig({
       theme: "neutral",
       autoTheme: true,
       mermaidConfig: {
+        // Preserve Mermaid 11's smaller bundle and established diagram styling after upgrading to
+        // Mermaid 12, whose defaults changed to the heavier ELK layout and neo look.
+        layout: "dagre",
+        look: "classic",
         // Starlight's body font, so a diagram's labels match the prose around them. A var() rather
         // than a copied stack: mermaid sizes its boxes by measuring the text in the page, where the
         // variable resolves, so the boxes fit the font that is actually drawn.

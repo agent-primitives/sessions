@@ -3,21 +3,31 @@
   "type": "module",
   "version": "0.0.1",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.23.4"
   },
   "scripts": {
     "sync": "node hack/sync-docs.mjs",
+    "test": "node --test hack/*.test.mjs",
     "dev": "npm run sync && astro dev",
     "build": "npm run sync && astro build",
     "preview": "astro preview",
     "astro": "astro"
   },
   "dependencies": {
-    "@astrojs/starlight": "^0.42.0",
-    "asciinema-player": "^3.17.0",
-    "astro": "^7.3.2",
-    "astro-mermaid": "^2.1.0",
-    "mermaid": "^11.17.2"
+    "@astrojs/starlight": "^0.42.11",
+    "asciinema-player": "^3.19.0",
+    "astro": "^7.4.14",
+    "astro-mermaid": "^2.2.2",
+    "mermaid": "^12.4.1"
+  },
+  "overrides": {
+    "svgo": {
+      "css-select": "^7.0.0",
+      "css-what": "^8.1.0"
+    }
+  },
+  "devDependencies": {
+    "yaml": "^2.9.1"
   },
   "allowScripts": {
     "esbuild": true

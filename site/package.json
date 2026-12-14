@@ -7,6 +7,7 @@
   },
   "scripts": {
     "sync": "node hack/sync-docs.mjs",
+    "test": "node --test hack/*.test.mjs",
     "dev": "npm run sync && astro dev",
     "build": "npm run sync && astro build",
     "preview": "astro preview",
@@ -24,6 +25,9 @@
       "css-select": "^7.0.0",
       "css-what": "^8.1.0"
     }
+  },
+  "devDependencies": {
+    "yaml": "^2.9.1"
   },
   "allowScripts": {
     "esbuild": true

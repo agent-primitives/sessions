@@ -10,6 +10,7 @@
 import { access, readdir, readFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isUnrewrittenMarkdownLink } from "./site-tools.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const dist = join(here, "..", "dist");
@@ -43,15 +44,6 @@ async function exists(path) {
   }
 }
 
-function isGitHubLink(href) {
-  try {
-    const url = new URL(href);
-    return url.protocol === "https:" && url.hostname === "github.com";
-  } catch {
-    return false;
-  }
-}
-
 const failures = [];
 
 for (const file of htmlFiles) {
@@ -62,7 +54,7 @@ for (const file of htmlFiles) {
   // shows before it plays, so each is a link like any other.
   for (const [, attr, href] of html.matchAll(/\s(href|src|data-src|poster)="([^"]+)"/g)) {
     // A .md target means the rewrite missed it. GitHub links are intentional and fine.
-    if (attr === "href" && href.includes(".md") && !isGitHubLink(href)) {
+    if (isUnrewrittenMarkdownLink(attr, href)) {
       failures.push({ where, href, why: "unrewritten .md link" });
       continue;
     }

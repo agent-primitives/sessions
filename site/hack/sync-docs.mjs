@@ -17,6 +17,7 @@ import { execFileSync } from "node:child_process";
 import { copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { yamlQuote } from "./site-tools.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const docsDir = join(here, "..", "..", "docs");
@@ -210,11 +211,6 @@ if (!haveHistory) {
 function lastUpdated(path) {
   if (!haveHistory) return null;
   return git("log", "-1", "--format=%cI", "--", path) || null;
-}
-
-function yamlQuote(value) {
-  // JSON strings are valid YAML double-quoted scalars and escape quotes, backslashes, and controls.
-  return JSON.stringify(value);
 }
 
 /**

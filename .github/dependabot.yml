@@ -1,4 +1,4 @@
-# Dependabot keeps the Go modules and the workflow actions current.
+# Dependabot keeps the Go modules, documentation site, and workflow actions current.
 #
 # The nested modules (integrations/* and the examples) are listed with the
 # root. integrations/substrate, integrations/claudecode and
@@ -24,6 +24,14 @@ updates:
       # Pinned to a commit and bumped by hand together with the adapter changes
       # its API breaks need; a Dependabot bump alone does not build.
       - dependency-name: go.ate.dev/substrate
+
+  - package-ecosystem: npm
+    directory: /site
+    schedule:
+      interval: weekly
+    groups:
+      site-dependencies:
+        patterns: ["*"]
 
   - package-ecosystem: github-actions
     directory: /

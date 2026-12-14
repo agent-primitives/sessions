@@ -213,7 +213,8 @@ function lastUpdated(path) {
 }
 
 function yamlQuote(value) {
-  return `"${value.replace(/"/g, '\\"')}"`;
+  // JSON strings are valid YAML double-quoted scalars and escape quotes, backslashes, and controls.
+  return JSON.stringify(value);
 }
 
 /**

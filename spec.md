@@ -499,6 +499,9 @@ reads the catalog that registration writes; the reference daemon does.
   host to perform the fork.
   `PublishFork` MUST publish the whole batch, including preparing the response before commit,
   or publish none. `AbortFork` MUST tombstone the reserved batch without making it visible.
+  A store MAY implement `DiscardFork` to atomically remove an effect-free unpublished reservation
+  and its speculative rows (`OPS-27`). Without that method, or if discard fails, the host uses
+  `AbortFork`.
 - `STORE-7`: Every journal `SessionLog` returns MUST implement the deletion
   preflight `CheckWritable` (`LOG-19`); its `eventlog.SessionJournal` result type requires it,
   and a journal that wraps another MUST forward it. `CheckWritable` writes nothing. It MUST return
@@ -1531,10 +1534,15 @@ records only.
 - `OPS-26`: Children inherit `project`, `harness`, `model`, `annotations`, and `origin`. `labels`
   come from the request only (never merged). `name` is `child_names[i]` or empty. `identity` is
   unset. `parent_uid` and `fork_seq` record lineage. Children are returned in creation order.
-- `OPS-27`: Before checkpointing or allocating child compute, the host MUST durably reserve the
-  entire batch. Until it publishes after successful fan-out, `ListSessions` omits its children,
-  `Replay` returns no records for them, and `GetSession`, `Exec`, `Resume`, `Fork`, and
-  `DeleteSession` treat their UIDs as unknown. On failure the host tombstones the whole batch.
+- `OPS-27`: The host MUST durably reserve the entire batch after parent admission, prefix
+  verification and any required checkpoint, and before planning or allocating child compute.
+  A refusal during those checks writes no child rows or events. Until the host publishes after
+  successful fan-out, `ListSessions` omits its children, `Replay` returns no records for them, and
+  `GetSession`, `Exec`, `Resume`, `Fork`, and `DeleteSession` treat their UIDs as unknown. The
+  SQLite store discards the reservation and speculative allocation rows if the first `Runtime.Fork`
+  directly returns `api.ForkBusyNoEffect` wrapping `ErrComputeBusy`, without a child handle or
+  ownership evidence. The host otherwise tombstones a failed reservation. An unmarked busy
+  return or an earlier successful child leaves the batch eligible for cleanup.
   Startup recovery MUST tombstone only abandoned batches, never a batch owned by a live fork
   writer even if its runtime call is stalled. Tombstones and allocation evidence are retained,
   not published.
@@ -2127,7 +2135,7 @@ untracked fork. A host embedding `sqlitelog` can establish coverage by calling
 and never downgrade the migrated journal to v0.3.0 or older.
 
 Version 10 adds one `allocation_resources` row per planned resource and `allocation_borrowers`
-edges (`RT-4j`). With v12, Fork reserves hidden `sessions` rows before effects (`OPS-27`). Each
+edges (`RT-4j`). With v12, Fork reserves hidden `sessions` rows before child effects (`OPS-27`). Each
 child's plan still uses `BeginUnpublishedAllocation` immediately before its runtime Fork. The
 cleanup worker and cleanup-complete state come later. The `canonical_resource_id` column ships
 empty for that later work. Rollout is in §18.

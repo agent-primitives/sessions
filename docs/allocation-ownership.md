@@ -48,9 +48,11 @@ Exec that re-attaches to an existing actor, drops its plan and is confirmed by i
 other attempt, and a Restore that proves the same UIDs as an earlier attempt replaces it, so the
 ledger does not grow by a row per turn. A Fork child's plan is recorded just before its runtime
 Fork, without publishing the child. A journal records plans only through the optional
-`BeginPlannedAllocation` and `BeginUnpublishedAllocation`. A failed batch keeps its hidden
-children, tombstones and ownership evidence for a future worker. An unknown create outcome stays
-pending; the host does not use a name-only `Stop` for an identity-bearing runtime.
+`BeginPlannedAllocation` and `BeginUnpublishedAllocation`. If the first runtime call certifies
+it refused as busy without attempting a child resource mutation, the SQLite store drops the hidden
+reservation and its speculative plan. Otherwise, a failed batch keeps its hidden children,
+tombstones and ownership evidence for a future worker. The host attempts to stop children whose
+runtime Fork succeeded, not children whose create outcome is unknown.
 
 ## Compatibility
 

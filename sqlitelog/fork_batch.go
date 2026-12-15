@@ -24,7 +24,7 @@ func migrateV11ToV12(tx *sql.Tx) error {
 // ReserveFork stores all inherited metadata without exposing any child through SessionInfo or
 // ListSessions. The first child UID identifies the batch. Collision never overwrites a session.
 // A successful reservation prevents Close until publication commits or the caller ends the fork
-// with AbortFork. The caller must use the reserving Store to publish or abort the batch.
+// with AbortFork or DiscardFork. The caller must use the reserving Store to end the batch.
 func (s *Store) ReserveFork(ctx context.Context, children []SessionMeta) (string, error) {
 	if len(children) == 0 || children[0].UID == "" {
 		return "", errors.New("sqlitelog: empty fork reservation")
@@ -108,6 +108,55 @@ func (s *Store) PublishFork(ctx context.Context, batch string, prepare func([]Se
 func (s *Store) AbortFork(ctx context.Context, batch string) error {
 	defer s.finishFork(batch)
 	return s.abortFork(ctx, batch)
+}
+
+// DiscardFork erases a live reservation after its first runtime call explicitly refused without
+// effects. The caller must ensure no further work on the batch can run. Only the reserving Store
+// can discard; on failure it still owns the batch and must call AbortFork.
+func (s *Store) DiscardFork(ctx context.Context, batch string) error {
+	s.forkOwnerMu.Lock()
+	defer s.forkOwnerMu.Unlock()
+	if _, live := s.liveForks[batch]; !live {
+		return fmt.Errorf("sqlitelog: fork batch %q is not live in this store", batch)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	const children = `SELECT session FROM sessions WHERE fork_batch=? AND fork_batch != ''`
+	const attempts = `SELECT id FROM allocations WHERE session IN (` + children + `)`
+	const resources = `SELECT id FROM allocation_resources WHERE allocation_id IN (` + attempts + `)`
+	// A discard may remove only pristine sessions and unconfirmed plans. Keep any evidence
+	// inconsistent with the caller's attestation and let it tombstone the batch instead.
+	var unsafe bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM sessions WHERE session IN (`+children+`) AND deletion_state != 'ACTIVE') OR
+		EXISTS(SELECT 1 FROM events WHERE session IN (`+children+`)) OR
+		EXISTS(SELECT 1 FROM allocations WHERE id IN (`+attempts+`) AND (confirmed != 0 OR resource_id != '')) OR
+		EXISTS(SELECT 1 FROM allocation_resources WHERE id IN (`+resources+`) AND (confirmed != 0 OR uid != ''))`,
+		batch, batch, batch, batch).Scan(&unsafe); err != nil {
+		return err
+	}
+	if unsafe {
+		return fmt.Errorf("sqlitelog: fork batch %q is not safe to discard", batch)
+	}
+	for _, query := range []string{
+		`DELETE FROM allocation_borrowers WHERE resource_id IN (` + resources + `)`,
+		`DELETE FROM allocation_resources WHERE allocation_id IN (` + attempts + `)`,
+		`DELETE FROM allocations WHERE session IN (` + children + `)`,
+		`DELETE FROM session_traces WHERE session IN (` + children + `)`,
+		`DELETE FROM sessions WHERE fork_batch=? AND fork_batch != ''`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, batch); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	delete(s.liveForks, batch)
+	return nil
 }
 
 func (s *Store) finishFork(batch string) {

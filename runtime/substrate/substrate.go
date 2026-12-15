@@ -1492,6 +1492,10 @@ func (b *Backend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOp
 	parent := b.ref(ref.Local)
 	tag := SnapshotID{Atespace: b.atespace, Name: forkTag(child)}
 	if err := b.requireSnapshot(ctx, parent, ref.ExternalURI); err != nil {
+		// Only this pre-tag check is read-only. Later refusals may leave a tag or actor.
+		if errors.Is(err, api.ErrComputeBusy) {
+			err = &api.ForkBusyNoEffect{Err: err}
+		}
 		return api.Incarnation{}, err
 	}
 	tagged, err := cloner.TagActor(ctx, parent, tag)

@@ -1473,12 +1473,14 @@ func closeErrorKind(err error) string {
 // is cloned, so a turn on the parent is refused (ErrCheckpointing) for the whole fan-out instead of
 // waking the parent and replacing the snapshot the remaining children clone from.
 func (p *Placer) Fork(ctx context.Context, parent eventlog.Store, parentUID string, children []ForkChild, atSeq int64) error {
-	return p.ForkAndPublish(ctx, parent, parentUID, children, atSeq, nil)
+	return p.ForkAndPublish(ctx, parent, parentUID, children, atSeq, nil, nil, nil)
 }
 
-// ForkAndPublish invokes publish after all child journals are complete and parent admission ends.
-// A publication error follows the same rollback rules as a fan-out error.
-func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, parentUID string, children []ForkChild, atSeq int64, publish func() error) (err error) {
+// ForkAndPublish invokes reserve after parent preparation, and publish after all child journals
+// are complete and parent admission ends. A publication error follows the same rollback rules as
+// a fan-out error. On an explicitly effect-free first child refusal, discard tells the caller it
+// can erase the reservation instead of tombstoning it.
+func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, parentUID string, children []ForkChild, atSeq int64, reserve, publish func() error, discard func()) (err error) {
 	ctx = observability.EnsureRequestID(ctx)
 	ctx, finish := observability.BeginDebug(ctx, p.logger, "placement", "fork",
 		"parent_session_uid", parentUID,
@@ -1534,16 +1536,19 @@ func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, pare
 		return err
 	}
 	defer release()
-	// Identity-bearing backends leave recorded claims (and unknown outcomes) to durable cleanup.
-	// Stop by name could delete a replacement, including when cleanup is not configured.
+	if reserve != nil {
+		if err := reserve(); err != nil {
+			return callerContextError(ctx, err)
+		}
+	}
+	// Roll back only successful children from this fan-out. Failed calls may leave unknown
+	// resources, so keep their recorded claims for reconciliation instead of stopping by name.
 	created := make([]string, 0, len(children))
 	abort := func(err error) error {
 		// Release the parent first. Nothing in the teardown reads it, and holding the mark through
 		// up to MaxForkChildren × rollbackTimeout of Stops would refuse its turns for that long.
 		release()
-		if cleanupKey == "" && (!ownsResources || publish == nil) {
-			p.rollbackFork(ctx, created)
-		}
+		p.rollbackFork(ctx, created)
 		return err
 	}
 	for i, child := range children {
@@ -1556,6 +1561,13 @@ func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, pare
 			}
 		}
 		inc, effectErr := p.backend.Fork(ctx, ref, api.ForkOpts{ChildSessionUID: child.UID})
+		// Trust only a direct attestation from this Fork call. A nested marker could be from
+		// an operation that the backend invoked after it already created something.
+		if _, ok := effectErr.(*api.ForkBusyNoEffect); ok && i == 0 && discard != nil &&
+			errors.Is(effectErr, api.ErrComputeBusy) && inc.ID == "" && len(inc.Cleanup.Resources()) == 0 {
+			discard()
+			return allocationStartError(ctx, effectErr)
+		}
 		var confirmErr error
 		if tracked {
 			confirmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

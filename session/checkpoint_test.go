@@ -3,6 +3,7 @@ package session_test
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -532,7 +533,10 @@ func TestForkDuringAnotherForksCheckpointIsAborted(t *testing.T) {
 	inner := local.New(echoagent.Harness{})
 	t.Cleanup(func() { _ = inner.Close() })
 	backend := &memoryBackend{Backend: inner}
-	c := checkpointClient(t, backend, &parkingModel{called: make(chan struct{})})
+	path := filepath.Join(t.TempDir(), "journal.db")
+	store := openStore(t, path)
+	db := deletionSQL(t, path)
+	c := serveRegistry(t, store, echoRegistry(t, backend))
 	sess := mustCreate(t, c)
 
 	var nestedErr error
@@ -542,7 +546,11 @@ func TestForkDuringAnotherForksCheckpointIsAborted(t *testing.T) {
 			return // a nested fork that is not refused re-enters this hook
 		}
 		ran = true
+		before := journalTableCounts(t, db)
 		nestedErr = forkParent(c, sess)
+		if after := journalTableCounts(t, db); after != before {
+			t.Errorf("checkpoint refusal changed [sessions, events] counts %v -> %v", before, after)
+		}
 	}
 	if err := forkParent(c, sess); err != nil {
 		t.Fatalf("fork: %v", err)

@@ -1020,29 +1020,39 @@ func (s *Service) Fork(ctx context.Context, req *v1.ForkRequest) (response *v1.F
 		metadata = append(metadata, meta)
 		children = append(children, placement.ForkChild{UID: uid, Log: s.store.SessionLog(uid)})
 	}
-	batch, err := s.store.ReserveFork(ctx, metadata)
-	if err != nil {
-		if cause := ctx.Err(); cause != nil {
-			return nil, withStatusCause(status.FromContextError(cause).Code(), cause)
-		}
-		return nil, forkError(req.GetSession(), err)
-	}
+	var batch string
+	var discard bool
 	defer func() {
-		if childrenCreated != 0 {
+		if batch == "" || childrenCreated != 0 {
 			return
 		}
 		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
+		if discarder, ok := s.store.(forkDiscardStore); discard && ok {
+			discardErr := discarder.DiscardFork(abortCtx, batch)
+			if discardErr == nil {
+				return
+			}
+			observability.Logger(ctx, s.logger).Error("discard reserved fork failed", "fork_batch", batch, "error", discardErr)
+		}
 		if abortErr := s.store.AbortFork(abortCtx, batch); abortErr != nil {
 			observability.Logger(ctx, s.logger).Error("tombstone reserved fork failed", "fork_batch", batch, "error", abortErr)
 		}
 	}()
-	s.chainTrace(ctx, req.GetSession())
-	for _, child := range children {
-		s.recordTrace(ctx, child.UID)
+	reserve := func() error {
+		id, err := s.store.ReserveFork(ctx, metadata)
+		if err != nil {
+			return err
+		}
+		batch = id
+		s.chainTrace(ctx, req.GetSession())
+		for _, child := range children {
+			s.recordTrace(ctx, child.UID)
+		}
+		return nil
 	}
 	out := make([]*v1.Session, 0, len(children))
-	if err := placer.ForkAndPublish(ctx, parent, req.GetSession(), children, atSeq, func() error {
+	publish := func() error {
 		return s.store.PublishFork(ctx, batch, func(infos []sqlitelog.SessionInfo) error {
 			for _, info := range infos {
 				child, err := sessionProto(info)
@@ -1053,7 +1063,8 @@ func (s *Service) Fork(ctx context.Context, req *v1.ForkRequest) (response *v1.F
 			}
 			return nil
 		})
-	}); err != nil {
+	}
+	if err := placer.ForkAndPublish(ctx, parent, req.GetSession(), children, atSeq, reserve, publish, func() { discard = true }); err != nil {
 		return nil, forkError(req.GetSession(), err)
 	}
 	childrenCreated = len(children)

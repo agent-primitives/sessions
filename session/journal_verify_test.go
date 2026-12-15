@@ -70,6 +70,7 @@ func TestTamperedJournalIsDataLoss(t *testing.T) {
 	})
 
 	before := journalRows(t, db, uid)
+	beforeCounts := journalTableCounts(t, db)
 	models.Store(0)
 	for _, operation := range []string{"Exec", "Resume", "Suspend", "Fork"} {
 		var err error
@@ -96,6 +97,17 @@ func TestTamperedJournalIsDataLoss(t *testing.T) {
 	if after := journalRows(t, db, uid); !reflect.DeepEqual(after, before) {
 		t.Errorf("journal changed: %d records -> %d", len(before), len(after))
 	}
+	if afterCounts := journalTableCounts(t, db); afterCounts != beforeCounts {
+		t.Errorf("pre-runtime refusals changed [sessions, events] counts %v -> %v", beforeCounts, afterCounts)
+	}
+}
+
+func journalTableCounts(t *testing.T, db *sql.DB) (counts [2]int) {
+	t.Helper()
+	if err := db.QueryRow(`SELECT (SELECT count(*) FROM sessions), (SELECT count(*) FROM events)`).Scan(&counts[0], &counts[1]); err != nil {
+		t.Fatal(err)
+	}
+	return counts
 }
 
 // Memory Suspend verifies before it mints a publication fence. A tampered refusal must not

@@ -114,6 +114,15 @@ var (
 	_ HarnessStore = (*sqlitelog.Store)(nil)
 )
 
+// forkDiscardStore is the optional no-effect path. DiscardFork removes a still-owned,
+// unpublished reservation and its speculative allocation plan atomically. On failure (or if
+// the store does not implement it), Service falls back to AbortFork.
+type forkDiscardStore interface {
+	DiscardFork(ctx context.Context, batch string) error
+}
+
+var _ forkDiscardStore = (*sqlitelog.Store)(nil)
+
 // traceLinkStore is the optional SessionStore half that records each session's latest traced
 // operation, so the next one can link to it. *sqlitelog.Store has it. ExchangeTraceParent must read
 // and replace in one step, so overlapping operations never share a predecessor, and

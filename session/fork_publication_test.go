@@ -215,12 +215,108 @@ func TestForkLostReplyLeavesPublishedBatch(t *testing.T) {
 	}
 }
 
+type busyPublicationRuntime struct {
+	*local.Backend
+	forks    int
+	busyAt   int
+	failure  error
+	evidence bool
+}
+
+func (b *busyPublicationRuntime) CleanupResources(_ api.CleanupOperation, uid string) []api.CleanupResource {
+	return []api.CleanupResource{{Reference: "tag/" + uid, Borrower: "actor/" + uid}, {Reference: "actor/" + uid}}
+}
+
+func (b *busyPublicationRuntime) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOpts) (api.Incarnation, error) {
+	b.forks++
+	if b.forks%b.busyAt == 0 {
+		var inc api.Incarnation
+		if b.evidence {
+			var err error
+			inc.Cleanup, err = api.NewCleanupEvidence([]api.CleanupResource{{Reference: "actor/" + opts.ChildSessionUID, UID: "actor-uid"}})
+			if err != nil {
+				return api.Incarnation{}, err
+			}
+		}
+		return inc, b.failure
+	}
+	return b.Backend.Fork(ctx, ref, opts)
+}
+
+func TestRefusedForkRetriesLeaveNoChildRows(t *testing.T) {
+	busy := &api.ForkBusyNoEffect{Err: api.ErrComputeBusy}
+	for _, tc := range []struct {
+		name        string
+		busyAt      int
+		failure     error
+		evidence    bool
+		failDiscard bool
+		want        [6]int // sessions, events, attempts, resources, borrower edges, proven UIDs
+	}{
+		{name: "no effect on first child", busyAt: 1, failure: busy},
+		{name: "unmarked busy without evidence", busyAt: 1, failure: api.ErrComputeBusy, want: [6]int{50, 50, 10, 20, 10, 0}},
+		{name: "unmarked busy with evidence", busyAt: 1, failure: api.ErrComputeBusy, evidence: true, want: [6]int{50, 50, 10, 20, 10, 10}},
+		{name: "marker with contradictory evidence", busyAt: 1, failure: busy, evidence: true, want: [6]int{50, 50, 10, 20, 10, 10}},
+		{name: "nested marker is not an attestation", busyAt: 1, failure: errors.Join(api.ErrComputeBusy, busy), want: [6]int{50, 50, 10, 20, 10, 0}},
+		{name: "failed discard rolls back and tombstones", busyAt: 1, failure: busy, failDiscard: true, want: [6]int{50, 50, 10, 20, 10, 0}},
+		{name: "no effect after an earlier success", busyAt: 2, failure: busy, want: [6]int{50, 60, 20, 20, 10, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "journal.db")
+			store := openStore(t, path)
+			db := deletionSQL(t, path)
+			backend := &busyPublicationRuntime{Backend: local.New(echoagent.Harness{}), busyAt: tc.busyAt, failure: tc.failure, evidence: tc.evidence}
+			t.Cleanup(func() { _ = backend.Close() })
+			svc := session.NewService(store, echoRegistry(t, backend))
+			parent, err := svc.CreateSession(t.Context(), &v1.CreateSessionRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			counts := func() (n [6]int) {
+				t.Helper()
+				if err := db.QueryRow(`SELECT (SELECT count(*) FROM sessions), (SELECT count(*) FROM events),
+					(SELECT count(*) FROM allocations), (SELECT count(*) FROM allocation_resources),
+					(SELECT count(*) FROM allocation_borrowers), (SELECT count(*) FROM allocation_resources WHERE uid != '')`).
+					Scan(&n[0], &n[1], &n[2], &n[3], &n[4], &n[5]); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			before := counts()
+			if tc.failDiscard {
+				// The session DELETE is last: the transaction must restore the plan rows.
+				if _, err := db.Exec(`CREATE TRIGGER refuse_fork_discard BEFORE DELETE ON sessions
+					WHEN OLD.fork_batch != '' BEGIN SELECT RAISE(ABORT, 'injected discard fault'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 10 {
+				resp, err := svc.Fork(t.Context(), &v1.ForkRequest{Session: parent.GetMetadata().GetUid(), Count: 5})
+				if resp != nil || status.Code(err) != codes.Aborted || !errors.Is(err, api.ErrComputeBusy) {
+					t.Fatalf("Fork = %v, %v; want Aborted preserving ErrComputeBusy", resp, err)
+				}
+			}
+			if backend.forks != 10*tc.busyAt {
+				t.Errorf("runtime Fork calls = %d; want %d", backend.forks, 10*tc.busyAt)
+			}
+			after := counts()
+			var delta [6]int
+			for i := range delta {
+				delta[i] = after[i] - before[i]
+			}
+			if delta != tc.want {
+				t.Errorf("refused Fork retries: table counts %v -> %v, want delta %v", before, after, tc.want)
+			}
+		})
+	}
+}
+
 // The second runtime call simulates an actor create whose result the caller never
 // learned. Only the first child returns ownership evidence.
 type partialForkResources struct {
 	*local.Backend
 	children []string
-	stops    int
+	stops    []string
 	crash    bool
 }
 
@@ -248,8 +344,8 @@ func (b *partialForkResources) Fork(_ context.Context, _ api.SnapshotRef, opts a
 	return api.Incarnation{ID: uid, Cleanup: evidence}, err
 }
 
-func (b *partialForkResources) Stop(context.Context, api.Incarnation) error {
-	b.stops++
+func (b *partialForkResources) Stop(_ context.Context, inc api.Incarnation) error {
+	b.stops = append(b.stops, inc.ID)
 	return nil
 }
 
@@ -270,7 +366,7 @@ func TestForkFailureRetainsHiddenTombstonesAndOwnershipOnReopen(t *testing.T) {
 					t.Fatalf("expected process exit inside second Fork: %v\n%s", err, out)
 				}
 			} else if err != nil {
-				// Inspect the reopened state even if the child's no-Stop assertion failed.
+				// Inspect the reopened state even if the child's Stop assertion failed.
 				t.Errorf("fork process: %v\n%s", err, out)
 			}
 			assertReopenedFork(t, path, mode == "crash")
@@ -292,8 +388,8 @@ func forkPublicationChildProcess(t *testing.T, path string, crash bool) {
 	if _, err := svc.Fork(t.Context(), &v1.ForkRequest{Session: forkTestParent, Count: 3, ChildNames: []string{"one", "two", "three"}}); !errors.Is(err, errLostForkReply) {
 		t.Fatalf("Fork = %v, want original runtime failure", err)
 	}
-	if len(backend.children) != 2 || backend.stops != 0 {
-		t.Errorf("runtime Fork reached %v, Stop calls = %d; want two attempts and no name-based cleanup", backend.children, backend.stops)
+	if len(backend.children) != 2 || len(backend.stops) != 1 || backend.stops[0] != backend.children[0] {
+		t.Errorf("runtime Fork reached %v, Stop IDs = %v; want two attempts and Stop only on the successful child", backend.children, backend.stops)
 	}
 }
 

@@ -1540,8 +1540,8 @@ records only.
   successful fan-out, `ListSessions` omits its children, `Replay` returns no records for them, and
   `GetSession`, `Exec`, `Resume`, `Fork`, and `DeleteSession` treat their UIDs as unknown. The
   SQLite store discards the reservation and speculative allocation rows if the first `Runtime.Fork`
-  directly returns `api.ForkBusyNoEffect` wrapping `ErrComputeBusy`, without a child handle or
-  ownership evidence. The host otherwise tombstones a failed reservation. An unmarked busy
+  directly returns `api.ForkBusyNoEffect` wrapping `ErrComputeBusy` and a zero `Incarnation`.
+  The host otherwise tombstones a failed reservation. An unmarked busy
   return or an earlier successful child leaves the batch eligible for cleanup.
   Startup recovery MUST tombstone only abandoned batches, never a batch owned by a live fork
   writer even if its runtime call is stalled. Tombstones and allocation evidence are retained,

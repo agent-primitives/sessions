@@ -221,6 +221,7 @@ type busyPublicationRuntime struct {
 	busyAt   int
 	failure  error
 	evidence bool
+	worker   string
 }
 
 func (b *busyPublicationRuntime) CleanupResources(_ api.CleanupOperation, uid string) []api.CleanupResource {
@@ -230,7 +231,7 @@ func (b *busyPublicationRuntime) CleanupResources(_ api.CleanupOperation, uid st
 func (b *busyPublicationRuntime) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOpts) (api.Incarnation, error) {
 	b.forks++
 	if b.forks%b.busyAt == 0 {
-		var inc api.Incarnation
+		inc := api.Incarnation{Worker: b.worker}
 		if b.evidence {
 			var err error
 			inc.Cleanup, err = api.NewCleanupEvidence([]api.CleanupResource{{Reference: "actor/" + opts.ChildSessionUID, UID: "actor-uid"}})
@@ -250,6 +251,7 @@ func TestRefusedForkRetriesLeaveNoChildRows(t *testing.T) {
 		busyAt      int
 		failure     error
 		evidence    bool
+		worker      string
 		failDiscard bool
 		want        [6]int // sessions, events, attempts, resources, borrower edges, proven UIDs
 	}{
@@ -257,6 +259,7 @@ func TestRefusedForkRetriesLeaveNoChildRows(t *testing.T) {
 		{name: "unmarked busy without evidence", busyAt: 1, failure: api.ErrComputeBusy, want: [6]int{50, 50, 10, 20, 10, 0}},
 		{name: "unmarked busy with evidence", busyAt: 1, failure: api.ErrComputeBusy, evidence: true, want: [6]int{50, 50, 10, 20, 10, 10}},
 		{name: "marker with contradictory evidence", busyAt: 1, failure: busy, evidence: true, want: [6]int{50, 50, 10, 20, 10, 10}},
+		{name: "marker with contradictory worker", busyAt: 1, failure: busy, worker: "worker-1", want: [6]int{50, 50, 10, 20, 10, 0}},
 		{name: "nested marker is not an attestation", busyAt: 1, failure: errors.Join(api.ErrComputeBusy, busy), want: [6]int{50, 50, 10, 20, 10, 0}},
 		{name: "failed discard rolls back and tombstones", busyAt: 1, failure: busy, failDiscard: true, want: [6]int{50, 50, 10, 20, 10, 0}},
 		{name: "no effect after an earlier success", busyAt: 2, failure: busy, want: [6]int{50, 60, 20, 20, 10, 0}},
@@ -265,7 +268,7 @@ func TestRefusedForkRetriesLeaveNoChildRows(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "journal.db")
 			store := openStore(t, path)
 			db := deletionSQL(t, path)
-			backend := &busyPublicationRuntime{Backend: local.New(echoagent.Harness{}), busyAt: tc.busyAt, failure: tc.failure, evidence: tc.evidence}
+			backend := &busyPublicationRuntime{Backend: local.New(echoagent.Harness{}), busyAt: tc.busyAt, failure: tc.failure, evidence: tc.evidence, worker: tc.worker}
 			t.Cleanup(func() { _ = backend.Close() })
 			svc := session.NewService(store, echoRegistry(t, backend))
 			parent, err := svc.CreateSession(t.Context(), &v1.CreateSessionRequest{})

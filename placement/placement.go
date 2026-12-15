@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1562,9 +1563,10 @@ func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, pare
 		}
 		inc, effectErr := p.backend.Fork(ctx, ref, api.ForkOpts{ChildSessionUID: child.UID})
 		// Trust only a direct attestation from this Fork call. A nested marker could be from
-		// an operation that the backend invoked after it already created something.
+		// an operation that the backend invoked after it already created something. A nonzero
+		// incarnation contradicts the attestation even if it lacks an ID or cleanup evidence.
 		if _, ok := effectErr.(*api.ForkBusyNoEffect); ok && i == 0 && discard != nil &&
-			errors.Is(effectErr, api.ErrComputeBusy) && inc.ID == "" && len(inc.Cleanup.Resources()) == 0 {
+			errors.Is(effectErr, api.ErrComputeBusy) && reflect.ValueOf(inc).IsZero() {
 			discard()
 			return allocationStartError(ctx, effectErr)
 		}

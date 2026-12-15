@@ -1079,8 +1079,8 @@ How the session layer uses it:
   partial input prefix before `Harness.Run`. A second stateful fork or a `Suspend` of the parent in
   that time is refused the same way, before it fences or snapshots anything, so it can neither fail
   the first fork's SUSPEND record nor replace its snapshot; a fork that arrives while a `Suspend`
-  runs is refused too. A fan-out that fails partway releases the parent before it tears the cloned
-  children down.
+  runs is refused too. A fan-out that fails partway releases the parent's checkpoint mark before
+  attempting to stop any successfully cloned children.
 
 Constraints inherited from substrate, enforced or surfaced rather than papered over:
 
@@ -1101,7 +1101,7 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   another host; this check is what catches those.
 - The backend takes one tag per child (`fork-<child-uid>`, atespace-scoped). Each tag owns a full
   copy of the snapshot, and a child borrows its tag's copy until its own first suspend, so the tag
-  lives as long as the child and `Stop` deletes it after deleting the child.
+  lives as long as the child and `Stop` tries to delete it after deleting the child.
 - A clone requires the snapshot's **exact source `ActorTemplate`**, and templates with external
   volumes are rejected.
 - A memory clone reflects the parent's RAM **now**, so it can only realize a fork at the log head.
@@ -1128,10 +1128,14 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   ([a refused capture stays refused](#substrate-v1-a-refused-capture-stays-refused)).
 - A control client without the Tag APIs does not satisfy the optional `SnapshotCloner` interface; a
   stateful fork there fails loudly rather than degrading to a lossy replay-fork.
-- Sessions publishes the child batch only after every clone and child journal is ready. Failed
-  or abandoned batches stay hidden and are tombstoned for cleanup. The host keeps proven actor
-  and tag UIDs and unresolved attempts, but does not use a name-only `Stop` for an identity-bearing
-  runtime. Tombstoning does not reclaim compute or release tags.
+- Sessions publishes the child batch only after every clone and child journal is ready. On a
+  synchronous fan-out failure, the host calls `Runtime.Stop` by name on a best-effort basis,
+  only for children whose runtime `Fork` succeeded, even when the runtime records actor and tag
+  UIDs. Substrate's `Stop` does not check the actor UID. The host keeps the failed child's
+  recorded claims and any unresolved attempts for reconciliation. SQLite can discard the
+  reservation after a verified first-call busy refusal with no child effects. Otherwise failed
+  batches stay hidden and the host tombstones them. Startup recovery only tombstones abandoned
+  batches; it does not call `Stop`. Tombstoning does not reclaim compute or release tags.
 - The parent checkpoint is not part of that rollback, because it cannot be. Once a stateful fork
   reaches the point of snapshotting, the parent is cold with a SUSPEND event on its chain whether or
   not the children go on to provision. That is a recoverable state (`Resume` brings the parent back),
@@ -1145,7 +1149,7 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   no local stream. Suspend likewise refuses overlap with a turn.
   Fork holds shared deletion admission through checkpoint and fan-out. Once all copies are ready,
   Delete can commit before child publication without invalidating the batch. Failed fan-out releases
-  the checkpoint before rollback, allowing new parent turns while failed children are stopped.
+  the checkpoint before rollback, allowing new parent turns during the stop attempts.
   Independent Registries or hosts are outside
   this local admission. A fork that mints its fence and then aborts on the re-check still supersedes
   the writer that beat it even though it gives up. Closing that needs a read-only fence
@@ -1165,10 +1169,10 @@ Two properties make the failure paths above safe, both read off substrate's susp
   therefore neither errors nor mints a second snapshot — it re-reads the same one.
 - **A clone that never resumed is still deletable.** `CreateActor` starts an actor at
   `ACTOR_STATE_SUSPENDED`, and `DeleteActor` accepts `SUSPENDED`, `CRASHED`, or `DELETING`. So the
-  suspend-then-delete teardown the backend runs works on a child that failed at `ResumeActor` and
-  still holds the clone's UID, and rollback does not strand an actor or leak its tag. The exception
-  is a cleanup that cannot read the child's name: it leaves the clone and its tag rather than risk
-  deleting an actor this fork did not create, and the error names both.
+  backend can attempt suspend-then-delete teardown after `ResumeActor` fails and the child's name
+  still resolves to the clone's UID. This cleanup is best-effort and can leave the actor or its tag
+  behind. If the backend cannot read the child's name, it leaves both in place and names them in
+  the error.
 
 ### It is not copy-on-write
 
@@ -1637,9 +1641,10 @@ RESUME marker. These tests prove orchestration and retention behavior, not real 
 
 - **Fork tag lifecycle.** A fork tags the parent (`fork-<child-uid>`) so `CreateActor` can seed
   the child from it, and each tag owns a full copy of the parent's snapshot. The tag name is
-  derived from the child session UID, so `Stop` deletes it after the child and a failed fork
-  deletes it on the way out. `DeleteSession` permanently tombstones the UID and returns
-  `PENDING`: durable deletion intent only, without calling `Stop` or reclaiming resources.
+  derived from the child session UID. `Stop` attempts to delete the tag after deleting the child;
+  fork failure can leave actors and tags for reconciliation. `DeleteSession` permanently
+  tombstones the UID and returns `PENDING`: durable deletion intent only, without calling `Stop`
+  or reclaiming resources.
   Suspended actors and fork tags remain retained indefinitely. The SQLite allocation-attempt ledger
   is incomplete, not authoritative cleanup inventory. Authoritative cleanup inventory, retryable
   teardown and completion remain future work (#88); operators must reconcile and reclaim actors

@@ -15,8 +15,11 @@ Edit `../docs/*.md` for documentation. Edit `src/landing/index.mdx` for the land
 `hack/sync-docs.mjs` and a sidebar entry in `astro.config.mjs`; the sync fails loudly if the first
 is missing.
 
+The site requires Node.js 22.23.4 or newer.
+
 ```bash
 npm ci
+npm test
 npm run dev     # syncs docs, then serves with live reload
 npm run build   # syncs docs, then builds into dist/
 node hack/check-links.mjs   # after a build: fails on internal links that do not resolve

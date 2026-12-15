@@ -101,6 +101,69 @@ func TestApprovalResumeRefusesATamperedJournal(t *testing.T) {
 	}
 }
 
+type routedSuspendRaceLog struct {
+	eventlog.Store
+	peer     eventlog.Store
+	advanced bool
+}
+
+func (l *routedSuspendRaceLog) Head() (int64, error) {
+	if !l.advanced {
+		l.advanced = true
+		head, err := l.Store.Head()
+		if err != nil {
+			return 0, err
+		}
+		fence, err := l.peer.NewFence()
+		if err != nil {
+			return 0, err
+		}
+		if _, err := l.peer.Append(head, fence, api.Event{Kind: api.EventEnd, ExecutionID: "e1",
+			End: &api.HarnessEnd{State: "COMPLETED"}}); err != nil {
+			return 0, err
+		}
+	}
+	return l.Store.Head()
+}
+
+// A peer can complete the approval-bearing execution after Suspend verifies its recorded route.
+// The routed Suspend must report movement before snapshotting rather than suspend the stale route
+// and append at the newer head.
+func TestRoutedStatelessSuspendBindsPublicationToVerifiedHead(t *testing.T) {
+	store, err := sqlitelog.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	log, peer := store.Session("s"), store.Session("s")
+	seedPlacementApproval(t, log, "recorded", api.EventApprovalRequest)
+	runtime := local.New(placementGateHarness{})
+	t.Cleanup(func() { _ = runtime.Close() })
+	backend := &approvalBackend{Backend: runtime}
+	r, err := placement.NewRegistry("recorded", map[string]*placement.Placer{
+		"recorded": placement.New(backend, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &routedSuspendRaceLog{Store: log, peer: peer}
+
+	if _, err := r.Suspend(t.Context(), wrapped, "s", "recorded"); !errors.Is(err, eventlog.ErrConflict) {
+		t.Fatalf("Suspend = %v, want conflict after verified routing evidence moved", err)
+	}
+	if !wrapped.advanced {
+		t.Fatal("peer did not advance after route verification")
+	}
+	backend.assertNoCompute(t)
+	records, err := log.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 4 || records[len(records)-1].Event.Kind != api.EventEnd {
+		t.Fatalf("records=%v, want only the peer END after the approval request", records)
+	}
+}
+
 // tamperSessionEvent rewrites the stored event at seq, keeping its prev_hash and hash.
 func tamperSessionEvent(t *testing.T, db *sql.DB, session string, seq int64, change func(*api.Event)) {
 	t.Helper()

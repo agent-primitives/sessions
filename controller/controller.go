@@ -211,26 +211,27 @@ func WithSessionUID(sessionUID string) Option {
 // (liveModelCalls is unsynchronized). Concurrency BETWEEN controllers/processes is safe — the log's
 // CAS + fencing reject a superseded writer.
 type Controller struct {
-	log                eventlog.Store
-	model              ModelFunc
-	modelPolicy        *api.ModelPolicy
-	modelDefault       string
-	stream             StreamFunc
-	observer           Observer
-	startConfig        []byte
-	startResumeFromSeq int64
-	tool               ToolFunc
-	toolPolicy         ToolPolicyFunc
-	durableDedup       func(tool string) bool
-	fence              int64
-	liveModelCalls     int
-	liveToolCalls      int
-	logger             *slog.Logger
-	sessionUID         string
-	harnessName        string
-	computeInstance    string
-	sameHarness        func(recorded string) bool
-	journal            journalCheck
+	log                 eventlog.Store
+	model               ModelFunc
+	modelPolicy         *api.ModelPolicy
+	modelDefault        string
+	stream              StreamFunc
+	observer            Observer
+	startConfig         []byte
+	startResumeFromSeq  int64
+	tool                ToolFunc
+	toolPolicy          ToolPolicyFunc
+	durableDedup        func(tool string) bool
+	fence               int64
+	liveModelCalls      int
+	liveToolCalls       int
+	logger              *slog.Logger
+	sessionUID          string
+	harnessName         string
+	computeInstance     string
+	sameHarness         func(recorded string) bool
+	journal             journalCheck
+	journalVerification *journalVerificationToken
 }
 
 // New starts an incarnation over log. Unless the caller supplies a fence via WithFence, it advances
@@ -241,7 +242,12 @@ type Controller struct {
 // A nil model permits replay and streaming-only use; live model calls without either return
 // ErrMissingModel.
 func New(log eventlog.Store, model ModelFunc, opts ...Option) (*Controller, error) {
-	c := &Controller{log: log, model: model, logger: slog.New(slog.DiscardHandler)}
+	c := &Controller{
+		log:                 log,
+		model:               model,
+		logger:              slog.New(slog.DiscardHandler),
+		journalVerification: new(journalVerificationToken),
+	}
 	for _, o := range opts {
 		o(c)
 	}

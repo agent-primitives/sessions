@@ -5,9 +5,9 @@ category: Compatibility
 - Fork publishes all children together after every child is ready. Unpublished children are
   omitted from `ListSessions`; `Replay` returns no records, and `GetSession`, `Exec`, `Resume`,
   `Fork`, and `DeleteSession` treat their UIDs as unknown. Failed or interrupted forks stay hidden;
-  the daemon attempts to stop children it provisioned before a synchronous failure. It records
-  deletion intent for abandoned children but does not guarantee resource cleanup. Admission
-  refusals leave no child records. If the first runtime call certifies a busy refusal without child
+  the host attempts to stop children it provisioned before a synchronous failure. The daemon
+  and embedded `agentctl` record deletion intent for abandoned children on startup without
+  reclaiming compute. Admission refusals leave no child records. If the first runtime call certifies a busy refusal without child
   effects, the SQLite journal drops the reservation instead of adding tombstones.
 - Custom `session.SessionStore` implementations must replace `ForkSessionLog` with
   `IsSessionPublished`, `ReserveFork`, `PublishFork`, and `AbortFork`. They can implement

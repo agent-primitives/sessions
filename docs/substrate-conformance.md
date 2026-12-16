@@ -270,8 +270,8 @@ attached to as if it held the cloned RAM. The child now records the clone's UID 
   reports the same UID: the clone is `SUSPENDED` between the two calls, so it can be deleted and
   another actor created under the child's name, and `ResumeActor` resolves the name. Another UID
   is `substrate.ErrActorBusy` (`ABORTED`; the parent still holds its snapshot and a retry mints a
-  new child), the fork records no child, and the replacement, which this fork's resume may have
-  woken, is left running, not suspended or deleted. The Placer clones each child before it writes
+  new child). The host tombstones the unpublished batch. The runtime leaves the replacement,
+  which this fork's resume may have woken, running. The Placer clones each child before it writes
   the child's journal, so the UID is known when the marker is appended. The marker is already one
   per child, so no new record is needed; a separate per-child record was rejected because it would
   be a second append that can fail after the marker (leaving the gap) and a new event kind older
@@ -927,16 +927,16 @@ the tag snapshot `CreateActor{source_tag}` gave it. The clone is `SUSPENDED` bet
 the resume, so another caller (the router on a request addressed to the child's name, then any
 suspend) can resume and capture it in between, and the resume then restores that capture with the
 clone's UID and `MemoryNotRestored` false. Unlike the refusals above, this one is
-`substrate.ErrActorBusy` (`ABORTED`), as for a clone replaced before its resume: the session at
-stake is a child that does not exist yet, and the parent is untouched. `Fork` logs it at `WARN`
+`substrate.ErrActorBusy` (`ABORTED`), as for a clone replaced before its resume: the host has not
+published the child, and the parent's checkpoint stands. `Fork` logs it at `WARN`
 (`refused a fork clone that holds a capture of its own`, with the clone's `actor` and `actor_uid`,
 `error_kind` `actor_busy`, and `capture` `held`; for `unknown`, below, `error_kind` is
-`memory_state_lost`). No journal names the clone and the fork never handed it out, so `Fork` tears
-it down as it does a clone that did not restore the parent's memory: `SuspendActor`, `DeleteActor`
-and `DeleteTag` of `fork-<child-uid>`, by name, on a context detached from the caller's. The Placer
-writes no child journal and tears down the children it already cloned. The parent keeps its
-`SUSPEND` and snapshot, so a retry at the parent's new head clones a new child. The teardown is best
-effort: when its `SuspendActor` fails, for example because the caller that captured the clone holds
+`memory_state_lost`). The runtime never handed the clone out, so it attempts the same teardown
+as for a clone that did not restore the parent's memory: `SuspendActor`, `DeleteActor` and
+`DeleteTag` of `fork-<child-uid>`, by name, on a context detached from the caller's. The host
+attempts to stop the earlier successful children and tombstones the unpublished batch. The parent
+keeps its `SUSPEND` and snapshot, so a retry at the parent's new head clones a new child. The teardown
+is best effort: when its `SuspendActor` fails, for example because the caller that captured the clone holds
 its lease, the clone and its tag stay, and the refusal and a second `WARN` (`failed to tear down a
 refused fork clone`) name the clone's UID and the tag. Delete that actor with `options.uid`, and the
 tag, to release them. A clone another caller already deleted (`ErrActorNotFound`) counts as torn

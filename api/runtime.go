@@ -68,11 +68,10 @@ var ErrCheckpointPending = errors.New("runtime: checkpoint upload is pending")
 
 // ErrComputeBusy reports that the session's compute is in the middle of another operation (another
 // host resuming or suspending it, say), so the backend could not place onto it or act on it right
-// now. Nothing was journaled, and the state settles on its own, so the session service reports it
-// as ABORTED and the caller retries. A stateful Fork also returns it when another caller replaced
-// or captured the child compute it just created before it could resume it: no child is created,
-// and the parent keeps the SUSPEND the fork took and its snapshot, so a retried Fork clones a new
-// child.
+// now. The session service reports it as ABORTED. A Fork can return it after attempting child
+// effects, leaving hidden DELETE records for cleanup and a committed parent SUSPEND if a
+// checkpoint was taken. Only ForkBusyNoEffect certifies that the runtime call attempted no
+// child resource mutation.
 var ErrComputeBusy = errors.New("runtime: compute is busy with another operation")
 
 // ForkBusyNoEffect is a Runtime.Fork refusal that wraps ErrComputeBusy and certifies that

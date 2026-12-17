@@ -18,11 +18,12 @@ import (
 // another connection lock a different inode at the same path. As with db-wal/db-shm, operators
 // must not replace these files while any host has the journal open.
 type forkOwnerLock struct {
-	db *sql.DB
-	tx *sql.Tx
+	db   *sql.DB
+	conn *sql.Conn
+	tx   *sql.Tx
 }
 
-func lockForkOwner(ctx context.Context, path string, slot int) (*forkOwnerLock, error) {
+func lockForkOwner(ctx context.Context, path string, slot int) (lock *forkOwnerLock, err error) {
 	name := filepath.ToSlash(fmt.Sprintf("%s.fork-lock.%d", path, slot))
 	if !strings.HasPrefix(name, "/") { // A Windows drive path still needs the URI's leading slash.
 		name = "/" + name
@@ -32,26 +33,53 @@ func lockForkOwner(ctx context.Context, path string, slot int) (*forkOwnerLock, 
 	if err != nil {
 		return nil, err
 	}
-	// The lock must outlive the request that first opened it, including cancellation of Fork.
-	// SQLite's zero busy timeout makes contention a nonblocking probe.
-	if err := ctx.Err(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	tx, err := db.BeginTx(context.Background(), nil)
-	if err != nil {
-		_ = db.Close()
-		const sqliteBusy = 5
-		var sqliteErr *sqlite.Error
-		if errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqliteBusy {
-			return nil, nil
+	conn, err := db.Conn(ctx)
+	defer func() {
+		if lock == nil {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			_ = db.Close()
 		}
-		return nil, fmt.Errorf("sqlitelog: lock fork owner slot %d: %w", slot, err)
+	}()
+	if err == nil {
+		// SQLite can fall back to a read-only open, where BEGIN IMMEDIATE does not take a
+		// write lock. Check the same connection that will hold the transaction.
+		err = conn.Raw(func(driverConn any) error {
+			checker, ok := driverConn.(interface{ IsReadOnly(string) (bool, error) })
+			if !ok {
+				return errors.New("cannot verify database is writable")
+			}
+			readOnly, err := checker.IsReadOnly("main")
+			if err == nil && readOnly {
+				return errors.New("database is read-only")
+			}
+			return err
+		})
 	}
-	return &forkOwnerLock{db: db, tx: tx}, nil
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		// The lock must outlive the request, including cancellation of Fork. SQLite's zero
+		// busy timeout makes contention a nonblocking probe.
+		var tx *sql.Tx
+		tx, err = conn.BeginTx(context.Background(), nil)
+		if err == nil {
+			return &forkOwnerLock{db: db, conn: conn, tx: tx}, nil
+		}
+	}
+	const sqliteBusy = 5
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqliteBusy {
+		return nil, nil
+	}
+	return nil, fmt.Errorf("sqlitelog: lock fork owner slot %d: %w", slot, err)
 }
 
-func (l *forkOwnerLock) close() error { return errors.Join(l.tx.Rollback(), l.db.Close()) }
+func (l *forkOwnerLock) close() error {
+	return errors.Join(l.tx.Rollback(), l.conn.Close(), l.db.Close())
+}
 
 func (s *Store) forkJournalPath(ctx context.Context) (string, error) {
 	// Ask SQLite for the resolved filename, not the caller's URI spelling or working directory.

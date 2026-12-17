@@ -492,6 +492,9 @@ Given the above, there is one safe shape for this release:
 - Keep the journal file's permissions tight. It holds full conversation contents and opaque execution
   config in the clear, and anyone who can read it can read every session. Do not put credentials in
   execution config; operational logging omits it, but the durable journal and Replay API expose it.
+  Give every journal writer write access to the `JOURNAL.fork-lock.N` slot files too. For a
+  group-shared journal, use a creation umask and directory permissions that allow writers to
+  create group-writable slots, and check existing slots' permissions.
 - Anyone who can **write** the journal can rewrite history. The chain makes that detectable, not
   impossible: verification tells you the log was altered, it does not prevent the alteration. The
   chain is also unkeyed, so a writer that recomputes every hash after an edit, or removes records

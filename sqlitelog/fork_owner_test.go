@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/agent-primitives/sessions/api"
@@ -45,6 +46,56 @@ func TestRecoverForksSkipsLiveOwnerThroughSymlinks(t *testing.T) {
 	}
 	if err := owner.PublishFork(ctx, batch, func([]sqlitelog.SessionInfo) error { return nil }); err != nil {
 		t.Fatalf("could not publish the live batch after recovery through aliases: %v", err)
+	}
+}
+
+func TestReadOnlyForkOwnerSlot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can open a 0444 slot for writing")
+	}
+	for _, operation := range []string{"recover", "reserve"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "journal.db")
+			owner := mustOpen(t, path)
+			peer := mustOpen(t, path)
+			children := []sqlitelog.SessionMeta{{UID: "live-1"}, {UID: "live-2"}}
+			batch, err := owner.ReserveFork(ctx, children)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = owner.AbortFork(context.WithoutCancel(ctx), batch) })
+			if err := os.Chmod(path+".fork-lock.1", 0o444); err != nil {
+				t.Fatal(err)
+			}
+			put(t, peer, sqlitelog.SessionMeta{UID: "peer-can-write-journal"})
+
+			if operation == "recover" {
+				err = peer.RecoverForks(ctx)
+			} else {
+				var peerBatch string
+				peerBatch, err = peer.ReserveFork(ctx, []sqlitelog.SessionMeta{{UID: "peer-child"}})
+				if peerBatch != "" {
+					t.Errorf("peer claimed a batch with a read-only slot: %q", peerBatch)
+					t.Cleanup(func() { _ = peer.AbortFork(context.WithoutCancel(ctx), peerBatch) })
+				}
+			}
+			if err == nil || !strings.Contains(err.Error(), "lock fork owner slot 1: database is read-only") {
+				t.Errorf("peer %s: got %v, want read-only slot error", operation, err)
+			}
+			for _, child := range children {
+				log := owner.Session(child.UID)
+				if err := log.CheckWritable(); err != nil {
+					t.Errorf("peer %s changed live child %q: %v", operation, child.UID, err)
+				}
+				if entries, err := log.Read(1); err != nil || len(entries) != 0 {
+					t.Errorf("live child %q journal changed: %v, %v", child.UID, entries, err)
+				}
+			}
+			if err := owner.PublishFork(ctx, batch, func([]sqlitelog.SessionInfo) error { return nil }); err != nil {
+				t.Fatalf("could not publish live batch after peer %s: %v", operation, err)
+			}
+		})
 	}
 }
 

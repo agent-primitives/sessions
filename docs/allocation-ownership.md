@@ -69,8 +69,9 @@ fork nor a later tracked restore establishes completeness. A host embedding `sql
 allocation; its evidence is persisted. Resource confirmation/release never auto-certifies inventory.
 
 Version 10 adds the resource plan tables. At startup the daemon and embedded `agentctl` call
-`Store.RecoverForks`, which tombstones only abandoned reservations. A SQLite lock on a reusable
-`JOURNAL.fork-lock.N` slot distinguishes a live owner from abandonment without a timer. Treat
+`Store.RecoverForks`, which tombstones only abandoned reservations. A SQLite write lock on a
+reusable `JOURNAL.fork-lock.N` slot distinguishes a live owner from abandonment without a timer.
+A read-only slot causes recovery or reservation to fail rather than assume ownership. Treat
 these files like SQLite's `-wal` and `-shm` files: never remove, rename, or replace them while any
 host has the journal open. Do not open the journal through hard-link aliases; SQLite can use
 different WAL files for the same database and corrupt it. `Store.Close` returns `ErrForksInFlight`

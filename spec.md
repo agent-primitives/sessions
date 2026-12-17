@@ -2622,8 +2622,9 @@ The reference implementation protects the integrity of the record, not access to
     on a separate `JOURNAL.fork-lock.N` slot file until Close or process exit. `Store.Close` refuses
     to close while any reservation is live; drain forks and retry. The daemon and embedded
     `agentctl` call `sqlitelog.Store.RecoverForks` before serving. Recovery only touches slots it
-    can lock; it skips slots still held by an open Store, even for ended forks whose tombstone
-    write failed.
+    can write-lock; it skips slots still held by an open Store, even for ended forks whose
+    tombstone write failed. A read-only slot connection is an error during recovery or reservation,
+    not evidence that the slot is abandoned.
     Multiple daemons can share the journal under SQLite's filesystem locking requirements. Treat
     slot files like SQLite's `-wal` and `-shm` files: never remove, rename, or replace them while any
     host has the journal open. Do not open a WAL journal through hard-link aliases; SQLite may use

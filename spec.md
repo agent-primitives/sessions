@@ -498,7 +498,9 @@ reads the catalog that registration writes; the reference daemon does.
   model-policy flags (`SES-18`), without publishing them. The journal remains accessible to the
   host to perform the fork.
   `PublishFork` MUST publish the whole batch, including preparing the response before commit,
-  or publish none. `AbortFork` MUST tombstone the reserved batch without making it visible.
+  or publish none. `AbortFork` ends the fork and MUST write the reserved batch's tombstones
+  atomically without making it visible, or return a write error and leave the batch hidden and
+  `ACTIVE` (`OPS-27`).
   A store MAY implement `DiscardFork` to atomically remove an effect-free unpublished reservation
   and its speculative rows (`OPS-27`). Without that method, or if discard fails, the host uses
   `AbortFork`.
@@ -1541,8 +1543,9 @@ records only.
   `GetSession`, `Exec`, `Resume`, `Fork`, and `DeleteSession` treat their UIDs as unknown. The
   SQLite store discards the reservation and speculative allocation rows if the first `Runtime.Fork`
   directly returns `api.ForkBusyNoEffect` wrapping `ErrComputeBusy` and a zero `Incarnation`.
-  The host otherwise tombstones a failed reservation. An unmarked busy
-  return or an earlier successful child leaves the batch eligible for cleanup.
+  Otherwise the host attempts to tombstone the failed reservation. If the tombstone write fails,
+  the batch stays hidden and `ACTIVE`. For a durable SQLite journal, recovery skips it until the
+  reserving Store closes or its process exits and releases the slot.
   Startup recovery MUST tombstone only abandoned batches, never a batch owned by a live fork
   writer even if its runtime call is stalled. Tombstones and allocation evidence are retained,
   not published.
@@ -1993,8 +1996,9 @@ The reference host takes it as `placement.Backend` in
   does not report it) is refused with `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) instead,
   since a retry is refused alike. The backend tears the clone down best effort (a clone it
   cannot, such as one whose lease another caller holds, is logged at `WARN` naming the clone and its
-  tag for an operator to delete), and the host tombstones the unpublished batch (`OPS-27`). This
-  reads only fields the journal already has; a backend that does not need it ignores it.
+  tag for an operator to delete), and the host attempts to tombstone the unpublished batch
+  (`OPS-27`). This reads only fields the journal already has; a backend that does not need it
+  ignores it.
 - `RT-4j`: A runtime with dedicated per-session resources MAY implement
   `api.ResourceCleanupRuntime`. `CleanupKey` names the control plane as the runtime's configuration
   identifies it, not a harness alias; an empty key opts out. Two control planes configured alike
@@ -2048,7 +2052,8 @@ The reference host takes it as `placement.Backend` in
   (`RT-4h`) returns the child's from `Fork`, and the host records it on the child's
   `LIFECYCLE_FORK`. Teardown covers only compute the fork created: when `runtime/substrate` finds
   the clone replaced under the child's name before its resume, it leaves the replacement in place
-  and fails `ABORTED` (`api.ErrComputeBusy`). The host tombstones the unpublished batch (`OPS-27`).
+  and fails `ABORTED` (`api.ErrComputeBusy`). The host attempts to tombstone the unpublished batch
+  (`OPS-27`).
 - `RT-7`: `Stop` is destructive teardown and is not part of suspension. The reference host calls it
   only to roll back a failed fork fan-out (`OPS-27`), never for `DeleteSession` (`OPS-35`). It does
   not call `Stop` when a later step of `Exec` or `Resume` fails after `Create` or `Restore`
@@ -2244,7 +2249,8 @@ empty for that later work. Rollout is in §18.
   `ResumeActor` reports against the child's empty checkpoint, so a clone another caller resumed and
   captured before that resume is refused with `substrate.ErrActorBusy` (`ABORTED`) and logged at
   `WARN`; the clone is torn down best effort (a failed teardown is logged at `WARN` naming what it
-  leaves), the host tombstones the unpublished batch (`OPS-27`), and a retry clones a new child.
+  leaves), the host attempts to tombstone the unpublished batch (`OPS-27`), and a retry clones a
+  new child.
   This sees only what the response reports; it is no precondition on the resume. It fails closed: a capture whose `SUSPEND` append
   failed, another host's capture before its append, or a suspend outside sessions is refused too,
   and nothing in sessions recovers the session after it. One window remains: a crash, revert and
@@ -2616,7 +2622,8 @@ The reference implementation protects the integrity of the record, not access to
     on a separate `JOURNAL.fork-lock.N` slot file until Close or process exit. `Store.Close` refuses
     to close while any reservation is live; drain forks and retry. The daemon and embedded
     `agentctl` call `sqlitelog.Store.RecoverForks` before serving. Recovery only touches slots it
-    can lock; it skips live owners.
+    can lock; it skips slots still held by an open Store, even for ended forks whose tombstone
+    write failed.
     Multiple daemons can share the journal under SQLite's filesystem locking requirements. Treat
     slot files like SQLite's `-wal` and `-shm` files: never remove, rename, or replace them while any
     host has the journal open. Do not open a WAL journal through hard-link aliases; SQLite may use

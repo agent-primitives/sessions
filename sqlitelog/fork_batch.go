@@ -103,8 +103,9 @@ func (s *Store) PublishFork(ctx context.Context, batch string, prepare func([]Se
 
 // AbortFork ends a live fork and tombstones its batch, keeping journals and allocation evidence.
 // The caller must stop all runtime and publication work on the batch before calling AbortFork.
-// Even if the write fails, the batch no longer blocks Close; later recovery can retry the
-// tombstone. It is safe to retry; a batch which committed publication is no longer reserved.
+// If the tombstone write fails, the rows stay hidden and ACTIVE but no longer block Close.
+// For a durable journal, recovery skips the batch until the Store closes and releases its slot
+// (or the process exits). The caller can retry AbortFork; a published batch is no longer reserved.
 func (s *Store) AbortFork(ctx context.Context, batch string) error {
 	defer s.finishFork(batch)
 	return s.abortFork(ctx, batch)

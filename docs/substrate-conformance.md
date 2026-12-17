@@ -270,8 +270,10 @@ attached to as if it held the cloned RAM. The child now records the clone's UID 
   reports the same UID: the clone is `SUSPENDED` between the two calls, so it can be deleted and
   another actor created under the child's name, and `ResumeActor` resolves the name. Another UID
   is `substrate.ErrActorBusy` (`ABORTED`; the parent still holds its snapshot and a retry mints a
-  new child). The host tombstones the unpublished batch. The runtime leaves the replacement,
-  which this fork's resume may have woken, running. The Placer clones each child before it writes
+  new child). The host
+  [attempts to tombstone the unpublished batch](#fork-cloning-an-actor-from-a-durable-snapshot).
+  The runtime leaves the replacement, which this fork's resume may have woken, running.
+  The Placer clones each child before it writes
   the child's journal, so the UID is known when the marker is appended. The marker is already one
   per child, so no new record is needed; a separate per-child record was rejected because it would
   be a second append that can fail after the marker (leaving the gap) and a new event kind older
@@ -934,8 +936,9 @@ published the child, and the parent's checkpoint stands. `Fork` logs it at `WARN
 `memory_state_lost`). The runtime never handed the clone out, so it attempts the same teardown
 as for a clone that did not restore the parent's memory: `SuspendActor`, `DeleteActor` and
 `DeleteTag` of `fork-<child-uid>`, by name, on a context detached from the caller's. The host
-attempts to stop the earlier successful children and tombstones the unpublished batch. The parent
-keeps its `SUSPEND` and snapshot, so a retry at the parent's new head clones a new child. The teardown
+attempts to stop the earlier successful children and
+[tombstone the unpublished batch](#fork-cloning-an-actor-from-a-durable-snapshot).
+The parent keeps its `SUSPEND` and snapshot, so a retry at the parent's new head clones a new child. The teardown
 is best effort: when its `SuspendActor` fails, for example because the caller that captured the clone holds
 its lease, the clone and its tag stay, and the refusal and a second `WARN` (`failed to tear down a
 refused fork clone`) name the clone's UID and the tag. Delete that actor with `options.uid`, and the
@@ -1134,8 +1137,10 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   UIDs. Substrate's `Stop` does not check the actor UID. The host keeps the failed child's
   recorded claims and any unresolved attempts for reconciliation. SQLite can discard the
   reservation after a verified first-call busy refusal with no child effects. Otherwise failed
-  batches stay hidden and the host tombstones them. Startup recovery only tombstones abandoned
-  batches; it does not call `Stop`. Tombstoning does not reclaim compute or release tags.
+  batches stay hidden and the host attempts to tombstone them. If that write fails, the rows stay
+  hidden and `ACTIVE`; recovery skips them until the reserving Store closes or its process exits.
+  Startup recovery only tombstones abandoned batches; it does not call `Stop`. Tombstoning does
+  not reclaim compute or release tags.
 - The parent checkpoint is not part of that rollback, because it cannot be. Once a stateful fork
   reaches the point of snapshotting, the parent is cold with a SUSPEND event on its chain whether or
   not the children go on to provision. That is a recoverable state (`Resume` brings the parent back),

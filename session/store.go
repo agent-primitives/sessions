@@ -56,7 +56,8 @@ type SessionStore interface {
 	// prepare must not call back into the store. If it fails, the batch remains hidden.
 	PublishFork(ctx context.Context, batch string, prepare func([]sqlitelog.SessionInfo) error) error
 	// AbortFork ends a fork after runtime work has stopped and tombstones its still-reserved batch
-	// without making it visible. If the tombstone write fails, the hidden batch is recoverable.
+	// without making it visible. If the write fails, the batch stays hidden and ACTIVE. For a
+	// durable SQLite journal, recovery skips it until the reserving Store closes or the process exits.
 	AbortFork(ctx context.Context, batch string) error
 	// SessionInfo returns one session's metadata and its journal projections.
 	SessionInfo(uid string) (sqlitelog.SessionInfo, error)

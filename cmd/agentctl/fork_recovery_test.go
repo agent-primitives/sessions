@@ -4,8 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
-	"log/slog"
+	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,52 +15,35 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/agent-primitives/sessions/api"
-	v1 "github.com/agent-primitives/sessions/api/genpb"
-	"github.com/agent-primitives/sessions/client"
-	"github.com/agent-primitives/sessions/harness/echoagent"
-	"github.com/agent-primitives/sessions/runtime/local"
 	"github.com/agent-primitives/sessions/sqlitelog"
 )
 
 const embeddedForkCrash = 91
 
-type crashOnForkBackend struct{ *local.Backend }
-
-func (*crashOnForkBackend) Fork(context.Context, api.SnapshotRef, api.ForkOpts) (api.Incarnation, error) {
-	// ReserveFork has committed the entire batch. Exit before RPC rollback or Store.Close.
-	os.Exit(embeddedForkCrash)
-	return api.Incarnation{}, nil
-}
-
 func TestEmbeddedStartupRecoversInterruptedFork(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	const subprocessJournal = "AGENTCTL_TEST_FORK_CRASH_JOURNAL"
+	children := []sqlitelog.SessionMeta{{UID: "child-one"}, {UID: "child-two"}}
 	if journal := os.Getenv(subprocessJournal); journal != "" {
-		backend := &crashOnForkBackend{Backend: local.New(echoagent.Harness{})}
-		c, cleanup, err := dialEmbedded(&config{journal: journal, project: sqlitelog.DefaultProject}, slog.Default(), backend)
+		store, err := sqlitelog.Open(journal)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer cleanup()
-		parent, err := c.CreateSession(ctx, &v1.Session{})
-		if err != nil {
+		if _, err := store.ReserveFork(ctx, children); err != nil {
 			t.Fatal(err)
 		}
-		_, err = c.Fork(ctx, parent.GetMetadata().GetUid(), client.ForkOptions{Count: 2, Names: []string{"one", "two"}})
-		t.Fatalf("Fork returned without process exit: %v", err)
+		// Leave the committed reservation behind without AbortFork or Store.Close.
+		os.Exit(embeddedForkCrash)
 	}
 
 	journal := filepath.Join(t.TempDir(), "journal.db")
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestEmbeddedStartupRecoversInterruptedFork$")
 	cmd.Env = append(os.Environ(), subprocessJournal+"="+journal)
 	out, err := cmd.CombinedOutput()
-	if cmd.Process != nil {
-		_ = os.Remove(filepath.Join(os.TempDir(), fmt.Sprintf("agentctl-%d.sock", cmd.Process.Pid)))
-	}
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != embeddedForkCrash {
-		t.Fatalf("expected process exit inside runtime Fork: %v\n%s", err, out)
+		t.Fatalf("expected process exit after ReserveFork: %v\n%s", err, out)
 	}
 
 	db, err := sql.Open("sqlite", journal)
@@ -69,17 +51,21 @@ func TestEmbeddedStartupRecoversInterruptedFork(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	var children [2]string
-	for i, name := range []string{"one", "two"} {
-		err := db.QueryRowContext(ctx, `SELECT session FROM sessions
-			WHERE name=? AND fork_batch != '' AND deletion_state='ACTIVE'`, name).Scan(&children[i])
-		if err != nil {
-			t.Fatalf("after crash, missing hidden ACTIVE child %q: %v", name, err)
+	for _, child := range children {
+		uid := child.UID
+		var state string
+		if err := db.QueryRowContext(ctx, `SELECT deletion_state FROM sessions
+			WHERE session=? AND fork_batch != ''`, uid).Scan(&state); err != nil || state != string(api.DeletionActive) {
+			t.Fatalf("after crash, reserved child %s state = %q, %v; want %s", uid, state, err, api.DeletionActive)
 		}
 	}
 
 	// Reopen through the production embedded path, with no subsequent Fork to claim the slot.
-	c, cleanup, err := dial(&config{journal: journal, project: sqlitelog.DefaultProject})
+	cfg := commonFlags(flag.NewFlagSet("agentctl", flag.ContinueOnError))
+	if err := cfg.flags.Parse([]string{"--server=", "--journal", journal}); err != nil {
+		t.Fatal(err)
+	}
+	c, cleanup, err := dial(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +75,8 @@ func TestEmbeddedStartupRecoversInterruptedFork(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer view.Close()
-	for _, uid := range children {
+	for _, child := range children {
+		uid := child.UID
 		var state string
 		if err := db.QueryRowContext(ctx, `SELECT deletion_state FROM sessions WHERE session=?`, uid).Scan(&state); err != nil || state != string(api.DeletionPending) {
 			t.Errorf("after embedded restart, child %s state = %q, %v; want %s", uid, state, err, api.DeletionPending)

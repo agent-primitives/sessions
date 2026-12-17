@@ -181,22 +181,12 @@ func dial(cfg *config) (*client.Client, func(), error) {
 		return c, func() { _ = c.Close() }, nil
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	return dialEmbedded(cfg, logger, local.New(echoagent.Harness{}, local.WithLogger(logger)))
-}
-
-type embeddedBackend interface {
-	placement.Backend
-	Close() error
-}
-
-// dialEmbedded takes ownership of backend, including if startup fails.
-func dialEmbedded(cfg *config, logger *slog.Logger, backend embeddedBackend) (*client.Client, func(), error) {
 	store, err := sessionjournal.Open(cmdCtx, cfg.journal, cfg.project)
 	if err != nil {
-		_ = backend.Close()
 		return nil, nil, err
 	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	backend := local.New(echoagent.Harness{}, local.WithLogger(logger))
 	registry, err := placement.NewRegistry("echo", map[string]*placement.Placer{
 		"echo": placement.New(backend, echoagent.Model, placement.WithLogger(logger)),
 	})

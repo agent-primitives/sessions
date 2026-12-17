@@ -50,8 +50,9 @@ ledger does not grow by a row per turn. A Fork child's plan is recorded just bef
 Fork, without publishing the child. A journal records plans only through the optional
 `BeginPlannedAllocation` and `BeginUnpublishedAllocation`. If the first runtime call certifies
 it refused as busy without attempting a child resource mutation, the SQLite store drops the hidden
-reservation and its speculative plan. Otherwise, a failed batch keeps its hidden children,
-tombstones and ownership evidence for a future worker. The host attempts to stop children whose
+reservation and its speculative plan. Otherwise, a failed batch keeps its hidden children and
+ownership evidence for a future worker. If the tombstone write fails, the rows stay `ACTIVE` and
+recovery skips them until the reserving Store closes or its process exits. The host attempts to stop children whose
 runtime Fork succeeded, not children whose create outcome is unknown.
 
 ## Compatibility

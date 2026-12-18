@@ -71,6 +71,7 @@ allocation; its evidence is persisted. Resource confirmation/release never auto-
 Version 10 adds the resource plan tables. At startup the daemon and embedded `agentctl` call
 `Store.RecoverForks`, which tombstones only abandoned reservations. A SQLite write lock on a
 reusable `JOURNAL.fork-lock.N` slot distinguishes a live owner from abandonment without a timer.
+`JOURNAL.fork-lock.*` names are reserved; do not use them for another journal.
 A read-only slot causes recovery or reservation to fail rather than assume ownership. Treat
 these files like SQLite's `-wal` and `-shm` files: never remove, rename, or replace them while any
 host has the journal open. Do not open the journal through hard-link aliases; SQLite can use

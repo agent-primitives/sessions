@@ -15,4 +15,7 @@ category: Compatibility
   uses `AbortFork`.
 - `sqlitelog.Store.Close` can return `ErrForksInFlight` and leave the journal open. Drain active
   forks before retrying Close. Journal schema v12 requires stopping older writers before upgrading.
-  Do not remove, rename, or replace `JOURNAL.fork-lock.N` files while any writer has the journal open.
+  New `JOURNAL.fork-lock.N` files copy the journal's permission bits regardless of umask. Creating
+  them requires a filesystem that supports hard links. Every journal writer needs write access
+  to the slots; existing slots keep their permissions. Do not remove, rename, or replace these
+  files while any writer has the journal open.

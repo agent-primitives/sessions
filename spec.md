@@ -1537,7 +1537,8 @@ records only.
   come from the request only (never merged). `name` is `child_names[i]` or empty. `identity` is
   unset. `parent_uid` and `fork_seq` record lineage. Children are returned in creation order.
 - `OPS-27`: The host MUST durably reserve the entire batch after parent admission, prefix
-  verification and any required checkpoint, and before planning or allocating child compute.
+  verification and any required checkpoint, and before recording allocation attempts or allocating
+  child compute.
   A refusal during those checks writes no child rows or events. Until the host publishes after
   successful fan-out, `ListSessions` omits its children, `Replay` returns no records for them, and
   `GetSession`, `Exec`, `Resume`, `Fork`, and `DeleteSession` treat their UIDs as unknown. The

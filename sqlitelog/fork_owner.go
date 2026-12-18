@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -23,12 +24,42 @@ type forkOwnerLock struct {
 	tx   *sql.Tx
 }
 
+func ensureForkOwnerSlot(journal, slot string) error {
+	if _, err := os.Lstat(slot); !errors.Is(err, os.ErrNotExist) {
+		return err // Leave existing slots alone, even if they cannot be written.
+	}
+	info, err := os.Stat(journal)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(slot), ".fork-lock-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	// Set the mode before publishing the name, and close before any SQLite connection
+	// can lock the inode (closing another descriptor can drop process-scoped locks).
+	if err := errors.Join(f.Chmod(info.Mode().Perm()), f.Close()); err != nil {
+		return err
+	}
+	// Link publishes without replacing a slot that a concurrent creator already installed.
+	if err := os.Link(f.Name(), slot); !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
+}
+
 func lockForkOwner(ctx context.Context, path string, slot int) (lock *forkOwnerLock, err error) {
-	name := filepath.ToSlash(fmt.Sprintf("%s.fork-lock.%d", path, slot))
+	name := fmt.Sprintf("%s.fork-lock.%d", path, slot)
+	if err := ensureForkOwnerSlot(path, name); err != nil {
+		return nil, fmt.Errorf("sqlitelog: create fork owner slot %d: %w", slot, err)
+	}
+	name = filepath.ToSlash(name)
 	if !strings.HasPrefix(name, "/") { // A Windows drive path still needs the URI's leading slash.
 		name = "/" + name
 	}
-	dsn := (&url.URL{Scheme: "file", Path: name, RawQuery: "_txlock=immediate&_pragma=busy_timeout(0)"}).String()
+	// Only ensureForkOwnerSlot creates the file; SQLite must not create it with its default mode.
+	dsn := (&url.URL{Scheme: "file", Path: name, RawQuery: "mode=rw&_txlock=immediate&_pragma=busy_timeout(0)"}).String()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err

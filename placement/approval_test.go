@@ -376,7 +376,7 @@ func TestApprovalHandoffRefusesPeerDecisionBeforeCheckpoint(t *testing.T) {
 			ctl := newSuspendControl()
 			if operation == "Resume" {
 				seedPlacementApproval(t, log, "gate", api.EventApprovalResult)
-				har.placementGateHarness.run = resumeThenPark
+				har.run = resumeThenPark
 				ctl.actors[substrate.ActorRef{Atespace: "space", Name: "s"}] = &suspendActor{
 					status: substrate.StatusRunning, worker: true, uid: ctl.newUID(),
 				}
@@ -435,7 +435,7 @@ func TestApprovalHandoffRefusesPeerDecisionDuringCheckpointAdmission(t *testing.
 			ctl := newSuspendControl()
 			if operation == "Resume" {
 				seedPlacementApproval(t, log, "gate", api.EventApprovalResult)
-				har.placementGateHarness.run = resumeThenPark
+				har.run = resumeThenPark
 				ctl.actors[substrate.ActorRef{Atespace: "space", Name: "s"}] = &suspendActor{
 					status: substrate.StatusRunning, worker: true, uid: ctl.newUID(),
 				}

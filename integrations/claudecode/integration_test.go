@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -113,12 +114,9 @@ func TestReconstructionReplayRefusedBeforeClaudeStarts(t *testing.T) {
 	}
 }
 
-// TestFailedTurnOutputRecovers: a turn that fails on an error result journals Claude Code's error
-// text as OUTPUT before its ERROR. Replay re-runs only finished turns (END), so it skips this one
-// and starts nothing. The path that re-runs the turn against its recorded effects is Resume: on a
-// harness without the turn in memory, the re-run's OUTPUT matches the recorded one with no
-// divergence and the turn ends with the same failure.
-func TestFailedTurnOutputRecovers(t *testing.T) {
+// A failed turn retains Claude Code's error OUTPUT and ERROR. Replay skips the unfinished turn;
+// Resume refuses memory-tier re-entry even on a fresh harness without its execution-ID guard.
+func TestFailedTurnOutputRetainedOnRefusedResume(t *testing.T) {
 	t.Parallel()
 	const (
 		model  = "claude-test-model-1"
@@ -170,17 +168,17 @@ func TestFailedTurnOutputRecovers(t *testing.T) {
 		t.Fatalf("Replay started %d Claude processes", len(got))
 	}
 
-	resumed, err := c.Resume(t.Context(), remote)
-	if !resumed || err == nil || err.Error() != failed {
-		t.Fatalf("Resume = %v, %v; want true, %q", resumed, err, failed)
+	for range 2 {
+		resumed, err := c.Resume(t.Context(), remote)
+		if resumed || !errors.Is(err, controller.ErrUnsafeMemoryResume) {
+			t.Fatalf("Resume = %v, %v; want false, ErrUnsafeMemoryResume", resumed, err)
+		}
 	}
-	// Recovery served the recorded USAGE and OUTPUT and journaled only the failure.
-	after := log.Read(recs[len(recs)-1].Seq + 1)
-	if len(after) != 1 || after[0].Event.Kind != api.EventError || after[0].Event.Err.Description != failed {
-		t.Fatalf("records after Resume = %+v, want one ERROR %q", after, failed)
+	if after := log.Read(1); !reflect.DeepEqual(recs, after) {
+		t.Fatalf("refused Resume changed the recorded failure: %+v", after)
 	}
-	if got := starts(t, fresh); len(got) != 1 {
-		t.Fatalf("Resume started %d Claude processes, want 1", len(got))
+	if got := starts(t, fresh); len(got) != 0 {
+		t.Fatalf("Resume started %d Claude processes, want 0", len(got))
 	}
 	if err := store.Verify(); err != nil {
 		t.Fatal(err)

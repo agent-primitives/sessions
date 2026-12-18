@@ -7,7 +7,7 @@ toolchain go1.26.12
 require (
 	github.com/agent-primitives/sessions v0.5.0
 	golang.org/x/sys v0.51.0
-	google.golang.org/grpc v1.85.1
+	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )
 

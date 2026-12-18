@@ -1291,6 +1291,12 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		sourceFinished(err, "error_kind", placementErrorKind(err))
 		return err
 	}
+	if desc.Capabilities.Resumability == api.ResumabilityRequiresMemorySnapshot {
+		if err := controller.ValidateResumeState(recs, desc); err != nil {
+			sourceFinished(err, "error_kind", placementErrorKind(err))
+			return markJournalVerificationFailure(err)
+		}
+	}
 	ref := lastSuspendRef(recs, sessionUID)
 	sourceFinished(nil, "memory_snapshot", ref.Memory)
 	guard := &computeGuard{p: p, log: log, sessionUID: sessionUID, override: cfg.override}
@@ -1435,6 +1441,8 @@ func placementErrorKind(err error) string {
 		return "checkpointing"
 	case errors.Is(err, controller.ErrCheckpointIncompleteTurn):
 		return "checkpoint_incomplete_turn"
+	case errors.Is(err, controller.ErrUnsafeMemoryResume):
+		return "memory_resume_unsafe"
 	case errors.Is(err, api.ErrMemoryStateLost):
 		return "memory_state_lost"
 	case IsJournalVerificationFailure(err):

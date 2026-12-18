@@ -1064,7 +1064,8 @@ func (b *Backend) checkpointNotReady(name string, info ActorInfo) error {
 
 // Restore brings a suspended actor back from its held durable checkpoint, or reattaches to a running one.
 // Without a held checkpoint, default stateless backends and memory-tier Memory:false refs support
-// live recovery as-is. SnapshotRef.Memory is legacy evidence, not the descriptor's required fidelity.
+// attachment as-is. The controller separately refuses unsafe memory-tier turn re-entry.
+// SnapshotRef.Memory is legacy evidence, not the descriptor's required fidelity.
 func (b *Backend) Restore(ctx context.Context, ref api.SnapshotRef) (api.Incarnation, error) {
 	return b.RestoreInstance(ctx, ref, nil)
 }
@@ -1195,8 +1196,9 @@ func (b *Backend) requireRestoreSnapshot(ctx context.Context, ref api.SnapshotRe
 		}
 	}
 	if info.Status == StatusRunning {
-		// ResumeActor is a no-op: interrupted turns and dial retries keep the live actor, unless a
-		// memory-tier actor was resumed from a snapshot the journal did not record.
+		// ResumeActor is a no-op: attachment and dial retries keep the live actor, unless a
+		// memory-tier actor was resumed from a snapshot the journal did not record. Attachment
+		// does not authorize re-entering an interrupted memory turn; the controller gates that.
 		if memory {
 			if err := b.requireRecordedCheckpoint(ctx, ref.Local, info, ref, "nothing was resumed"); err != nil {
 				return false, fmt.Errorf("%w: %w", ErrSnapshotNotRestorable, err)

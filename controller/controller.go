@@ -750,6 +750,8 @@ func controllerErrorKind(err error) string {
 		return "unmediated_tool_call"
 	case errors.Is(err, ErrUnansweredToolCall):
 		return "unanswered_tool_call"
+	case errors.Is(err, ErrUnsafeMemoryResume):
+		return "memory_resume_unsafe"
 	case errors.Is(err, ErrToolPolicyRefused):
 		return "tool_policy_refused"
 	case errors.Is(err, context.Canceled):

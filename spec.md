@@ -833,6 +833,20 @@ concerns host-executed tools and applies to both classes.
 - `EXE-26`: Recovery of a fork child MUST refuse an unresolved tool intent copied from before the
   child's `LIFECYCLE_FORK` (`ErrInheritedToolIntent`, `FAILED_PRECONDITION`), before `Describe`,
   run, or any append.
+- `EXE-46`: Recovery MUST NOT re-enter an ordinary unfinished `REQUIRES_MEMORY_SNAPSHOT`
+  execution. Retained or restored RAM may already contain mutations absent from the journal;
+  serving recorded effects cannot make re-entry safe. Refuse before `Harness.Run` and without
+  appending `ERROR`, `END`, or `RESUME` (`ErrUnsafeMemoryResume`, `FAILED_PRECONDITION`, reason
+  `MEMORY_RESUME_UNSAFE`). This applies to both harness classes, identity-less legacy turns,
+  zero-effect turns, and receipted approval gates without `END`. The exception is an owned,
+  decided, unreceipted gate's continuation (`APR-16`); pending request repair/park and inherited
+  intent refusal still perform no Run. Every selected invocation that would Run MUST successfully
+  `Describe` its harness, including identity-less legacy recovery. Empty/completed recovery
+  retains `EXE-20`. Placement MUST preflight this rule against its admitted memory descriptor and
+  verified journal before Restore, allocation tracking, or fencing; the controller MUST repeat
+  the classification against its own verified journal and supplied harness. A late refusal can
+  follow runtime I/O and retains `RT-7` handling. Neither actor status nor `SnapshotRef.Memory`
+  authorizes re-entry. This is not a cross-host execution lease or a rollback of the failed turn.
 - TODO(spike): The code labels Resume recovery as invariant `I4`; docs/architecture.md and
   docs/concepts.md use `I4` for "memory restore is not replay" and add an `I5`. Which numbering is
   authoritative?
@@ -956,10 +970,9 @@ fails closed. The class concerns model calls only; tool `Mediation` (§9.1) is i
     `UNMEDIATED` before its first run; omission retains the legacy mediated behavior, so the
     declaration must be truthful. Reading the log with the `Replay` RPC and verifying the chain
     (§7.3) are unaffected.
-- `EXE-42`: An unmediated harness MUST NOT continue or re-run an interrupted execution. Recovery
-  (§8.6) re-invokes the harness with that execution's `Start`, serves its recorded effects, then
-  goes live (`EXE-21`); for an unmediated harness the live part calls the provider again and
-  repeats side effects the log does not record. A harness given a `Start` whose `execution_id`
+- `EXE-42`: An unmediated harness MUST NOT continue or re-run an interrupted execution. The host
+  refuses ordinary memory-tier recovery before Run (`EXE-46`). For callers using older hosts or
+  invoking a harness directly, a harness given a `Start` whose `execution_id`
   names an execution it already started MUST fail the run without calling its model, so the
   execution stays incomplete (`EXE-23`), and the caller re-prompts with a new `Exec` (§11.4), which
   starts a new execution. The exception is an execution the harness left parked at an approval
@@ -1260,9 +1273,10 @@ fails closed. The class concerns model calls only; tool `Mediation` (§9.1) is i
   - A denial returns the `APPROVAL_DENIED` receipt without calling the executor; an approval is
     host executed (`APR-14`). Later effects take the live path.
   - Call ids recorded before the gate stay used (`APR-2`, `TOOL-3`) although they are not served.
-  - Legacy executions, a gate that already has its receipt, and reconstruction replay serve from
-    the first effect as before; a memory-tier harness has no recovery path for a receipted gate
-    whose execution has no `END`.
+  - A memory-tier gate that already has its receipt but no execution `END` is refused before Run
+    (`EXE-46`), as is ordinary unfinished legacy memory recovery. Reconstruction replay is
+    unchanged. Gate continuation relies on the harness's re-entry contract: the first sink call
+    check cannot detect private RAM mutations before that call and does not roll back failed retries.
 - Requests and snapshots are retained indefinitely.
 
 ### 10.5 Close
@@ -1308,10 +1322,9 @@ records only.
   The host appends no `EVENT_END` for the closed execution, so `Resume` or input-less `Exec`
   re-drives it: a harness that re-issues the call is served the decision and receipt (`APR-11`) and
   can finish the turn; a harness that diverges fails that recovery (`ErrReplayDiverged`) and `Exec`
-  stays admitted. A `REQUIRES_MEMORY_SNAPSHOT` harness restored at the gate is the exception
-  (`APR-16`): recovery serves it from the execution's first effect, so unless the gate is that
-  effect, its re-issued call is refused (normally `ErrApprovalUnavailable`), that recovery fails
-  and leaves the receipt, and `Exec` with inputs is the session's route. `CloseApproval` does not
+  stays admitted. A `REQUIRES_MEMORY_SNAPSHOT` harness is the exception: recovery of the receipted
+  unfinished execution is refused before Run (`EXE-46`), even if the gate is its first effect.
+  `Exec` with inputs remains available but does not roll back earlier RAM mutations or effects. `CloseApproval` does not
   resume compute; the caller calls `Exec` or `Resume`.
   TODO(spike): Should a close also end the closed execution with `EVENT_END` or `EVENT_ERROR`?
 
@@ -1637,7 +1650,7 @@ or an unclassified error may supply none.
 | Code | Condition → reason (first matching condition within the code wins) |
 |---|---|
 | `ABORTED` | Append-CAS conflict → `STALE_CURSOR`; local session contention → `SESSION_BUSY`; fork snapshot superseded → `SNAPSHOT_SUPERSEDED`; compute contention → `COMPUTE_BUSY`; checkpoint in progress → `CHECKPOINT_IN_PROGRESS`; superseded writer fence → `FENCED` |
-| `FAILED_PRECONDITION` | Deleted session → `SESSION_DELETED`; incomplete memory checkpoint boundary → `CHECKPOINT_INCOMPLETE_TURN`; lost memory-tier state → `MEMORY_STATE_LOST`; refused runtime checkpoint → `CHECKPOINT_INVALID`; known invalid compute configuration → `COMPUTE_CONFIG_INVALID` |
+| `FAILED_PRECONDITION` | Deleted session → `SESSION_DELETED`; incomplete memory checkpoint boundary → `CHECKPOINT_INCOMPLETE_TURN`; unsafe memory-tier turn recovery → `MEMORY_RESUME_UNSAFE`; lost memory-tier state → `MEMORY_STATE_LOST`; refused runtime checkpoint → `CHECKPOINT_INVALID`; known invalid compute configuration → `COMPUTE_CONFIG_INVALID` |
 | `UNAVAILABLE` | Checkpoint uploading → `CHECKPOINT_PENDING`; unreachable harness → `HARNESS_UNAVAILABLE`; compute unavailable → `COMPUTE_UNAVAILABLE` |
 | `RESOURCE_EXHAUSTED` | No eligible compute capacity → `COMPUTE_RESOURCE_EXHAUSTED` |
 
@@ -2174,15 +2187,16 @@ empty for that later work. Rollout is in §18.
   this change recorded `Memory: true` on every Substrate suspend, including stateless actors.
   A RESUMING or SUSPENDING actor is `api.ErrComputeBusy` (`ABORTED`) before other checks. A
   RUNNING actor keeps the no-op resume, so a repeated Resume, a Resume retried after a failed dial
-  and interrupted-turn recovery after an earlier Suspend succeed; for memory tier, a nonempty
+  and stateless interrupted-turn recovery after an earlier Suspend succeed. Ordinary interrupted
+  memory-tier turns are refused before Restore (`EXE-46`); for memory tier, a nonempty
   observed UID that differs from the nonempty recorded one is `api.ErrMemoryStateLost` before the
   resume. For a stateless or VOLUMES-only backend, held URI refs are checked only against a
   SUSPENDED actor, which must hold exactly that durable checkpoint: a stale ref wraps
   `substrate.ErrSnapshotNotRestorable` and `api.ErrInvalidCheckpoint` (`FAILED_PRECONDITION`), so
   inspect and explicitly Suspend again rather than retry it. Control-read refusals are `INTERNAL`.
   Default stateless empty-URI recovery ignores the legacy Memory bit; memory-descriptor no-held
-  recovery (`Memory:false`) remains available, including interrupted turns and fork children, for
-  an actor that holds no capture of its own. VOLUMES-only requires a held URI. Suspended fidelity
+  attachment (`Memory:false`) remains available for an actor that holds no capture of its own,
+  but cannot authorize unsafe turn re-entry (`EXE-46`). VOLUMES-only requires a held URI. Suspended fidelity
   admission still applies to every recovery path. Create/Exec check fidelity/readiness; for a
   memory tier they also compare the journal's recorded checkpoint (`RT-4i`, below).
   Memory-required non-MEMORY evidence also wraps `api.ErrMemoryStateLost`. GetActor must report

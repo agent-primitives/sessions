@@ -178,14 +178,9 @@ func (b *resumeRestoreProbe) Restore(ctx context.Context, ref api.SnapshotRef) (
 func TestCheckedResumeRestoreRefusesConcurrentMemoryFork(t *testing.T) {
 	store := newSuspendStore(t)
 	log := store.Session("s")
-	seedPlacementApproval(t, log, "mem", api.EventExecutionStart)
+	seedPlacementApproval(t, log, "mem", api.EventApprovalResult)
 	call := placementGateCall()
-	call.Mediation = api.MediationControllerMediated
-	fence := suspendRecords(t, log)[0].Fence
-	if _, err := log.Append(1, fence, api.Event{Kind: api.EventToolCall, ExecutionID: "e1", ToolCall: &call}); err != nil {
-		t.Fatal(err)
-	}
-	expected := int64(2)
+	expected := int64(4)
 	desc := memDescriptor
 	desc.Version = "v1"
 	var runs, effects atomic.Int32

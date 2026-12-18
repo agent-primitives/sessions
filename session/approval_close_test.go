@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -21,6 +22,45 @@ import (
 
 func publicClose(uid string) *v1.CloseApprovalRequest {
 	return &v1.CloseApprovalRequest{Session: uid, ExecutionId: "execution", ToolCallId: "call", RequestSeq: 3}
+}
+
+func TestClosedMemoryGateRefusesResumeAndInputlessExec(t *testing.T) {
+	store := openStore(t, ":memory:")
+	h := &publicGateHarness{}
+	r, b := handoffAdmissionRegistry(t, h)
+	c := serveRegistry(t, store, r)
+	if err := store.PutSession(sqlitelog.SessionMeta{UID: "s", Harness: "gate"}); err != nil {
+		t.Fatal(err)
+	}
+	log := store.Session("s")
+	seedPublicGate(t, log, "gate", api.EventApprovalRequest)
+	if _, err := c.CloseApproval(t.Context(), publicClose("s")); err != nil {
+		t.Fatal(err)
+	}
+	before, err := log.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, operation := range []string{"Resume", "Exec"} {
+		var err error
+		if operation == "Resume" {
+			_, err = c.Resume(t.Context(), &v1.ResumeRequest{Session: "s"})
+		} else {
+			_, err = collectPublicExec(c, &v1.ExecRequest{Session: "s"})
+		}
+		st := status.Convert(err)
+		if st.Code() != codes.FailedPrecondition || st.Message() != "resume: interrupted memory-tier execution cannot be safely re-entered" || len(st.Details()) != 1 {
+			t.Fatalf("%s = %v", operation, err)
+		}
+		info, ok := st.Details()[0].(*errdetails.ErrorInfo)
+		if !ok || info.Domain != "agentsessions" || info.Reason != "MEMORY_RESUME_UNSAFE" {
+			t.Fatalf("details = %v", st.Details())
+		}
+	}
+	after, err := log.Read(1)
+	if err != nil || !reflect.DeepEqual(before, after) || h.runs.Load() != 0 || b.restores.Load() != 0 || b.creates.Load() != 0 || b.snapshots.Load() != 0 {
+		t.Fatalf("refusal changed journal or compute: %v", err)
+	}
 }
 
 func TestCloseApprovalPublicValidation(t *testing.T) {

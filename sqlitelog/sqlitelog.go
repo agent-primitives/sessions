@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -91,8 +92,9 @@ CREATE INDEX IF NOT EXISTS sessions_project_created
 // ledger and inventory completeness/evidence columns; version 8 marks a journal whose
 // APPROVAL_RESULT records may carry a verified approver; version 9 adds execution outcomes;
 // version 10 records immutable backend resource identity for cleanup attempts; version 11 marks a
-// journal whose MODEL_CALL and provider-result OUTPUT records may carry ID-correlation fields.
-const SchemaVersion = 11
+// journal whose MODEL_CALL and provider-result OUTPUT records may carry ID-correlation fields;
+// version 12 adds hidden fork batches and their recovery owner slots.
+const SchemaVersion = 12
 
 // migrations[i] moves a database from version i+1 to i+2, inside the migration transaction. The
 // array length is tied to SchemaVersion, so bumping one without the other does not compile.
@@ -107,6 +109,7 @@ var migrations = [SchemaVersion - 1]func(*sql.Tx) error{
 	migrateV8ToV9,
 	migrateCleanupIdentity,
 	migrateV10ToV11,
+	migrateV11ToV12,
 }
 
 // migrateV7ToV8 changes no table and rewrites no event. The stamp alone is the change: this build
@@ -316,6 +319,10 @@ func WithDefaultProject(project string) Option {
 type Store struct {
 	db             *sql.DB
 	defaultProject string
+	forkOwnerMu    sync.Mutex
+	forkOwner      int
+	forkLock       *forkOwnerLock
+	liveForks      map[string]struct{} // batch IDs guarded by forkOwnerMu
 }
 
 // Open opens (creating if needed) the sqlite database at path and migrates it to SchemaVersion.
@@ -408,8 +415,22 @@ func immediateDSN(path string) string {
 	return path[:pos+1] + param + "&" + query
 }
 
-// Close closes the underlying database.
-func (s *Store) Close() error { return s.db.Close() }
+// Close closes the journal and releases fork reservation ownership. If there is a live fork
+// reservation, Close returns ErrForksInFlight without closing the store or releasing its slot.
+// Stop admitting requests and retry Close after the in-flight forks finish.
+func (s *Store) Close() error {
+	s.forkOwnerMu.Lock()
+	defer s.forkOwnerMu.Unlock()
+	if len(s.liveForks) != 0 {
+		return ErrForksInFlight
+	}
+	err := s.db.Close()
+	if s.forkLock != nil {
+		err = errors.Join(err, s.forkLock.close())
+		s.forkLock = nil
+	}
+	return err
+}
 
 const (
 	// busyTimeoutPragma makes ordinary statements wait for a contended write lock instead of

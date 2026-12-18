@@ -45,10 +45,20 @@ import (
 type SessionStore interface {
 	// SessionLog returns the journal of session uid. Obtaining the handle writes nothing.
 	SessionLog(uid string) eventlog.SessionJournal
-	// ForkSessionLog returns the journal of a fork child that is not yet published: meta is
-	// committed with the child's first fence (NewFence), so a refused or unprovisioned clone leaves
-	// no session behind.
-	ForkSessionLog(meta sqlitelog.SessionMeta) eventlog.SessionJournal
+	// IsSessionPublished reports whether a row exists and is public, including after deletion,
+	// without decoding metadata or journal projections.
+	IsSessionPublished(ctx context.Context, uid string) (bool, error)
+	// ReserveFork durably creates all children or none. Children stay hidden from public reads and
+	// deletion until PublishFork commits the entire batch. A successful reservation must remain
+	// owned through publication or the end of AbortFork.
+	ReserveFork(ctx context.Context, children []sqlitelog.SessionMeta) (string, error)
+	// PublishFork calls prepare with every child's metadata in reservation order before commit.
+	// prepare must not call back into the store. If it fails, the batch remains hidden.
+	PublishFork(ctx context.Context, batch string, prepare func([]sqlitelog.SessionInfo) error) error
+	// AbortFork ends a fork after runtime work has stopped and tombstones its still-reserved batch
+	// without making it visible. If the write fails, the batch stays hidden and ACTIVE. For a
+	// durable SQLite journal, recovery skips it until the reserving Store closes or the process exits.
+	AbortFork(ctx context.Context, batch string) error
 	// SessionInfo returns one session's metadata and its journal projections.
 	SessionInfo(uid string) (sqlitelog.SessionInfo, error)
 	// ListSessions returns one project's ACTIVE sessions, newest first, filtered by owner when
@@ -104,6 +114,15 @@ var (
 	_ SessionStore = (*sqlitelog.Store)(nil)
 	_ HarnessStore = (*sqlitelog.Store)(nil)
 )
+
+// forkDiscardStore is the optional no-effect path. DiscardFork removes a still-owned,
+// unpublished reservation and its speculative allocation plan atomically. On failure (or if
+// the store does not implement it), Service falls back to AbortFork.
+type forkDiscardStore interface {
+	DiscardFork(ctx context.Context, batch string) error
+}
+
+var _ forkDiscardStore = (*sqlitelog.Store)(nil)
 
 // traceLinkStore is the optional SessionStore half that records each session's latest traced
 // operation, so the next one can link to it. *sqlitelog.Store has it. ExchangeTraceParent must read

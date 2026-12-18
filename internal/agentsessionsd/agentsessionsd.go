@@ -54,6 +54,7 @@ import (
 	"github.com/agent-primitives/sessions/harness/chatagent"
 	"github.com/agent-primitives/sessions/harness/echoagent"
 	"github.com/agent-primitives/sessions/internal/modelconfig"
+	"github.com/agent-primitives/sessions/internal/sessionjournal"
 	"github.com/agent-primitives/sessions/internal/version"
 	"github.com/agent-primitives/sessions/model/openai"
 	"github.com/agent-primitives/sessions/observability"
@@ -300,9 +301,9 @@ func Run(args []string, opts ...Option) error {
 		}
 	}
 
-	store, err := sqlitelog.Open(*journal, sqlitelog.WithDefaultProject(*project))
+	store, err := sessionjournal.Open(context.Background(), *journal, *project)
 	if err != nil {
-		return fmt.Errorf("open journal %s: %w", *journal, err)
+		return err
 	}
 	defer func() { _ = store.Close() }()
 

@@ -1028,6 +1028,9 @@ func TestStatelessForkBusyOmitsControlClientText(t *testing.T) {
 			if msg := err.Error(); strings.Contains(msg, substrateText) || !strings.Contains(msg, "create fork child space/child") {
 				t.Fatalf("err=%q, want the fork child named without the ControlClient's text", msg)
 			}
+			if _, ok := err.(*api.ForkBusyNoEffect); ok {
+				t.Fatalf("stateless Fork busy was marked effect-free after Create: %v", m.calls)
+			}
 		})
 	}
 }
@@ -1281,10 +1284,15 @@ const substrateText = "substrate-said: detail-7f3a"
 func TestForkRefusalsOmitControlClientText(t *testing.T) {
 	busy := fmt.Errorf("%w: space/x: rpc error: code = Aborted desc = %s", substrate.ErrActorBusy, substrateText)
 	for _, tc := range []struct {
-		name  string
-		setup func(m *mockCloner) error // fails one call with the error it returns
-		want  error
+		name     string
+		setup    func(m *mockCloner) error // fails one call with the error it returns
+		want     error
+		noEffect bool
 	}{
+		{name: "parent busy before the tag", want: api.ErrComputeBusy, noEffect: true, setup: func(m *mockCloner) error {
+			m.getErr = busy
+			return busy
+		}},
 		{name: "parent gone before the tag", want: api.ErrMemoryStateLost, setup: func(m *mockCloner) error {
 			m.getErr = fmt.Errorf("%w: space/parent: %s", substrate.ErrActorNotFound, substrateText)
 			return m.getErr
@@ -1327,6 +1335,12 @@ func TestForkRefusalsOmitControlClientText(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), substrateText) {
 				t.Fatalf("err=%q carries the ControlClient's text", err)
+			}
+			if _, ok := err.(*api.ForkBusyNoEffect); ok != tc.noEffect {
+				t.Fatalf("Fork no-effect marker = %t, want %t; got calls %v", ok, tc.noEffect, m.calls)
+			}
+			if tc.noEffect && !reflect.DeepEqual(m.calls, []string{"get:parent"}) {
+				t.Fatalf("no-effect Fork called %v, want only GetActor on parent", m.calls)
 			}
 		})
 	}

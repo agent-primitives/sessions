@@ -45,6 +45,7 @@ import (
 	v1 "github.com/agent-primitives/sessions/api/genpb"
 	"github.com/agent-primitives/sessions/client"
 	"github.com/agent-primitives/sessions/harness/echoagent"
+	"github.com/agent-primitives/sessions/internal/sessionjournal"
 	"github.com/agent-primitives/sessions/internal/version"
 	"github.com/agent-primitives/sessions/observability"
 	"github.com/agent-primitives/sessions/observability/otelsetup"
@@ -180,7 +181,7 @@ func dial(cfg *config) (*client.Client, func(), error) {
 		return c, func() { _ = c.Close() }, nil
 	}
 
-	store, err := sqlitelog.Open(cfg.journal, sqlitelog.WithDefaultProject(cfg.project))
+	store, err := sessionjournal.Open(cmdCtx, cfg.journal, cfg.project)
 	if err != nil {
 		return nil, nil, err
 	}

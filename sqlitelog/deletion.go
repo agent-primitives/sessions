@@ -32,43 +32,13 @@ func (s *Store) DeleteSession(ctx context.Context, uid string) (SessionInfo, err
 		return fail("begin", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	info, err := txSessionInfo(ctx, tx, uid)
+	info, err := txSessionInfo(ctx, tx, uid, false)
 	if err != nil {
 		return fail("read", err)
 	}
-	switch info.DeletionState {
-	case api.DeletionPending:
-		return info, nil
-	case api.DeletionActive:
-	default:
-		return fail("state", eventlog.ErrDeleted)
-	}
-	var fence int64
-	if err := tx.QueryRowContext(ctx, `SELECT fence FROM sessions WHERE session = ?`, uid).Scan(&fence); err != nil {
-		return fail("read fence", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return fail("before append", err)
-	}
-	now := time.Now()
-	record, _, err := appendRecord(ctx, tx, uid, info.LastSeq, fence+1, api.Event{
-		Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleDelete},
-		Timestamp: now, SchemaVersion: 1,
-	})
+	out, err := tombstoneSession(ctx, tx, info)
 	if err != nil {
-		return fail("append intent", err)
-	}
-	// Like projectApproval, DELETE must not restore reporting over a gap left by an
-	// older writer. Keep the cursor and suppression in this context-bound metadata write.
-	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET deletion_state = ?, deletion_requested_at = ?,
-		deletion_seq = ?, approval_corrupt = CASE WHEN last_seq != ? THEN 1 ELSE approval_corrupt END,
-		last_seq = ?, fence = ?, updated_at = ? WHERE session = ?`,
-		string(api.DeletionPending), now.UnixNano(), record.Seq, info.LastSeq, record.Seq, record.Fence, now.UnixNano(), uid); err != nil {
-		return fail("update intent", err)
-	}
-	out, err := txSessionInfo(ctx, tx, uid)
-	if err != nil {
-		return fail("read intent", err)
+		return fail("tombstone", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fail("commit intent", err)
@@ -76,8 +46,43 @@ func (s *Store) DeleteSession(ctx context.Context, uid string) (SessionInfo, err
 	return out, nil
 }
 
-func txSessionInfo(ctx context.Context, tx *sql.Tx, uid string) (SessionInfo, error) {
-	info, err := scanSession(tx.QueryRowContext(ctx, sessionSelect+` WHERE s.session = ?`, uid))
+func tombstoneSession(ctx context.Context, tx *sql.Tx, info SessionInfo) (SessionInfo, error) {
+	uid := info.UID
+	switch info.DeletionState {
+	case api.DeletionPending:
+		return info, nil
+	case api.DeletionActive:
+	default:
+		return SessionInfo{}, eventlog.ErrDeleted
+	}
+	var fence int64
+	if err := tx.QueryRowContext(ctx, `SELECT fence FROM sessions WHERE session = ?`, uid).Scan(&fence); err != nil {
+		return SessionInfo{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return SessionInfo{}, err
+	}
+	now := time.Now()
+	record, _, err := appendRecord(ctx, tx, uid, info.LastSeq, fence+1, api.Event{
+		Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleDelete},
+		Timestamp: now, SchemaVersion: 1,
+	})
+	if err != nil {
+		return SessionInfo{}, fmt.Errorf("append intent: %w", err)
+	}
+	// Like projectApproval, DELETE must not restore reporting over a gap left by an
+	// older writer. Keep the cursor and suppression in this context-bound metadata write.
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET deletion_state = ?, deletion_requested_at = ?,
+		deletion_seq = ?, approval_corrupt = CASE WHEN last_seq != ? THEN 1 ELSE approval_corrupt END,
+		last_seq = ?, fence = ?, updated_at = ? WHERE session = ?`,
+		string(api.DeletionPending), now.UnixNano(), record.Seq, info.LastSeq, record.Seq, record.Fence, now.UnixNano(), uid); err != nil {
+		return SessionInfo{}, fmt.Errorf("update intent: %w", err)
+	}
+	return txSessionInfo(ctx, tx, uid, true)
+}
+
+func txSessionInfo(ctx context.Context, tx *sql.Tx, uid string, includeHidden bool) (SessionInfo, error) {
+	info, err := scanSession(tx.QueryRowContext(ctx, sessionSelect+` WHERE s.session = ? AND (? OR s.fork_batch = '')`, uid, includeHidden))
 	if errors.Is(err, sql.ErrNoRows) {
 		return SessionInfo{}, fmt.Errorf("%w: %s", ErrSessionNotFound, uid)
 	}

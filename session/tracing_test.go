@@ -15,8 +15,10 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/agent-primitives/sessions/api"
@@ -191,7 +193,7 @@ type blockSecondCloneBackend struct {
 func (b *blockSecondCloneBackend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOpts) (api.Incarnation, error) {
 	b.calls++
 	if b.calls == 2 {
-		b.first <- b.firstChild // the first child is cloned and published
+		b.first <- b.firstChild // the first child is cloned but hidden
 		select {
 		case <-b.release:
 		case <-ctx.Done():
@@ -203,10 +205,8 @@ func (b *blockSecondCloneBackend) Fork(ctx context.Context, ref api.SnapshotRef,
 	return b.Backend.Fork(ctx, ref, opts)
 }
 
-// TestForkChildChainsOperationsDuringFanout checks that a child operation that runs while its
-// fork is still fanning out links to the fork, and that the fork does not later hide it from the
-// child's next operation.
-func TestForkChildChainsOperationsDuringFanout(t *testing.T) {
+// The child's first admitted operation links back to the fork; the next links to that operation.
+func TestForkChildChainsOperationsAfterPublication(t *testing.T) {
 	rec := tracetest.NewSpanRecorder()
 	prevTP, prevProp := otel.GetTracerProvider(), otel.GetTextMapPropagator()
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
@@ -233,21 +233,20 @@ func TestForkChildChainsOperationsDuringFanout(t *testing.T) {
 		forked <- err
 	}()
 	child := <-backend.first
-	// The child is reachable, as through ListSessions, before the fork finishes.
-	cur, err := c.GetSession(t.Context(), &v1.GetSessionRequest{Uid: child})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := c.GetSession(t.Context(), &v1.GetSessionRequest{Uid: child}); status.Code(err) != codes.NotFound {
+		t.Errorf("Get during fan-out = %v, want NotFound", err)
 	}
-	execOutputs(t, c, child, "during", cur.GetLastSeq())
 	release.Do(func() { close(backend.release) })
 	if err := <-forked; err != nil {
 		t.Fatal(err)
 	}
-	cur, err = c.GetSession(t.Context(), &v1.GetSessionRequest{Uid: child})
-	if err != nil {
-		t.Fatal(err)
+	for _, input := range []string{"first", "next"} {
+		cur, err := c.GetSession(t.Context(), &v1.GetSessionRequest{Uid: child})
+		if err != nil {
+			t.Fatal(err)
+		}
+		execOutputs(t, c, child, input, cur.GetLastSeq())
 	}
-	execOutputs(t, c, child, "after", cur.GetLastSeq())
 
 	var fork sdktrace.ReadOnlySpan
 	var execs []sdktrace.ReadOnlySpan
@@ -267,9 +266,9 @@ func TestForkChildChainsOperationsDuringFanout(t *testing.T) {
 		return len(links) == 1 && links[0].SpanContext.SpanID() == prev.SpanContext().SpanID()
 	}
 	if !linksTo(execs[0], fork) {
-		t.Fatalf("exec during the fan-out has links %v, want the fork", execs[0].Links())
+		t.Fatalf("first child Exec has links %v, want the fork", execs[0].Links())
 	}
 	if !linksTo(execs[1], execs[0]) {
-		t.Fatalf("exec after the fork has links %v, want the exec during the fan-out", execs[1].Links())
+		t.Fatalf("second child Exec has links %v, want the first Exec", execs[1].Links())
 	}
 }

@@ -68,12 +68,20 @@ var ErrCheckpointPending = errors.New("runtime: checkpoint upload is pending")
 
 // ErrComputeBusy reports that the session's compute is in the middle of another operation (another
 // host resuming or suspending it, say), so the backend could not place onto it or act on it right
-// now. Nothing was journaled, and the state settles on its own, so the session service reports it
-// as ABORTED and the caller retries. A stateful Fork also returns it when another caller replaced
-// or captured the child compute it just created before it could resume it: no child is created,
-// and the parent keeps the SUSPEND the fork took and its snapshot, so a retried Fork clones a new
-// child.
+// now. The session service reports it as ABORTED. A Fork can return it after attempting child
+// effects, leaving hidden DELETE records for cleanup and a committed parent SUSPEND if a
+// checkpoint was taken. Only ForkBusyNoEffect certifies that the runtime call attempted no
+// child resource mutation.
 var ErrComputeBusy = errors.New("runtime: compute is busy with another operation")
+
+// ForkBusyNoEffect is a Runtime.Fork refusal that wraps ErrComputeBusy and certifies that
+// this call attempted no child resource mutation. Return it directly with a zero Incarnation,
+// never after an ambiguous provider response or after best-effort teardown. Other busy errors
+// do not carry this assurance. The host can use it to discard an otherwise untouched batch.
+type ForkBusyNoEffect struct{ Err error }
+
+func (e *ForkBusyNoEffect) Error() string { return e.Err.Error() }
+func (e *ForkBusyNoEffect) Unwrap() error { return e.Err }
 
 // Runtime is the compute/sandbox SPI. Pod, Kata Pod Sandboxing, Cloud Hypervisor,
 // Dragonball, Hyperlight, and agent-substrate all implement it. There is no gVisor
@@ -120,8 +128,9 @@ type Runtime interface {
 	// and relies on the host replaying the child's copied log prefix. Implementations must not leak a
 	// partially-provisioned child: on any failure after the child exists, tear it down before returning.
 	// A backend that finds ref no longer held by the parent returns an error wrapping
-	// ErrSnapshotSuperseded. The host records the returned ComputeInstance on the child's FORK
-	// marker, and compares the child's compute with it until the child's first turn records one.
+	// ErrSnapshotSuperseded. A busy refusal can use ForkBusyNoEffect only if the implementation
+	// attempted no child resource mutation. The host records the returned ComputeInstance on the
+	// child's FORK marker, and compares the child's compute with it until its first turn records one.
 	Fork(ctx context.Context, ref SnapshotRef, opts ForkOpts) (Incarnation, error)
 
 	// Stop is destructive teardown: it destroys the incarnation and frees its dedicated compute.

@@ -1,6 +1,7 @@
 package sqlitelog
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"errors"
@@ -211,11 +212,23 @@ SELECT s.session, s.project, s.name, s.harness, s.model, s.parent_uid, s.fork_se
 FROM sessions s LEFT JOIN approval_executions a
   ON a.session = s.session AND a.execution_id = s.latest_execution`
 
+// IsSessionPublished reports whether uid exists and is public, including after deletion.
+// It does not read metadata or journal projections, so audit reads do not depend on those.
+func (s *Store) IsSessionPublished(ctx context.Context, uid string) (bool, error) {
+	var published bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM sessions WHERE session = ? AND fork_batch = ''
+	)`, uid).Scan(&published); err != nil {
+		return false, fmt.Errorf("sqlitelog: check publication of session %q: %w", uid, err)
+	}
+	return published, nil
+}
+
 // SessionInfo returns one session's metadata together with its derived log cursor and compute
 // state.
 func (s *Store) SessionInfo(uid string) (SessionInfo, error) {
 	row := s.db.QueryRow(sessionSelect+`
-		WHERE s.session = ?`, uid)
+		WHERE s.session = ? AND s.fork_batch = ''`, uid)
 	info, err := scanSession(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SessionInfo{}, fmt.Errorf("%w: %s", ErrSessionNotFound, uid)
@@ -251,7 +264,7 @@ func (s *Store) ListSessions(opts ListOptions) (SessionPage, error) {
 	}
 
 	args := []any{project}
-	where := `WHERE s.project = ? AND s.deletion_state = 'ACTIVE'`
+	where := `WHERE s.project = ? AND s.deletion_state = 'ACTIVE' AND s.fork_batch = ''`
 	if opts.Owner != nil {
 		if !opts.Owner.Valid() {
 			return SessionPage{}, api.ErrInvalidCallerIdentity

@@ -101,8 +101,8 @@ func (l *Log) BeginPlannedAllocation(ctx context.Context, backend, operation str
 	return l.beginAllocation(ctx, backend, operation, true, resources)
 }
 
-// BeginUnpublishedAllocation records a fork child's plan without creating its sessions row, so
-// the child stays unlisted until its fork fence publishes it.
+// BeginUnpublishedAllocation records a fork child's plan without inserting a session row.
+// Reserved children stay hidden until PublishFork commits the batch.
 func (l *Log) BeginUnpublishedAllocation(ctx context.Context, backend, operation string, resources ...api.CleanupResource) (string, error) {
 	return l.beginAllocation(ctx, backend, operation, false, resources)
 }

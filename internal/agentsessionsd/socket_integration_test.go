@@ -36,12 +36,13 @@ func runSocketDaemon(t *testing.T, harnessAddr, journal, config string) (*client
 }
 
 // runDaemon runs the stock daemon's Run with args until the returned stop, or the test's end.
-func runDaemon(t *testing.T, args []string) (*client.Client, func()) {
+func runDaemon(t *testing.T, args []string, opts ...Option) (*client.Client, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	addrs := make(chan string, 1)
 	done := make(chan error, 1)
-	go func() { done <- Run(args, withContext(ctx), withListening(func(addr string) { addrs <- addr })) }()
+	opts = append(opts, withContext(ctx), withListening(func(addr string) { addrs <- addr }))
+	go func() { done <- Run(args, opts...) }()
 	var addr string
 	select {
 	case addr = <-addrs:

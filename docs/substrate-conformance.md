@@ -270,8 +270,10 @@ attached to as if it held the cloned RAM. The child now records the clone's UID 
   reports the same UID: the clone is `SUSPENDED` between the two calls, so it can be deleted and
   another actor created under the child's name, and `ResumeActor` resolves the name. Another UID
   is `substrate.ErrActorBusy` (`ABORTED`; the parent still holds its snapshot and a retry mints a
-  new child), the fork records no child, and the replacement, which this fork's resume may have
-  woken, is left running, not suspended or deleted. The Placer clones each child before it writes
+  new child). The host
+  [attempts to tombstone the unpublished batch](#fork-cloning-an-actor-from-a-durable-snapshot).
+  The runtime leaves the replacement, which this fork's resume may have woken, running.
+  The Placer clones each child before it writes
   the child's journal, so the UID is known when the marker is appended. The marker is already one
   per child, so no new record is needed; a separate per-child record was rejected because it would
   be a second append that can fail after the marker (leaving the gap) and a new event kind older
@@ -927,16 +929,17 @@ the tag snapshot `CreateActor{source_tag}` gave it. The clone is `SUSPENDED` bet
 the resume, so another caller (the router on a request addressed to the child's name, then any
 suspend) can resume and capture it in between, and the resume then restores that capture with the
 clone's UID and `MemoryNotRestored` false. Unlike the refusals above, this one is
-`substrate.ErrActorBusy` (`ABORTED`), as for a clone replaced before its resume: the session at
-stake is a child that does not exist yet, and the parent is untouched. `Fork` logs it at `WARN`
+`substrate.ErrActorBusy` (`ABORTED`), as for a clone replaced before its resume: the host has not
+published the child, and the parent's checkpoint stands. `Fork` logs it at `WARN`
 (`refused a fork clone that holds a capture of its own`, with the clone's `actor` and `actor_uid`,
 `error_kind` `actor_busy`, and `capture` `held`; for `unknown`, below, `error_kind` is
-`memory_state_lost`). No journal names the clone and the fork never handed it out, so `Fork` tears
-it down as it does a clone that did not restore the parent's memory: `SuspendActor`, `DeleteActor`
-and `DeleteTag` of `fork-<child-uid>`, by name, on a context detached from the caller's. The Placer
-writes no child journal and tears down the children it already cloned. The parent keeps its
-`SUSPEND` and snapshot, so a retry at the parent's new head clones a new child. The teardown is best
-effort: when its `SuspendActor` fails, for example because the caller that captured the clone holds
+`memory_state_lost`). The runtime never handed the clone out, so it attempts the same teardown
+as for a clone that did not restore the parent's memory: `SuspendActor`, `DeleteActor` and
+`DeleteTag` of `fork-<child-uid>`, by name, on a context detached from the caller's. The host
+attempts to stop the earlier successful children and
+[tombstone the unpublished batch](#fork-cloning-an-actor-from-a-durable-snapshot).
+The parent keeps its `SUSPEND` and snapshot, so a retry at the parent's new head clones a new child. The teardown
+is best effort: when its `SuspendActor` fails, for example because the caller that captured the clone holds
 its lease, the clone and its tag stay, and the refusal and a second `WARN` (`failed to tear down a
 refused fork clone`) name the clone's UID and the tag. Delete that actor with `options.uid`, and the
 tag, to release them. A clone another caller already deleted (`ErrActorNotFound`) counts as torn
@@ -1079,8 +1082,8 @@ How the session layer uses it:
   partial input prefix before `Harness.Run`. A second stateful fork or a `Suspend` of the parent in
   that time is refused the same way, before it fences or snapshots anything, so it can neither fail
   the first fork's SUSPEND record nor replace its snapshot; a fork that arrives while a `Suspend`
-  runs is refused too. A fan-out that fails partway releases the parent before it tears the cloned
-  children down.
+  runs is refused too. A fan-out that fails partway releases the parent's checkpoint mark before
+  attempting to stop any successfully cloned children.
 
 Constraints inherited from substrate, enforced or surfaced rather than papered over:
 
@@ -1101,7 +1104,7 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   another host; this check is what catches those.
 - The backend takes one tag per child (`fork-<child-uid>`, atespace-scoped). Each tag owns a full
   copy of the snapshot, and a child borrows its tag's copy until its own first suspend, so the tag
-  lives as long as the child and `Stop` deletes it after deleting the child.
+  lives as long as the child and `Stop` tries to delete it after deleting the child.
 - A clone requires the snapshot's **exact source `ActorTemplate`**, and templates with external
   volumes are rejected.
 - A memory clone reflects the parent's RAM **now**, so it can only realize a fork at the log head.
@@ -1128,10 +1131,16 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   ([a refused capture stays refused](#substrate-v1-a-refused-capture-stays-refused)).
 - A control client without the Tag APIs does not satisfy the optional `SnapshotCloner` interface; a
   stateful fork there fails loudly rather than degrading to a lossy replay-fork.
-- The child fan-out is all-or-nothing. If a child fails to provision, the ones already created are
-  torn down and their tags released before the error returns, since their UIDs are never handed to
-  the caller and an orphan would be unreachable. Teardown runs on a context detached from the
-  caller's, because the likeliest cause of a mid-fan-out failure is the caller's deadline expiring.
+- Sessions publishes the child batch only after every clone and child journal is ready. On a
+  synchronous fan-out failure, the host calls `Runtime.Stop` by name on a best-effort basis,
+  only for children whose runtime `Fork` succeeded, even when the runtime records actor and tag
+  UIDs. Substrate's `Stop` does not check the actor UID. The host keeps the failed child's
+  recorded claims and any unresolved attempts for reconciliation. SQLite can discard the
+  reservation after a verified first-call busy refusal with no child effects. Otherwise failed
+  batches stay hidden and the host attempts to tombstone them. If that write fails, the rows stay
+  hidden and `ACTIVE`; recovery skips them until the reserving Store closes or its process exits.
+  Startup recovery only tombstones abandoned batches; it does not call `Stop`. Tombstoning does
+  not reclaim compute or release tags.
 - The parent checkpoint is not part of that rollback, because it cannot be. Once a stateful fork
   reaches the point of snapshotting, the parent is cold with a SUSPEND event on its chain whether or
   not the children go on to provision. That is a recoverable state (`Resume` brings the parent back),
@@ -1143,9 +1152,10 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   incomplete turn before checkpointing. It transiently holds ordinary operation admission through
   checkpoint-mark installation, so pre-journal connection preparation is refused too; Fork closes
   no local stream. Suspend likewise refuses overlap with a turn.
-  Fork holds shared deletion admission through checkpoint, fan-out and rollback, so Delete is
-  refused until it returns. Failed fan-out releases the checkpoint before rollback, allowing new
-  parent turns while the failed children are stopped. Independent Registries or hosts are outside
+  Fork holds shared deletion admission through checkpoint and fan-out. Once all copies are ready,
+  Delete can commit before child publication without invalidating the batch. Failed fan-out releases
+  the checkpoint before rollback, allowing new parent turns during the stop attempts.
+  Independent Registries or hosts are outside
   this local admission. A fork that mints its fence and then aborts on the re-check still supersedes
   the writer that beat it even though it gives up. Closing that needs a read-only fence
   accessor on `eventlog.Store` (`NewFence` is currently the only way to obtain one, and it mutates),
@@ -1164,10 +1174,10 @@ Two properties make the failure paths above safe, both read off substrate's susp
   therefore neither errors nor mints a second snapshot — it re-reads the same one.
 - **A clone that never resumed is still deletable.** `CreateActor` starts an actor at
   `ACTOR_STATE_SUSPENDED`, and `DeleteActor` accepts `SUSPENDED`, `CRASHED`, or `DELETING`. So the
-  suspend-then-delete teardown the backend runs works on a child that failed at `ResumeActor` and
-  still holds the clone's UID, and rollback does not strand an actor or leak its tag. The exception
-  is a cleanup that cannot read the child's name: it leaves the clone and its tag rather than risk
-  deleting an actor this fork did not create, and the error names both.
+  backend can attempt suspend-then-delete teardown after `ResumeActor` fails and the child's name
+  still resolves to the clone's UID. This cleanup is best-effort and can leave the actor or its tag
+  behind. If the backend cannot read the child's name, it leaves both in place and names them in
+  the error.
 
 ### It is not copy-on-write
 
@@ -1636,9 +1646,10 @@ RESUME marker. These tests prove orchestration and retention behavior, not real 
 
 - **Fork tag lifecycle.** A fork tags the parent (`fork-<child-uid>`) so `CreateActor` can seed
   the child from it, and each tag owns a full copy of the parent's snapshot. The tag name is
-  derived from the child session UID, so `Stop` deletes it after the child and a failed fork
-  deletes it on the way out. `DeleteSession` permanently tombstones the UID and returns
-  `PENDING`: durable deletion intent only, without calling `Stop` or reclaiming resources.
+  derived from the child session UID. `Stop` attempts to delete the tag after deleting the child;
+  fork failure can leave actors and tags for reconciliation. `DeleteSession` permanently
+  tombstones the UID and returns `PENDING`: durable deletion intent only, without calling `Stop`
+  or reclaiming resources.
   Suspended actors and fork tags remain retained indefinitely. The SQLite allocation-attempt ledger
   is incomplete, not authoritative cleanup inventory. Authoritative cleanup inventory, retryable
   teardown and completion remain future work (#88); operators must reconcile and reclaim actors

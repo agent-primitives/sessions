@@ -710,7 +710,8 @@ func (x *GetSessionRequest) GetUid() string {
 }
 
 // ListSessions enumerates ACTIVE sessions from the durable store, including sessions that have
-// no events and no live incarnation yet. Permanently tombstoned UIDs are hidden before pagination.
+// no events and no live incarnation yet. Tombstones and unpublished fork children are hidden
+// before pagination; fork children enter the list together when the whole fork commits.
 // Paging is keyset over (create_time DESC, uid ASC), which is
 // stable when a session is created mid-pagination; an offset would skip or repeat rows.
 type ListSessionsRequest struct {

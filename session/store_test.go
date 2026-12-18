@@ -87,9 +87,24 @@ func (f *forwardingStore) SessionLog(uid string) eventlog.SessionJournal {
 	return f.log(f.s.SessionLog(uid))
 }
 
-func (f *forwardingStore) ForkSessionLog(meta sqlitelog.SessionMeta) eventlog.SessionJournal {
-	f.called("ForkSessionLog")
-	return f.log(f.s.ForkSessionLog(meta))
+func (f *forwardingStore) IsSessionPublished(ctx context.Context, uid string) (bool, error) {
+	f.called("IsSessionPublished")
+	return f.s.IsSessionPublished(ctx, uid)
+}
+
+func (f *forwardingStore) ReserveFork(ctx context.Context, children []sqlitelog.SessionMeta) (string, error) {
+	f.called("ReserveFork")
+	return f.s.ReserveFork(ctx, children)
+}
+
+func (f *forwardingStore) PublishFork(ctx context.Context, batch string, prepare func([]sqlitelog.SessionInfo) error) error {
+	f.called("PublishFork")
+	return f.s.PublishFork(ctx, batch, prepare)
+}
+
+func (f *forwardingStore) AbortFork(ctx context.Context, batch string) error {
+	f.called("AbortFork")
+	return f.s.AbortFork(ctx, batch)
 }
 
 func (f *forwardingStore) SessionInfo(uid string) (sqlitelog.SessionInfo, error) {
@@ -360,7 +375,7 @@ func runLifecycleThroughInterface(t *testing.T, backing *sqlitelog.Store, store 
 		t.Fatalf("listed harnesses %v lack retired %q", listed.GetHarnesses(), name)
 	}
 
-	if missing := store.uncalled("SessionLog", "ForkSessionLog", "SessionInfo", "ListSessions", "PutSession",
+	if missing := store.uncalled("SessionLog", "ReserveFork", "PublishFork", "SessionInfo", "ListSessions",
 		"PutSessionOnActiveHarness", "DeleteSession", "Harness", "ListHarnesses", "RegisterHarness",
 		"CreateHarness", "RetireHarness", "ReserveHarnessNames", "HarnessNameReserved"); len(missing) != 0 {
 		t.Fatalf("lifecycle never called %v through the interface", missing)
@@ -510,6 +525,43 @@ func TestDeletionAfterLookupThroughStoreInterface(t *testing.T) {
 	}
 }
 
+func TestReplayIgnoresUnsupportedSessionMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.db")
+	store := openStore(t, path)
+	const uid = "future-policy"
+	log := store.SessionLog(uid)
+	fence, err := log.NewFence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := log.Append(0, fence, api.Event{Kind: api.EventInput})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`UPDATE sessions SET model_policy=4 WHERE session=?`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SessionInfo(uid); err == nil {
+		t.Fatal("fixture must fail metadata decoding")
+	}
+	backend := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = backend.Close() })
+	client := serveRegistry(t, store, echoRegistry(t, backend))
+	stream, err := client.Replay(t.Context(), &v1.ReplayRequest{Session: uid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := stream.Recv()
+	if err != nil || got.GetSeq() != want.Seq || got.GetContentHash() != want.Hash {
+		t.Fatalf("Replay = %v, %v; want committed seq %d hash %q", got, err, want.Seq, want.Hash)
+	}
+}
+
 // TestReplayFieldPresenceThroughStoreInterface shows that Replay over a SessionStore returns the
 // stored protobuf event, with its field presence, when the journal has ReadProto, and the
 // converted domain record, with the stored hashes, when it does not.
@@ -590,7 +642,7 @@ func TestReplayFieldPresenceThroughStoreInterface(t *testing.T) {
 			if gotActor := got.GetEvent().Actor != nil; gotActor != tc.wantActor {
 				t.Fatalf("replayed actor present = %v, want %v", gotActor, tc.wantActor)
 			}
-			if missing := store.uncalled("SessionLog"); len(missing) != 0 {
+			if missing := store.uncalled("IsSessionPublished", "SessionLog"); len(missing) != 0 {
 				t.Fatalf("Replay did not read through the store: %v", missing)
 			}
 		})

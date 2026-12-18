@@ -2,6 +2,10 @@
 category: Compatibility
 ---
 
+- These recovery compatibility changes require a v0 minor release under
+  [spec §18](../../spec.md#18-versioning-and-compatibility): previously accepted memory-tier
+  recovery is now refused, and unfinished identity-less legacy recovery gains a mandatory
+  `Describe` dependency. They must not ship in a patch release.
 - `Resume` refuses ordinary unfinished `REQUIRES_MEMORY_SNAPSHOT` turns before `Harness.Run`,
   with `FAILED_PRECONDITION` and ErrorInfo reason `MEMORY_RESUME_UNSAFE`. Direct Go callers match
   `controller.ErrUnsafeMemoryResume`. Re-entering retained RAM could repeat a mutation made

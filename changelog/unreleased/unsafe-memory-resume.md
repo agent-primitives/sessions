@@ -15,9 +15,11 @@ category: Compatibility
 - Owned, decided, unreceipted approval gates retain APR-16 continuation. A receipted gate without
   END, including after `CloseApproval`, now refuses instead of attempting prefix recovery. This
   also applies to input-less Exec routed to approval recovery. A new Exec remains available but
-  does not undo earlier RAM mutations or effects. Stateless recovery is unchanged.
-- Recovery of an identity-less unfinished legacy invocation now requires successful `Describe`
-  to determine resumability, including for stateless harnesses. Empty/completed recovery retains
+  does not undo earlier RAM mutations or effects. Stateless recorded-effect replay after admission
+  is unchanged.
+- Recovery of an unfinished invocation with no recorded harness identity now requires successful
+  `Describe` to determine resumability, including identity-less legacy journals and direct Go callers
+  with an empty harness identity, even for stateless harnesses. Empty/completed recovery retains
   its no-op behavior. No journal migration or wire field is added. Drain recovery traffic and
   upgrade all hosts driving shared sessions to enforce this rule; older hosts, including after
   rollback, can still re-enter these turns.

@@ -126,6 +126,9 @@ type SessionsClient interface {
 	DeleteSession(ctx context.Context, in *DeleteSessionRequest, opts ...grpc.CallOption) (*Session, error)
 	// Exec runs one execution/turn. The live stream carries committed LogRecords plus
 	// ephemeral Deltas; Replay re-delivers committed records only (read-only).
+	// Input-less Exec routed into approval recovery uses Resume's refusal rules, including
+	// FAILED_PRECONDITION with MEMORY_RESUME_UNSAFE for an unfinished memory-tier execution
+	// whose gate already has a receipt (spec EXE-46, APR-19).
 	Exec(ctx context.Context, in *ExecRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecUpdate], error)
 	// Raw read-only audit: remains available for deleted published sessions, including their
 	// LIFECYCLE_DELETE records. An unpublished fork child returns no records. Unlike controller
@@ -154,7 +157,7 @@ type SessionsClient interface {
 	// new turn. A retry, or a close of a gate that already has a receipt from any writer, returns
 	// the existing records without writing. The closed execution gets no END: Resume re-drives it
 	// and serves the receipt to a harness that re-issues the call. A REQUIRES_MEMORY_SNAPSHOT
-	// harness cannot re-enter the unfinished receipted turn (MEMORY_RESUME_UNSAFE, spec APR-19).
+	// harness cannot re-enter the unfinished receipted turn (MEMORY_RESUME_UNSAFE, spec EXE-46, APR-19).
 	// A new Exec does not roll back earlier RAM mutations or effects. Closing an approved gate revokes
 	// the approval for later recovery but cannot stop an executor call another host already
 	// dispatched, so its receipt is OUTCOME_UNKNOWN.
@@ -453,6 +456,9 @@ type SessionsServer interface {
 	DeleteSession(context.Context, *DeleteSessionRequest) (*Session, error)
 	// Exec runs one execution/turn. The live stream carries committed LogRecords plus
 	// ephemeral Deltas; Replay re-delivers committed records only (read-only).
+	// Input-less Exec routed into approval recovery uses Resume's refusal rules, including
+	// FAILED_PRECONDITION with MEMORY_RESUME_UNSAFE for an unfinished memory-tier execution
+	// whose gate already has a receipt (spec EXE-46, APR-19).
 	Exec(*ExecRequest, grpc.ServerStreamingServer[ExecUpdate]) error
 	// Raw read-only audit: remains available for deleted published sessions, including their
 	// LIFECYCLE_DELETE records. An unpublished fork child returns no records. Unlike controller
@@ -481,7 +487,7 @@ type SessionsServer interface {
 	// new turn. A retry, or a close of a gate that already has a receipt from any writer, returns
 	// the existing records without writing. The closed execution gets no END: Resume re-drives it
 	// and serves the receipt to a harness that re-issues the call. A REQUIRES_MEMORY_SNAPSHOT
-	// harness cannot re-enter the unfinished receipted turn (MEMORY_RESUME_UNSAFE, spec APR-19).
+	// harness cannot re-enter the unfinished receipted turn (MEMORY_RESUME_UNSAFE, spec EXE-46, APR-19).
 	// A new Exec does not roll back earlier RAM mutations or effects. Closing an approved gate revokes
 	// the approval for later recovery but cannot stop an executor call another host already
 	// dispatched, so its receipt is OUTCOME_UNKNOWN.

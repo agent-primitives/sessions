@@ -346,7 +346,9 @@ harness runs, controller Replay validates every completed invocation's count, an
 the last interrupted invocation. Missing/negative counts, mismatched committed input counts, and
 payloadless `INPUT` records return `ErrInvalidExecutionLog` without running the harness/model/tool or
 appending execution records. Explicit zero permits genuinely inputless invocations; all inputs
-committed before a crash permits resume even if the harness has not run yet. Completed Replay skips
+committed before a crash permits stateless resume even if the harness has not run yet. Memory-tier
+recovery refuses an ordinary unfinished turn: the journal cannot prove Run never changed RAM.
+Completed Replay skips
 an incomplete trailing invocation and remains read-only. A historical fork cut before all expected
 inputs likewise cannot resume, but completed prefixes and complete invocation boundaries still work.
 
@@ -510,7 +512,8 @@ load-bearing rules:
 - **I4: memory-restore is not replay.** After a memory restore the harness already holds its state in
   RAM. The host still sends the full prior log as `Start.History`, and it must not be replayed into
   that state: a `REQUIRES_MEMORY_SNAPSHOT` harness never reconstructs state from `History` (see
-  [`harness-authoring.md`](harness-authoring.md)). Restored at a decided approval gate, it does
+  [`harness-authoring.md`](harness-authoring.md)). Ordinary interrupted memory turns refuse Resume
+  before Run (`MEMORY_RESUME_UNSAFE`). At an owned, decided, unreceipted approval gate, it does
   not re-emit the turn's earlier effects either: its first call must be the gated call.
 - **I5: byte-identical replay.** Replay reproduces the recorded events byte-for-byte (checked against the
   canonical hash), not merely output that looks equivalent.

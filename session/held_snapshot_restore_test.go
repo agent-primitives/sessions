@@ -107,8 +107,8 @@ func newHeldRestoreHost(t *testing.T, memory bool) *heldRestoreHost {
 }
 
 // Resume always passes the last SUSPEND ref, so after any Suspend, Resume of the RUNNING actor
-// must stay a no-op: a repeated Resume, a Resume retried after its dial failed, and the Resume
-// that re-drives an interrupted turn. Memory tier keeps the recorded-UID replacement guard.
+// must stay a no-op for repeated Resume, dial retry, and stateless interrupted-turn recovery.
+// Memory tier refuses ordinary interrupted turns before restore and keeps the UID replacement guard.
 func TestResumeOfRunningActorAfterSuspend(t *testing.T) {
 	for _, tier := range []string{"stateless", "memory"} {
 		for _, scenario := range []string{"repeated Resume", "dial retry", "interrupted turn", "running after Exec", "replaced actor", "omitted UID replaced"} {
@@ -175,6 +175,15 @@ func TestResumeOfRunningActorAfterSuspend(t *testing.T) {
 				}
 				resumes, dials := h.resumes.Load(), h.dials.Load()
 				_, err = c.Resume(t.Context(), &v1.ResumeRequest{Session: sess})
+				if tier == "memory" && scenario == "interrupted turn" {
+					if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "resume: interrupted memory-tier execution cannot be safely re-entered" || h.resumes.Load() != resumes || h.dials.Load() != dials {
+						t.Fatalf("unsafe memory Resume = %v, resumes=%d dials=%d", err, h.resumes.Load()-resumes, h.dials.Load()-dials)
+					}
+					if got, err := log.Head(); err != nil || got != head {
+						t.Fatalf("refusal changed head: %d err=%v, want %d", got, err, head)
+					}
+					return
+				}
 				if scenario == "replaced actor" {
 					if status.Code(err) != codes.FailedPrecondition || h.resumes.Load() != resumes || h.dials.Load() != dials {
 						t.Fatalf("resume of a replaced RUNNING actor: %v (resumes %d→%d, dials %d→%d), want FAILED_PRECONDITION before resume",

@@ -29,19 +29,12 @@ func (c *Controller) resolvedHarnessName(desc api.Descriptor) string {
 }
 
 // checkHarness preflights the selected invocations against the single supplied harness. Recovery
-// of legacy invocations without identity evidence does not introduce a Describe dependency;
-// reconstruction always describes a nonempty selection so it can enforce the harness class.
+// always describes a nonempty selection, including identity-less legacy invocations: recovery
+// needs the resumability tier and reconstruction needs the harness class before either can Run.
 // Version matching is opt-in per invocation; recorded nonempty versions require an exact match,
 // even if served empty.
 func (c *Controller) checkHarness(ctx context.Context, har api.Harness, executions []recordedExecution, reconstruction bool) (*api.Descriptor, error) {
-	needsDescription := reconstruction && len(executions) > 0
-	for _, execution := range executions {
-		if execution.harness != "" || execution.harnessVersion != "" || execution.hasApproval() {
-			needsDescription = true
-			break
-		}
-	}
-	if !needsDescription {
+	if len(executions) == 0 {
 		return nil, nil
 	}
 	desc, err := describeHarness(ctx, har)

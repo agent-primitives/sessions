@@ -375,7 +375,8 @@ func TestApprovalHandoffRefusesPeerDecisionBeforeCheckpoint(t *testing.T) {
 			}
 			ctl := newSuspendControl()
 			if operation == "Resume" {
-				seedPlacementApproval(t, log, "gate", api.EventExecutionStart)
+				seedPlacementApproval(t, log, "gate", api.EventApprovalResult)
+				har.run = resumeThenPark
 				ctl.actors[substrate.ActorRef{Atespace: "space", Name: "s"}] = &suspendActor{
 					status: substrate.StatusRunning, worker: true, uid: ctl.newUID(),
 				}
@@ -395,7 +396,7 @@ func TestApprovalHandoffRefusesPeerDecisionBeforeCheckpoint(t *testing.T) {
 					})
 					return err
 				}, nil
-			}))
+			}), placement.WithToolExecutor(completePlacementGate))
 
 			if operation == "Exec" {
 				_, err = p.Exec(t.Context(), log, "s", nil, 0)
@@ -433,7 +434,8 @@ func TestApprovalHandoffRefusesPeerDecisionDuringCheckpointAdmission(t *testing.
 			}
 			ctl := newSuspendControl()
 			if operation == "Resume" {
-				seedPlacementApproval(t, log, "gate", api.EventExecutionStart)
+				seedPlacementApproval(t, log, "gate", api.EventApprovalResult)
+				har.run = resumeThenPark
 				ctl.actors[substrate.ActorRef{Atespace: "space", Name: "s"}] = &suspendActor{
 					status: substrate.StatusRunning, worker: true, uid: ctl.newUID(),
 				}
@@ -460,7 +462,7 @@ func TestApprovalHandoffRefusesPeerDecisionDuringCheckpointAdmission(t *testing.
 			}
 			p := placement.New(b, nil, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
 				return har, func() error { return nil }, nil
-			}))
+			}), placement.WithToolExecutor(completePlacementGate))
 
 			if operation == "Exec" {
 				_, err = p.Exec(t.Context(), log, "s", nil, 0)
@@ -482,6 +484,21 @@ func TestApprovalHandoffRefusesPeerDecisionDuringCheckpointAdmission(t *testing.
 			}
 		})
 	}
+}
+
+// Resume enters an existing decided gate, then reaches a new undecided gate for the handoff race.
+func resumeThenPark(ctx context.Context, _ *api.Start, sink api.EventSink) error {
+	call := placementGateCall()
+	if _, err := sink.ToolCall(ctx, call); err != nil {
+		return err
+	}
+	call.ID, call.IdempotencyKey = "c2", "key2"
+	_, err := sink.ToolCall(ctx, call)
+	return err
+}
+
+func completePlacementGate(_ context.Context, _ controller.ToolCallContext, call api.ToolCall) (api.ToolResult, error) {
+	return api.ToolResult{ID: call.ID}, nil
 }
 
 func TestResumeApprovalHandoffSnapshotFailureKeepsOperationalCause(t *testing.T) {

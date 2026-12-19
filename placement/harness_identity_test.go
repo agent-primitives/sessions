@@ -191,8 +191,12 @@ func TestPlacerResumeDoesNotVersionCheckConfiguredMemoryDescriptor(t *testing.T)
 		t.Fatal(err)
 	}
 	ref := api.SnapshotRef{Local: "memory-identity", ExternalURI: "original-memory", Memory: true}
+	call := placementGateCall()
 	events := []api.Event{
 		{Kind: api.EventExecutionStart, ExecutionID: "pending", ExecutionStart: &api.ExecutionStart{InputCount: proto.Int64(0), Harness: "memory-alias", HarnessVersion: "restored-v1"}},
+		{Kind: api.EventToolCall, ExecutionID: "pending", ToolCall: &call},
+		{Kind: api.EventApprovalRequest, ExecutionID: "pending", Approval: &api.ApprovalRequest{ToolCallID: call.ID}},
+		{Kind: api.EventApprovalResult, ExecutionID: "pending", ApprovalResult: &api.ApprovalResult{ToolCallID: call.ID, RequestSeq: 3, Approved: true}},
 		{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleSuspend, Snapshot: &ref}},
 	}
 	for i, ev := range events {
@@ -200,7 +204,14 @@ func TestPlacerResumeDoesNotVersionCheckConfiguredMemoryDescriptor(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	h := &identityToolHarness{version: "restored-v1"}
+	var runs atomic.Int32
+	h := describeBoundaryHarness{Harness: placementGateHarness{run: func(ctx context.Context, _ *api.Start, sink api.EventSink) error {
+		runs.Add(1)
+		_, err := sink.ToolCall(ctx, call)
+		return err
+	}}, describe: func(context.Context) (api.Descriptor, error) {
+		return api.Descriptor{ID: "connected-id", Version: "restored-v1", Capabilities: api.Capabilities{Resumability: api.ResumabilityRequiresMemorySnapshot}}, nil
+	}}
 	var dials, closes, tools atomic.Int32
 	ctl := &cloningControl{snapshot: "different-snapshot"}
 	backend := substrate.New(ctl, "space", substrate.ObjectRef{Name: "new-image"}, api.Descriptor{
@@ -219,15 +230,15 @@ func TestPlacerResumeDoesNotVersionCheckConfiguredMemoryDescriptor(t *testing.T)
 	if err := p.Resume(t.Context(), log, "memory-identity", placement.WithResumeHarness("memory-alias")); !errors.Is(err, substrate.ErrSnapshotNotRestorable) {
 		t.Fatalf("wrong held snapshot: %v, want ErrSnapshotNotRestorable", err)
 	}
-	if dials.Load() != 0 || h.runs.Load() != 0 || tools.Load() != 0 || len(ctl.calls) != 0 || !reflect.DeepEqual(before, toolRecords(t, log)) {
+	if dials.Load() != 0 || runs.Load() != 0 || tools.Load() != 0 || len(ctl.calls) != 0 || !reflect.DeepEqual(before, toolRecords(t, log)) {
 		t.Fatal("refused Restore dialed, resumed, redrove a tool or changed the journal")
 	}
 	ctl.snapshot = ref.ExternalURI
 	if err := p.Resume(t.Context(), log, "memory-identity", placement.WithResumeHarness("memory-alias")); err != nil {
 		t.Fatalf("compatible restored version refused because configured image differs: %v", err)
 	}
-	if h.runs.Load() != 1 || tools.Load() != 1 || closes.Load() != 1 {
-		t.Fatalf("restored recovery Run/tool/close=%d/%d/%d", h.runs.Load(), tools.Load(), closes.Load())
+	if runs.Load() != 1 || tools.Load() != 1 || closes.Load() != 1 {
+		t.Fatalf("restored recovery Run/tool/close=%d/%d/%d", runs.Load(), tools.Load(), closes.Load())
 	}
 	// ResumeActor restores the actor's own memory snapshot; a create or clone would mean a fresh
 	// actor from the configured image instead.

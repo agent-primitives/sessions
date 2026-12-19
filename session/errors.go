@@ -68,6 +68,7 @@ func errorReason(code codes.Code, err error) string {
 		reasons = []mapping{
 			{eventlog.ErrDeleted, "SESSION_DELETED"},
 			{controller.ErrCheckpointIncompleteTurn, "CHECKPOINT_INCOMPLETE_TURN"},
+			{controller.ErrUnsafeMemoryResume, "MEMORY_RESUME_UNSAFE"},
 			{api.ErrMemoryStateLost, "MEMORY_STATE_LOST"},
 			{api.ErrInvalidCheckpoint, "CHECKPOINT_INVALID"},
 			{api.ErrComputeConfigInvalid, "COMPUTE_CONFIG_INVALID"},

@@ -91,6 +91,14 @@ Resume, where its first attempt and a crash redrive look the same. Approval does
 The daemon declares durable dedup to the controller (`controller.WithDurableDedup`) for true
 routes, and for the tools it refuses before dialing: repeating a refusal repeats no action.
 
+Durable dedup protects tool effects; it does not make ordinary interrupted memory-tier turns
+safe to re-enter. Such turns still refuse with `MEMORY_RESUME_UNSAFE` (spec `EXE-46`). When
+admission saw a stateless descriptor but the connected harness requires memory, an undeclared
+trailing tool intent may be refused before the controller checks the tier. Configuring a declaring
+executor then reaches the memory-resume refusal, rather than recovering the turn. The advice to
+retry with durable dedup applies to stateless recovery after admission. A new Exec does not undo
+the interrupted turn's RAM mutations or external effects.
+
 True is an operator assertion, not something the daemon can prove. **Read-only or naturally
 idempotent tools can honestly declare true when rerunning them is harmless:** they do not
 need a receipt database merely to avoid repeating a harmful effect. For other tools, use

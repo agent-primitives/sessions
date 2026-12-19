@@ -1046,8 +1046,8 @@ func TestMemorySuspendDoesNotPublishCaptureAfterPeerTurnStarts(t *testing.T) {
 	if actor.status != substrate.StatusSuspended || actor.snapshot.Name == "" || ctl.snapshots[actor.snapshot].turns != 1 {
 		t.Fatalf("premise failed: peer mutation was not captured: actor=%+v snapshots=%v", actor, ctl.snapshots)
 	}
-	if err := p.Resume(t.Context(), log, "session"); !errors.Is(err, api.ErrMemoryStateLost) {
-		t.Fatalf("Resume of unrecorded capture = %v, want ErrMemoryStateLost", err)
+	if err := p.Resume(t.Context(), log, "session"); !errors.Is(err, controller.ErrUnsafeMemoryResume) {
+		t.Fatalf("Resume of incomplete memory turn = %v, want ErrUnsafeMemoryResume before Restore", err)
 	}
 }
 

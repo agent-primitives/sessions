@@ -498,7 +498,9 @@ These client-side checks are not atomic and do not fence traffic directly to the
 Restore reads the actor before every resume. A RESUMING or SUSPENDING actor is
 `substrate.ErrActorBusy` (`api.ErrComputeBusy`, `ABORTED`) before any other check. A RUNNING
 actor keeps the pinned no-op resume, so a repeated Resume, a Resume retried after its dial failed
-and the Resume that re-drives an interrupted turn after an earlier Suspend succeed. For a
+and stateless interrupted-turn recovery after an earlier Suspend succeed. Ordinary interrupted
+memory-tier turns instead refuse before Restore with `MEMORY_RESUME_UNSAFE`; only an owned,
+decided, unreceipted approval gate permits continuation (spec `EXE-46`, `APR-16`). For a
 memory-tier session, a nonempty actor UID that differs from the nonempty UID the journal recorded
 is `api.ErrMemoryStateLost` before the resume; a missing UID is not proof of replacement. A
 memory-tier actor, RUNNING or SUSPENDED, must also hold the checkpoint the journal last recorded
@@ -517,9 +519,9 @@ classifications retain `FAILED_PRECONDITION`. No harness is connected, tool re-d
 record appended on these preflight refusals. Diagnostics do not include checkpoint URIs.
 
 Without a held URI, default stateless recovery ignores the legacy Memory bit, even when true.
-Memory-descriptor recovery with no held ref (`Memory:false`) still resumes as-is when the actor
+Memory-descriptor attachment with no held ref (`Memory:false`) still resumes as-is when the actor
 holds no capture of its own (`ActorInfo.NoCapture`), including fork children before their own
-SUSPEND and interrupted first turns. VOLUMES-only requires a held ref. Every suspended path still
+SUSPEND. Attachment does not authorize re-entry into an interrupted turn. VOLUMES-only requires a held ref. Every suspended path still
 checks configured fidelity first. Exec/Create validate fidelity/readiness and, for a memory-tier
 session, compare the actor with the journal's latest `SUSPEND` (`SessionSpec.RecordedCheckpoint`).
 

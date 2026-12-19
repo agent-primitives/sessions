@@ -59,7 +59,9 @@ func TestResumeInvocationV012SelectionMatchesRecovery(t *testing.T) {
 			}
 			har := identityHarness{
 				describe: func(context.Context) (api.Descriptor, error) {
-					t.Fatal("legacy identity introduced Describe/name/version checks")
+					if !tc.resumed {
+						t.Fatal("completed legacy recovery described the harness")
+					}
 					return api.Descriptor{}, nil
 				},
 				run: func(ctx context.Context, start *api.Start, sink api.EventSink) error {

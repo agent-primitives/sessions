@@ -255,9 +255,14 @@ owner can close the gate with `CloseApproval`: an undecided gate gets a host den
 gets `OUTCOME_UNKNOWN`, because the journal cannot prove the tool never ran. The receipt unlocks new
 input; `CloseApproval` resumes no compute. A later `Resume` serves the decision and receipt to a
 harness that re-issues the call, and fails with a replay divergence for one that does not. A
-memory-snapshot harness restored at the gate is the exception: unless the gate is the turn's first
-effect, that `Resume` fails (spec `APR-19`), and the session continues with `Exec`. See
+memory-snapshot harness is the exception: that `Resume` refuses before running it with
+`FAILED_PRECONDITION` / `MEMORY_RESUME_UNSAFE` (spec `APR-19`). A new `Exec` remains available but
+does not undo earlier RAM mutations or effects. See
 [spec §10.5](../spec.md#105-close).
+
+Ordinary interrupted memory-tier turns also refuse Resume with `MEMORY_RESUME_UNSAFE`: retained
+RAM may already contain mutations that re-entry would repeat. The refusal writes no turn or
+lifecycle records. Completed turns still allow compute restoration without running the harness.
 
 The gate covers `STATELESS_REPLAY` and `REQUIRES_MEMORY_SNAPSHOT` harnesses. A memory-snapshot
 harness restored at a decided gate continues from memory: its first sink call must be the gated call,

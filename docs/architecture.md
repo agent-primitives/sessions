@@ -92,9 +92,10 @@ invariants it enforces (specified in the companion determinism contract, exercis
   in RAM, so the journal is **not** replayed into it (replaying would double-apply). The host still
   sends the full prior log as `Start.History`; the `REQUIRES_MEMORY_SNAPSHOT` harness carries this
   rule on its side by never reconstructing state from `History`. Recovery of an interrupted turn
-  still serves the turn's recorded effects from its first one, with one exception: restored at a
-  decided approval gate, the harness continues from memory, so recovery serves from the gate and the
-  harness's first call must be the gated call (spec `APR-16`).
+  is refused before `Harness.Run` (`MEMORY_RESUME_UNSAFE`), with one exception: at an owned,
+  decided, unreceipted approval gate, the harness continues from memory, so recovery serves from
+  the gate and the harness's first call must be the gated call (spec `APR-16`). A receipt without
+  `END` is refused too. Completed sessions still restore compute without re-entering a turn.
 - **I5 — byte-identical replay.** Replay reproduces the recorded events byte-for-byte (checked against the
   canonical hash), not merely equivalent output.
 

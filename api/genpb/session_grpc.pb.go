@@ -48,7 +48,7 @@ const (
 // is classified.
 // ABORTED: STALE_CURSOR, SESSION_BUSY, COMPUTE_BUSY, CHECKPOINT_IN_PROGRESS, FENCED,
 // SNAPSHOT_SUPERSEDED (Fork only).
-// FAILED_PRECONDITION: SESSION_DELETED, CHECKPOINT_INCOMPLETE_TURN, MEMORY_STATE_LOST,
+// FAILED_PRECONDITION: SESSION_DELETED, CHECKPOINT_INCOMPLETE_TURN, MEMORY_RESUME_UNSAFE, MEMORY_STATE_LOST,
 // CHECKPOINT_INVALID, COMPUTE_CONFIG_INVALID.
 // UNAVAILABLE: CHECKPOINT_PENDING, HARNESS_UNAVAILABLE, COMPUTE_UNAVAILABLE.
 // RESOURCE_EXHAUSTED: COMPUTE_RESOURCE_EXHAUSTED.
@@ -126,6 +126,9 @@ type SessionsClient interface {
 	DeleteSession(ctx context.Context, in *DeleteSessionRequest, opts ...grpc.CallOption) (*Session, error)
 	// Exec runs one execution/turn. The live stream carries committed LogRecords plus
 	// ephemeral Deltas; Replay re-delivers committed records only (read-only).
+	// Input-less Exec routed into approval recovery uses Resume's refusal rules, including
+	// FAILED_PRECONDITION with MEMORY_RESUME_UNSAFE for an unfinished memory-tier execution
+	// whose gate already has a receipt (spec EXE-46, APR-19).
 	Exec(ctx context.Context, in *ExecRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecUpdate], error)
 	// Raw read-only audit: remains available for deleted published sessions, including their
 	// LIFECYCLE_DELETE records. An unpublished fork child returns no records. Unlike controller
@@ -154,8 +157,8 @@ type SessionsClient interface {
 	// new turn. A retry, or a close of a gate that already has a receipt from any writer, returns
 	// the existing records without writing. The closed execution gets no END: Resume re-drives it
 	// and serves the receipt to a harness that re-issues the call. A REQUIRES_MEMORY_SNAPSHOT
-	// harness restored at the gate cannot continue there unless the gate is the execution's first
-	// effect (spec APR-19); Exec is that session's route. Closing an approved gate revokes
+	// harness cannot re-enter the unfinished receipted turn (MEMORY_RESUME_UNSAFE, spec EXE-46, APR-19).
+	// A new Exec does not roll back earlier RAM mutations or effects. Closing an approved gate revokes
 	// the approval for later recovery but cannot stop an executor call another host already
 	// dispatched, so its receipt is OUTCOME_UNKNOWN.
 	// INVALID_ARGUMENT: missing session/execution/tool-call tuple or non-positive request_seq.
@@ -192,6 +195,13 @@ type SessionsClient interface {
 	// refusals durable POLICY_DENIED receipts, available to the harness for continuation, not
 	// transport failures. Snapshots and unresolved requests are retained indefinitely; there is no
 	// approval expiry or automatic decision.
+	// An ordinary unfinished REQUIRES_MEMORY_SNAPSHOT turn is FAILED_PRECONDITION with reason
+	// MEMORY_RESUME_UNSAFE before Harness.Run: retained RAM may already contain its mutations.
+	// Only an owned, decided, unreceipted approval gate can continue under spec APR-16; a receipted
+	// gate without END is refused too. Memory-tier admission checks this before Restore or fencing;
+	// the controller checks again against the connected harness and its journal read. No refusal
+	// appends ERROR/END/RESUME. Completed turns still permit compute restoration without Run.
+	// Unfinished legacy recovery must Describe the harness to determine its resumability tier.
 	Resume(ctx context.Context, in *ResumeRequest, opts ...grpc.CallOption) (*Session, error)
 	// Branch a session at a sequence into 1..128 children (ForkRequest.count).
 	// All children are published together after the entire fan-out succeeds. Before publication
@@ -368,7 +378,7 @@ func (c *sessionsClient) Fork(ctx context.Context, in *ForkRequest, opts ...grpc
 // is classified.
 // ABORTED: STALE_CURSOR, SESSION_BUSY, COMPUTE_BUSY, CHECKPOINT_IN_PROGRESS, FENCED,
 // SNAPSHOT_SUPERSEDED (Fork only).
-// FAILED_PRECONDITION: SESSION_DELETED, CHECKPOINT_INCOMPLETE_TURN, MEMORY_STATE_LOST,
+// FAILED_PRECONDITION: SESSION_DELETED, CHECKPOINT_INCOMPLETE_TURN, MEMORY_RESUME_UNSAFE, MEMORY_STATE_LOST,
 // CHECKPOINT_INVALID, COMPUTE_CONFIG_INVALID.
 // UNAVAILABLE: CHECKPOINT_PENDING, HARNESS_UNAVAILABLE, COMPUTE_UNAVAILABLE.
 // RESOURCE_EXHAUSTED: COMPUTE_RESOURCE_EXHAUSTED.
@@ -446,6 +456,9 @@ type SessionsServer interface {
 	DeleteSession(context.Context, *DeleteSessionRequest) (*Session, error)
 	// Exec runs one execution/turn. The live stream carries committed LogRecords plus
 	// ephemeral Deltas; Replay re-delivers committed records only (read-only).
+	// Input-less Exec routed into approval recovery uses Resume's refusal rules, including
+	// FAILED_PRECONDITION with MEMORY_RESUME_UNSAFE for an unfinished memory-tier execution
+	// whose gate already has a receipt (spec EXE-46, APR-19).
 	Exec(*ExecRequest, grpc.ServerStreamingServer[ExecUpdate]) error
 	// Raw read-only audit: remains available for deleted published sessions, including their
 	// LIFECYCLE_DELETE records. An unpublished fork child returns no records. Unlike controller
@@ -474,8 +487,8 @@ type SessionsServer interface {
 	// new turn. A retry, or a close of a gate that already has a receipt from any writer, returns
 	// the existing records without writing. The closed execution gets no END: Resume re-drives it
 	// and serves the receipt to a harness that re-issues the call. A REQUIRES_MEMORY_SNAPSHOT
-	// harness restored at the gate cannot continue there unless the gate is the execution's first
-	// effect (spec APR-19); Exec is that session's route. Closing an approved gate revokes
+	// harness cannot re-enter the unfinished receipted turn (MEMORY_RESUME_UNSAFE, spec EXE-46, APR-19).
+	// A new Exec does not roll back earlier RAM mutations or effects. Closing an approved gate revokes
 	// the approval for later recovery but cannot stop an executor call another host already
 	// dispatched, so its receipt is OUTCOME_UNKNOWN.
 	// INVALID_ARGUMENT: missing session/execution/tool-call tuple or non-positive request_seq.
@@ -512,6 +525,13 @@ type SessionsServer interface {
 	// refusals durable POLICY_DENIED receipts, available to the harness for continuation, not
 	// transport failures. Snapshots and unresolved requests are retained indefinitely; there is no
 	// approval expiry or automatic decision.
+	// An ordinary unfinished REQUIRES_MEMORY_SNAPSHOT turn is FAILED_PRECONDITION with reason
+	// MEMORY_RESUME_UNSAFE before Harness.Run: retained RAM may already contain its mutations.
+	// Only an owned, decided, unreceipted approval gate can continue under spec APR-16; a receipted
+	// gate without END is refused too. Memory-tier admission checks this before Restore or fencing;
+	// the controller checks again against the connected harness and its journal read. No refusal
+	// appends ERROR/END/RESUME. Completed turns still permit compute restoration without Run.
+	// Unfinished legacy recovery must Describe the harness to determine its resumability tier.
 	Resume(context.Context, *ResumeRequest) (*Session, error)
 	// Branch a session at a sequence into 1..128 children (ForkRequest.count).
 	// All children are published together after the entire fan-out succeeds. Before publication

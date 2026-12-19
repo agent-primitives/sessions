@@ -676,11 +676,8 @@ func TestCloseApprovalDivergingResumeKeepsExecAdmitted(t *testing.T) {
 	requireNewTurn(t, log, api.ResumabilityStatelessReplay, api.ToolResultCodeOutcomeUnknown)
 }
 
-// A REQUIRES_MEMORY_SNAPSHOT harness restored at a closed gate is served from the execution's first
-// effect (APR-16, APR-19). After a prefix, its re-issued gated call meets the recorded prefix and
-// is refused as a historical rejection: Resume fails with no executor call, appends one ERROR and
-// leaves the receipt, and Exec with inputs stays admitted. When the gate is the first effect,
-// Resume serves the decision and receipt and finishes the turn.
+// A closed gate no longer provides APR-16 continuation. Memory recovery must refuse before Run,
+// even when the gate is the first recorded effect: RAM may already have changed after its receipt.
 func TestCloseApprovalMemoryTierResume(t *testing.T) {
 	codes := map[string]api.ToolResultCode{
 		"undecided": api.ToolResultCodeNotExecuted,
@@ -700,11 +697,11 @@ func TestCloseApprovalMemoryTierResume(t *testing.T) {
 			}
 			before := mtHead(t, log)
 			h := mtMemory(mtGateFirst)
-			if resumed, err := mtController(t, log, mtNoExecutor(t)).Resume(t.Context(), h); !resumed || !errors.Is(err, ErrApprovalUnavailable) || len(h.starts) != 1 {
-				t.Fatalf("Resume = %v, %v (runs=%d), want ErrApprovalUnavailable after one run", resumed, err, len(h.starts))
+			if resumed, err := mtController(t, log, mtNoExecutor(t)).Resume(t.Context(), h); resumed || !errors.Is(err, ErrUnsafeMemoryResume) || len(h.starts) != 0 {
+				t.Fatalf("Resume = %v, %v (runs=%d), want refusal before Run", resumed, err, len(h.starts))
 			}
-			if appended := mtKinds(mtEvents(t, log))[before:]; len(appended) != 1 || appended[0] != api.EventError {
-				t.Fatalf("Resume appended %v, want one ERROR", appended)
+			if appended := mtKinds(mtEvents(t, log))[before:]; len(appended) != 0 {
+				t.Fatalf("Resume appended %v", appended)
 			}
 			after, err := InspectApproval(log, 0)
 			if err != nil || after.Receipt == nil || after.Receipt.Seq != receipt.Seq || after.Receipt.Event.Result.Code != code {
@@ -731,23 +728,16 @@ func TestCloseApprovalMemoryTierResume(t *testing.T) {
 			if _, _, err := CloseApproval(log, gateRef(state), api.CallerIdentity{}); err != nil {
 				t.Fatal(err)
 			}
-			var served api.ToolResult
+			before := mtHead(t, log)
 			h := mtMemory(func(ctx context.Context, _ *api.Start, sink api.EventSink) error {
-				res, err := sink.ToolCall(ctx, mtGated())
-				if err != nil {
-					return err
-				}
-				served = res
-				return sink.Output(ctx, "closed")
+				t.Fatal("closed memory gate re-entered")
+				return nil
 			})
-			if resumed, err := mtController(t, log, mtNoExecutor(t)).Resume(t.Context(), h); !resumed || err != nil {
+			if resumed, err := mtController(t, log, mtNoExecutor(t)).Resume(t.Context(), h); resumed || !errors.Is(err, ErrUnsafeMemoryResume) {
 				t.Fatalf("Resume = %v, %v", resumed, err)
 			}
-			if served.Code != code || !served.IsError || served.Approval == nil || served.Approval.Approved != (decision == "approved") {
-				t.Fatalf("served = %+v", served)
-			}
-			if kinds := mtKinds(mtEvents(t, log)); kinds[len(kinds)-1] != api.EventEnd {
-				t.Fatalf("Resume ends with %s, want END", kinds[len(kinds)-1])
+			if mtHead(t, log) != before || len(h.starts) != 0 {
+				t.Fatal("refusal changed journal or ran harness")
 			}
 			if err := VerifyJournal(log); err != nil {
 				t.Fatal(err)

@@ -48,11 +48,10 @@ func texts(messages []api.Message) []string {
 	return got
 }
 
-// A memory-tier turn already in RAM whose END the journal does not hold is resumed by the host
-// running the same execution again. The harness rebuilds it from the transcript held before the
-// turn, so the request matches the recorded MODEL_CALL, the recorded completion is served, and RAM
-// holds the turn once for the next one.
-func TestMemoryTierResumesTurnWhoseEndWasLost(t *testing.T) {
+// The host refuses ordinary memory-tier recovery even when this particular harness can rebuild
+// a repeated execution from its pre-turn transcript. A new turn can use the retained RAM, but
+// the refused Resume must neither change that RAM nor finish the interrupted journal execution.
+func TestMemoryTierRefusesResumeWhenEndWasLost(t *testing.T) {
 	store := &endFailStore{Store: eventlog.AsStore(eventlog.New()), failEnd: true}
 	model := &countingModel{}
 	h := Harness{ID: "writer", Model: "m", Instructions: "write"}.WithMemory()
@@ -74,12 +73,25 @@ func TestMemoryTierResumesTurnWhoseEndWasLost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resumed, err := c.Resume(t.Context(), h)
-	if err != nil || !resumed {
-		t.Fatalf("resume: resumed = %v, err = %v; want the open turn completed", resumed, err)
+	before, err := store.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeMessages, beforeTurns := texts(h.memory.messages), h.memory.turns
+	for range 2 {
+		resumed, err := c.Resume(t.Context(), h)
+		if resumed || !errors.Is(err, controller.ErrUnsafeMemoryResume) {
+			t.Fatalf("resume: resumed = %v, err = %v; want refusal before re-entry", resumed, err)
+		}
+	}
+	if after, err := store.Read(1); err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("refused Resume changed journal: %v", err)
+	}
+	if !reflect.DeepEqual(beforeMessages, texts(h.memory.messages)) || h.memory.turns != beforeTurns {
+		t.Fatal("refused Resume changed retained RAM")
 	}
 	if len(model.requests) != 1 {
-		t.Fatalf("provider saw %d calls, want 1 (resume serves the recorded completion)", len(model.requests))
+		t.Fatalf("provider saw %d calls, want 1 (Resume is refused)", len(model.requests))
 	}
 
 	head, err := store.Head()

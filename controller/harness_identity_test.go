@@ -240,9 +240,6 @@ func TestRecoveryHarnessIdentity(t *testing.T) {
 					t.Fatal(err)
 				}
 				har := identityHarness{describe: func(context.Context) (api.Descriptor, error) {
-					if !completed && (tc.marker == nil || tc.marker.Harness == "" && tc.marker.HarnessVersion == "") {
-						t.Fatal("legacy identity introduced a Describe dependency")
-					}
 					return tc.desc, nil
 				}, run: func(ctx context.Context, _ *api.Start, sink api.EventSink) error {
 					runs++

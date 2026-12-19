@@ -66,6 +66,10 @@ func ResumeInvocation(log eventlog.Store) (*api.ExecutionStart, error) {
 //
 // A journal whose hash chain fails verification returns ErrJournalTampered before Describe, Run, an
 // approval repair or any append, even when its last turn is complete.
+// Ordinary unfinished memory-tier executions return ErrUnsafeMemoryResume before Run or any
+// append: retained RAM may already contain the turn's mutations. Only APR-16's decided,
+// unreceipted gate can continue. Any selected invocation that would Run, legacy included, must
+// Describe successfully so recovery can enforce its resumability tier.
 func (c *Controller) Resume(ctx context.Context, har api.Harness) (resumed bool, err error) {
 	ctx = observability.EnsureRequestID(ctx)
 	var recordCount, recordedEffectCount int
@@ -120,36 +124,8 @@ func (c *Controller) Resume(ctx context.Context, har api.Harness) (resumed bool,
 	// An inherited intent belongs to the parent's dedup namespace, not this controller's UID.
 	// Scan to the end: legacy child recovery may have recorded the result after the fork marker.
 	// Check before running the harness so even a harness that handles errors cannot bypass it.
-	unresolvedTools, inheritedTools := 0, 0
-	var precedingCall *api.ToolCall
-	precedingInherited := false
-	for _, event := range events[execution.start:] {
-		if event.Kind == api.EventLifecycle && event.Lifecycle != nil && event.Lifecycle.Kind == api.LifecycleFork {
-			inheritedTools = unresolvedTools
-			precedingInherited = precedingCall != nil
-		}
-		if event.ExecutionID != execution.id {
-			continue
-		}
-		switch event.Kind {
-		case api.EventToolCall:
-			unresolvedTools++
-			precedingCall = event.ToolCall
-			precedingInherited = false
-		case api.EventToolResult:
-			if precedingCall != nil && event.Result != nil && event.Result.ID == precedingCall.ID {
-				unresolvedTools--
-				if precedingInherited {
-					inheritedTools--
-				}
-			}
-			precedingCall = nil
-		case api.EventModelCall, api.EventOutput, api.EventUsage:
-			precedingCall = nil
-		}
-	}
-	if inheritedTools > 0 {
-		return false, fmt.Errorf("%w: execution %q", ErrInheritedToolIntent, execution.id)
+	if err := checkInheritedResumeTools(events, execution); err != nil {
+		return false, err
 	}
 	// A trailing intent is re-driven only under an executor that declares durable dedup for its
 	// tool: the journal cannot show whether the effect already ran. Refuse before Describe or Run so
@@ -162,6 +138,9 @@ func (c *Controller) Resume(ctx context.Context, har api.Harness) (resumed bool,
 	// Reject identity mismatches before Run or its best-effort ERROR append path.
 	desc, err := c.checkHarness(ctx, har, []recordedExecution{*execution}, false)
 	if err != nil {
+		return false, err
+	}
+	if err := validateMemoryResume(execution, scan.selected, *desc); err != nil {
 		return false, err
 	}
 	invocationID := execution.id
@@ -260,14 +239,9 @@ func (s *resumeSink) continueAtGate(state *ApprovalState, executionID string) er
 	if state == nil || state.ExecutionID != executionID || state.Decision == nil || state.Receipt != nil {
 		return nil
 	}
-	gate := -1
-	for i, ev := range s.stream {
-		if ev.Kind == api.EventToolCall && ev.ToolCall != nil && ev.ToolCall.ID == state.Call.ID && ev.ToolCall.Mediation == api.MediationRequiresApproval {
-			gate = i
-		}
-	}
-	if gate < 0 || gate+3 != len(s.stream) || s.stream[gate+1].Kind != api.EventApprovalRequest || s.stream[gate+2].Kind != api.EventApprovalResult {
-		return fmt.Errorf("%w: execution %q approval gate %q is not the recorded tail", ErrInvalidExecutionLog, executionID, state.Call.ID)
+	gate, err := memoryResumeGate(s.stream, state, executionID)
+	if err != nil {
+		return err
 	}
 	for _, ev := range s.stream[:gate] {
 		if ev.Kind == api.EventToolCall && ev.ToolCall != nil {

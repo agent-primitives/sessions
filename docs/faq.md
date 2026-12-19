@@ -130,9 +130,14 @@ all plug in the same way. See [`harness-authoring.md`](harness-authoring.md).
 
 ## What happens if the harness crashes in the middle of a turn?
 
-For a mediated harness, use `Resume` to re-drive an interrupted execution. For an existing current
-approval-bearing execution, no-input `Exec` also continues that recorded invocation, ignoring
-request config/harness/cursor overrides. Other inputless Exec calls keep ordinary new-turn behavior.
+For a `STATELESS_REPLAY` mediated harness, use `Resume` to re-drive an interrupted execution.
+For a `REQUIRES_MEMORY_SNAPSHOT` harness, ordinary interrupted recovery is refused before Run
+with `FAILED_PRECONDITION` / `MEMORY_RESUME_UNSAFE`: retained RAM may already contain mutations
+that re-entry would repeat. The exception is continuation at an owned, decided, unreceipted approval
+gate (spec `APR-16`); a receipted gate without `END` is refused too (spec `EXE-46`).
+For an existing current approval-bearing execution, no-input `Exec` takes that same recovery path
+and applies the same refusals, ignoring request config/harness/cursor overrides. Other inputless
+Exec calls keep ordinary new-turn behavior. A new Exec does not undo earlier RAM mutations or effects.
 Host-executed tools carry an idempotency key; a durable executor must deduplicate on session UID
 plus that key and retrieve the original receipt after a crash. The journal alone does not make
 external effects exactly once.

@@ -999,7 +999,8 @@ func (h *handlesMediationRejectionHarness) Run(ctx context.Context, _ *api.Start
 // harness that handled the live rejection from successfully replaying or completing recovery.
 // The fixture always runs with an empty tier, the only one that still refuses approval live. A
 // REQUIRES_MEMORY_SNAPSHOT recovery stands for a journal written before the memory tier could
-// hold a gate: its recorded pre-intent ErrApprovalUnavailable must replay and resume unchanged.
+// hold a gate: its recorded pre-intent ErrApprovalUnavailable still replays, but ordinary
+// memory-tier recovery now refuses before Run.
 func TestHandledMediationRejectionPreservesContinuation(t *testing.T) {
 	for _, mediation := range []api.Mediation{
 		api.MediationRequiresApproval, api.MediationInHarnessReported, "",
@@ -1042,18 +1043,12 @@ func TestHandledMediationRejectionPreservesContinuation(t *testing.T) {
 						t.Fatal(err)
 					}
 					h = &handlesMediationRejectionHarness{call: call, tier: tier, emitOutput: path != "replay exhausted"}
-					if recovery && path == "resume live tail" && tier != "" && mediation == api.MediationRequiresApproval {
-						// Past the recorded prefix the re-issued call is live, and a memory-tier host
-						// now parks it rather than reproducing the historical refusal.
-						var parked *api.ApprovalParkedError
-						if resumed, err := fresh.Resume(t.Context(), h); !resumed || !errors.As(err, &parked) || parked.Ref.ToolCallID != call.ID {
-							t.Fatalf("live gated call after the recorded prefix did not park: resumed=%v err=%v", resumed, err)
+					if recovery && tier == api.ResumabilityRequiresMemorySnapshot {
+						if resumed, err := fresh.Resume(t.Context(), h); resumed || !errors.Is(err, controller.ErrUnsafeMemoryResume) {
+							t.Fatalf("unsafe memory recovery: resumed=%v err=%v", resumed, err)
 						}
-						if attempts != 0 {
-							t.Fatalf("parked call executed: tools=%d", attempts)
-						}
-						if err := log.Verify(); err != nil {
-							t.Fatal(err)
+						if after, err := log.Read(1); err != nil || !reflect.DeepEqual(before, after) || attempts != 0 {
+							t.Fatalf("refusal changed journal or executed tool: %v", err)
 						}
 						return
 					}
@@ -1115,8 +1110,8 @@ func TestHandledMediationRejectionPreservesContinuation(t *testing.T) {
 const baseApprovalUnavailableText = "controller: approval requires STATELESS_REPLAY"
 
 // A journal written by an earlier release holds the refusal text a harness embedded in its
-// OUTPUT. Replay and Resume hand the same refusal back, under either tier, and the harness that
-// embeds err.Error() must reproduce the recorded bytes rather than diverge.
+// OUTPUT. Replay and stateless Resume hand the same refusal back, and the harness that embeds
+// err.Error() must reproduce the recorded bytes rather than diverge. Memory Resume refuses re-entry.
 func TestHandledApprovalRefusalTextReplaysBaseJournal(t *testing.T) {
 	for _, path := range []string{"replay", "resume"} {
 		for _, tier := range []api.Resumability{"", api.ResumabilityRequiresMemorySnapshot} {
@@ -1151,6 +1146,15 @@ func TestHandledApprovalRefusalTextReplaysBaseJournal(t *testing.T) {
 				}
 				fresh := newController()
 				h := &handlesMediationRejectionHarness{call: call, tier: tier, emitOutput: true, echoError: true}
+				if recovery && tier == api.ResumabilityRequiresMemorySnapshot {
+					if resumed, err := fresh.Resume(t.Context(), h); resumed || !errors.Is(err, controller.ErrUnsafeMemoryResume) {
+						t.Fatalf("unsafe memory recovery: resumed=%v err=%v", resumed, err)
+					}
+					if after, err := log.Read(1); err != nil || !reflect.DeepEqual(before, after) {
+						t.Fatalf("refusal changed journal: %v", err)
+					}
+					return
+				}
 				if recovery {
 					if resumed, err := fresh.Resume(t.Context(), h); !resumed || err != nil {
 						t.Fatalf("base-written refusal text prevented recovery: resumed=%v err=%v", resumed, err)

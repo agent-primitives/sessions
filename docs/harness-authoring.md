@@ -1004,10 +1004,11 @@ What is different:
   against `Start.Model`; the egress and the provider account are what bound their spend. A call you
   make through `sink.Model` is still checked and journaled as a `MODEL_CALL`, and Rules 2, 5 and 6
   apply to it as they do for a mediated harness.
-- **Never continue an interrupted turn.** `Resume` recovers an unfinished or failed turn by calling
-  `Run` again with the same `Start`, including `Start.ExecutionID`. The host serves the turn's
-  recorded outputs against your new ones and then goes live, so a re-run either diverges at the
-  first output that differs or spends the turn again and repeats its actions. Remember the
+- **Never continue an ordinary interrupted memory-tier turn.** The host refuses `Resume` before
+  `Run` with `controller.ErrUnsafeMemoryResume` (`FAILED_PRECONDITION`, `MEMORY_RESUME_UNSAFE`).
+  Retained RAM may already contain mutations that re-entry would repeat. A receipt without
+  execution `END` is refused too; completed sessions still restore without Run. For older hosts
+  or direct harness callers, remember the
   execution IDs you have started; when `Run` gets one of them, return an error without calling the
   model. The turn stays failed and the user re-prompts with a new `Exec`, which starts a new
   execution. This works only while that record survives a memory restore, or while the runtime
@@ -1017,8 +1018,11 @@ What is different:
   record of the execution IDs it started, so that limit applies to it. Whether a session can reach
   that state, and how a harness would recognize it, is an open question in
   [spec §8.8](../spec.md#88-harness-classes). The exception is a turn you left parked at an approval
-  gate: recovery at the decided gate continues it, and your first sink call must be the gated call
-  (spec `APR-16`).
+  gate: recovery at an owned, decided, unreceipted gate continues it, and your first sink call must
+  be the gated call (spec `APR-16`). That first-call check does not roll back private RAM mutations
+  made before a failed continuation. The refusal applies to mediated memory-tier harnesses too.
+  Unfinished identity-less legacy recovery now calls `Describe` to establish the tier; empty or
+  completed recovery still does not. A new Exec is a new turn, not a rollback of the old one.
 - **Mid-turn memory loss fails the turn.** If your compute dies during a turn, the `Exec` fails and
   the host does not continue it. Once that compute is gone, or replaced on a backend that records
   `ComputeInstance` (spec `RT-4h`, for example `runtime/substrate`), the session refuses every

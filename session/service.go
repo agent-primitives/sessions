@@ -1298,7 +1298,9 @@ func resumeError(uid string, err error) (mapped error) {
 	case errors.Is(err, controller.ErrApprovalBlocked), errors.Is(err, controller.ErrApprovalUnavailable), errors.Is(err, controller.ErrMissingToolExecutor), errors.Is(err, controller.ErrToolPolicyRefused), errors.Is(err, controller.ErrInvalidApprovalCall), errors.Is(err, controller.ErrApprovalReceiptReport):
 		return statusError(codes.FailedPrecondition, err, fmt.Sprintf("resume: %v", err))
 	case errors.Is(err, controller.ErrUnansweredToolCall):
-		return statusError(codes.FailedPrecondition, err, fmt.Sprintf("resume: %v; re-driving it needs a host executor that declares durable dedup for the tool, or Exec a new turn", err))
+		return statusError(codes.FailedPrecondition, err, fmt.Sprintf("resume: %v; stateless re-drive needs a host executor that declares durable dedup for the tool; ordinary interrupted memory-tier turns remain unsafe to resume even with dedup; alternatively, Exec a new turn without undoing earlier effects", err))
+	case errors.Is(err, controller.ErrUnsafeMemoryResume):
+		return statusError(codes.FailedPrecondition, err, "resume: interrupted memory-tier execution cannot be safely re-entered")
 	case errors.Is(err, controller.ErrInheritedToolIntent):
 		return statusError(codes.FailedPrecondition, err, fmt.Sprintf("resume: %v; fork at or after the TOOL_RESULT, or Exec a new turn", err))
 	case errors.Is(err, controller.ErrIncompleteInvocation):

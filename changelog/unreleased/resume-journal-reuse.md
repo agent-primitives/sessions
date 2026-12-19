@@ -12,6 +12,8 @@ category: Changed
   `controller.WithResumeJournal`. The view is for one serialized recovery operation, has no
   caller-settable verification flag, and checks the controller's own store before reuse. Domain
   records whose representation changes in a protobuf round trip fall back to fresh verification
-  and projection. Independent, lossless verified-prefix evidence survives that fallback and reads
-  of an unverified suffix, so neither can disable truncation/replacement detection. No journal or
+  and projection. Independent verified-prefix evidence survives that fallback and reads of an
+  unverified suffix, so neither can disable truncation/replacement detection. Non-native values
+  use detached protobuf evidence and full-chain verification, preserving live domain types without
+  aliasing custom values' private mutable fields. No journal or
   protobuf format changes are required.

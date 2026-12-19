@@ -185,6 +185,7 @@ func (c *Controller) Resume(ctx context.Context, har api.Harness) (resumed bool,
 		// harness could mutate through those references after the invocation.
 		c.resumeJournal.state = nil
 		c.resumeJournal.verified = nil
+		c.resumeJournal.verifiedWire = nil
 	}
 	runErr := har.Run(ctx, start, sink)
 	stop := sink.live.guard.close()

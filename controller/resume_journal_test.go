@@ -3,7 +3,7 @@ package controller
 import (
 	"errors"
 	"fmt"
-	"reflect"
+	"math/big"
 	"testing"
 	"time"
 
@@ -241,8 +241,8 @@ func TestResumeJournalRetainsVerifiedPrefixAcrossCacheMisses(t *testing.T) {
 					if typed && j.state.cacheable {
 						t.Fatal("fixture did not exercise cache miss")
 					}
-					if !reflect.DeepEqual(j.verified, records) {
-						t.Fatal("verified evidence lost domain representation")
+					if j.verifiedLen() != len(records) || !j.matchesVerified(records) {
+						t.Fatal("verified evidence lost record contents")
 					}
 					if intervening {
 						log := eventlog.NewFrom(records)
@@ -295,6 +295,67 @@ func TestResumeJournalRetainsVerifiedPrefixAcrossCacheMisses(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func TestResumeJournalDetachesMutablePrivateFields(t *testing.T) {
+	for _, boundary := range []string{"resume", "validate", "unverified append"} {
+		for _, mutate := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/mutate=%t", boundary, mutate), func(t *testing.T) {
+				value := big.NewInt(3)
+				events := gateEvents()
+				events[1].ToolCall.Args = map[string]any{"count": value}
+				store := &changingResumeStore{Store: eventlog.AsStore(eventlog.New()), records: checkpointRecords(t, events...)}
+				j := NewResumeJournal(store)
+				if _, err := j.Read(); err != nil {
+					t.Fatal(err)
+				}
+				if err := j.Validate(api.Descriptor{}); err != nil {
+					t.Fatal(err)
+				}
+				if j.state.cacheable || j.verifiedWire == nil {
+					t.Fatal("fixture did not exercise wire evidence fallback")
+				}
+				if boundary == "unverified append" {
+					log := eventlog.NewFrom(store.records)
+					if _, err := log.Append(log.Head(), log.NewFence(), api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+						t.Fatal(err)
+					}
+					store.records = log.Read(1)
+					if _, err := j.Approval(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mutate {
+					value.SetInt64(4)
+				}
+				var err error
+				if boundary == "validate" {
+					err = j.Validate(api.Descriptor{})
+				} else {
+					c, createErr := New(store, nil, WithResumeJournal(j))
+					if createErr != nil {
+						t.Fatal(createErr)
+					}
+					h := &resumeDescriptorHarness{}
+					var resumed bool
+					resumed, err = c.Resume(t.Context(), h)
+					if resumed || h.runs != 0 {
+						t.Fatal("unexpected Run")
+					}
+					if mutate && !c.IsJournalVerificationFailure(err) {
+						t.Fatalf("missing trusted verification failure: %v", err)
+					}
+				}
+				if mutate {
+					if !errors.Is(err, ErrJournalTampered) {
+						t.Fatalf("mutable private field accepted: %v", err)
+					}
+				} else if err != nil {
+					t.Fatalf("unchanged custom value refused: %v", err)
+				}
+			})
 		}
 	}
 }

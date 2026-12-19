@@ -3,7 +3,7 @@ package placement_test
 import (
 	"context"
 	"errors"
-	"fmt"
+	"math/big"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -29,9 +29,9 @@ type resumeChangingJournal struct {
 func (s *resumeChangingJournal) Read(int64) ([]eventlog.Record, error) { return s.records, nil }
 
 func TestMemoryResumeRevalidatesAfterRestore(t *testing.T) {
-	for _, typed := range []bool{false, true} {
+	for _, representation := range []string{"native", "int", "big.Int"} {
 		for _, change := range []string{"append", "tamper", "truncate", "replace"} {
-			t.Run(fmt.Sprintf("typed=%t/%s", typed, change), func(t *testing.T) {
+			t.Run(representation+"/"+change, func(t *testing.T) {
 				base := eventlog.New()
 				f := base.NewFence()
 				zero := int64(0)
@@ -40,8 +40,13 @@ func TestMemoryResumeRevalidatesAfterRestore(t *testing.T) {
 					{ExecutionID: "done", Kind: api.EventOutput, Message: api.TextMessage("assistant", "original")},
 					{ExecutionID: "done", Kind: api.EventEnd, End: &api.HarnessEnd{State: "COMPLETED"}},
 				}
-				if typed {
-					call := api.ToolCall{ID: "c", Tool: "read", Args: map[string]any{"count": int(3)}, Mediation: api.MediationControllerMediated, IdempotencyKey: "key"}
+				value := big.NewInt(3)
+				if representation != "native" {
+					var argument any = int(3)
+					if representation == "big.Int" {
+						argument = value
+					}
+					call := api.ToolCall{ID: "c", Tool: "read", Args: map[string]any{"count": argument}, Mediation: api.MediationControllerMediated, IdempotencyKey: "key"}
 					events = append(events[:2], api.Event{ExecutionID: "done", Kind: api.EventToolCall, ToolCall: &call},
 						api.Event{ExecutionID: "done", Kind: api.EventToolResult, Result: &api.ToolResult{ID: "c"}},
 						api.Event{ExecutionID: "done", Kind: api.EventEnd, End: &api.HarnessEnd{State: "COMPLETED"}})
@@ -66,7 +71,11 @@ func TestMemoryResumeRevalidatesAfterRestore(t *testing.T) {
 						}
 						journal.records = base.Read(1)
 					case "tamper":
-						journal.records[1].Event.Message.Parts[0].Text.Text = "changed"
+						if representation == "big.Int" {
+							value.SetInt64(4)
+						} else {
+							journal.records[1].Event.Message.Parts[0].Text.Text = "changed"
+						}
 					case "truncate":
 						journal.records = nil
 					case "replace":

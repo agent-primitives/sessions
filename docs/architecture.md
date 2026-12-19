@@ -114,9 +114,11 @@ record contents, so matching hashes alone cannot hide changed payloads. A change
 or truncation is refused; an appended suffix is verified before rebuilding projections. The view
 is discarded before harness Run receives projection payloads and is never shared across Resume
 operations. This preserves the pre-Restore memory check and the final connected-harness check.
-Verified-prefix evidence is kept independently of the current projection cache. Typed domain
-arguments retain their concrete types in that evidence, and reading an unverified append cannot
-discard the previously verified prefix's protection against truncation or replacement.
+Verified-prefix evidence is kept independently of the current projection cache. Non-native
+domain values use detached protobuf evidence rather than reflective copies of arbitrary private
+fields. Their live arguments retain the original concrete types, and each uncached verification
+checks the full chain. Reading an unverified append cannot discard the previously verified
+prefix's protection against truncation or replacement.
 
 The benchmark `BenchmarkMemoryResumeJournal` uses a fixed completed journal, no-op compute,
 and a fresh operation scope each iteration. Run it with:

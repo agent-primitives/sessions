@@ -107,6 +107,33 @@ model call (spec `EXE-22`), and its executions cannot be reconstructed. I3 still
 host-executed tools, and I4 applies to it in full, since it must declare
 `REQUIRES_MEMORY_SNAPSHOT`.
 
+Resume's registry, memory-tier preflight, and controller share an operation-scoped
+`controller.ResumeJournal`. Each boundary still reads storage, but unchanged records reuse chain
+verification and execution/approval projections. An independent snapshot is compared with the full
+record contents, so matching hashes alone cannot hide changed payloads. A changed verified prefix
+or truncation is refused; an appended suffix is verified before rebuilding projections. The view
+is discarded before harness Run receives projection payloads and is never shared across Resume
+operations. This preserves the pre-Restore memory check and the final connected-harness check.
+
+The benchmark `BenchmarkMemoryResumeJournal` uses a fixed completed journal, no-op compute,
+and a fresh operation scope each iteration. Run it with:
+
+```bash
+go test ./placement -run '^$' -bench BenchmarkMemoryResumeJournal -benchmem -count=3
+```
+
+On an Apple M3 (darwin/arm64, Go 1.26.12), the median of three runs before and after reuse was:
+
+| Completed turns | Before ms/op | After ms/op | Before MB/op | After MB/op | Before allocs/op | After allocs/op |
+|---|---:|---:|---:|---:|---:|---:|
+| 1,000 | 35.27 | 30.94 | 47.37 | 30.07 | 747,726 | 409,663 |
+| 2,000 | 69.94 | 57.55 | 95.79 | 60.51 | 1,500,888 | 821,848 |
+
+These are local in-memory, no-op-runtime measurements, not end-to-end Substrate latency. Storage
+reads and full equality comparisons remain linear in journal length; reuse removes repeated
+canonical hashing and projection of unchanged records. Non-native domain representations that
+change in a protobuf round trip take the uncached path to preserve their original semantics.
+
 ## Harness transport (`harnesswire/`)
 
 The controller drives the in-process `api.Harness` interface directly, OR — for a harness in a separate

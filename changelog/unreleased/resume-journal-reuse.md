@@ -1,0 +1,15 @@
+---
+category: Changed
+---
+
+- Resume shares operation-scoped journal verification and execution/approval projections across
+  registry routing, memory-tier preflight, and controller recovery. Storage is still read at each
+  boundary. Reuse requires full record equality with an independent snapshot, not just matching
+  sequence numbers or hashes; an appended suffix is verified and reprojected, while a changed or
+  truncated verified prefix is refused as journal corruption. Memory-tier verification still
+  precedes Restore, and checked-cursor and connected-harness checks remain in place.
+- Embedded Go hosts can opt into the same reuse with `controller.NewResumeJournal` and
+  `controller.WithResumeJournal`. The view is for one serialized recovery operation, has no
+  caller-settable verification flag, and checks the controller's own store before reuse. Domain
+  records whose representation changes in a protobuf round trip fall back to fresh verification
+  and projection. No journal or protobuf format changes are required.

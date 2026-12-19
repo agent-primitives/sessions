@@ -52,6 +52,17 @@ func TestUnsafeMemoryResumeStatus(t *testing.T) {
 	}
 }
 
+func TestUnansweredToolAdviceDoesNotPromiseMemoryRecovery(t *testing.T) {
+	got := resumeError("s", controller.ErrUnansweredToolCall)
+	assertErrorInfo(t, got, codes.FailedPrecondition, "")
+	message := status.Convert(got).Message()
+	if !errors.Is(got, controller.ErrUnansweredToolCall) ||
+		!strings.Contains(message, "stateless re-drive") ||
+		!strings.Contains(message, "memory-tier turns remain unsafe to resume even with dedup") {
+		t.Fatalf("misleading recovery advice: %v", got)
+	}
+}
+
 // A fresh status must select a host-owned code/reason, retain the Go cause, and never trust
 // details supplied by a backend. These assertions are independent of human-readable messages.
 func TestOperationErrorReasons(t *testing.T) {

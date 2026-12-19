@@ -161,6 +161,53 @@ func TestCheckedResumeFenceExcludesStatefulFork(t *testing.T) {
 	}
 }
 
+func TestMemoryResumeMovedHeadPrecedesUnsafeTurn(t *testing.T) {
+	for _, checked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("checked=%t", checked), func(t *testing.T) {
+			store := newSuspendStore(t)
+			log, peer := store.Session("s"), store.Session("s")
+			fence, err := peer.NewFence()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := &approvalBackend{Backend: &routedBackend{desc: memDescriptor}}
+			var committed []eventlog.Record
+			b.beforeDescribe = func(context.Context) {
+				// Admission happens after the registry's cursor check and before the source read.
+				if _, err := peer.Append(0, fence, api.Event{Kind: api.EventExecutionStart, ExecutionID: "peer", ExecutionStart: &api.ExecutionStart{InputCount: proto.Int64(0)}}); err != nil {
+					t.Fatal(err)
+				}
+				committed = suspendRecords(t, peer)
+			}
+			r, err := placement.NewRegistry("memory", map[string]*placement.Placer{"memory": placement.New(b, nil)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrapped := &checkpointApprovalLog{Store: log}
+			var opts []placement.RegistryResumeOption
+			want := controller.ErrUnsafeMemoryResume
+			if checked {
+				opts = append(opts, placement.WithResumeExpectedLastSeq(0))
+				want = eventlog.ErrConflict
+			}
+			err = r.Resume(t.Context(), wrapped, "s", "memory", opts...)
+			if !errors.Is(err, want) || checked && errors.Is(err, controller.ErrUnsafeMemoryResume) {
+				t.Fatalf("Resume = %v, want %v", err, want)
+			}
+			if checked && !strings.Contains(err.Error(), "expected_last_seq 0, head 1") {
+				t.Fatalf("missing cursor evidence: %v", err)
+			}
+			if wrapped.fences != 0 || b.creates+b.restores+b.snapshots+b.stops != 0 || !reflect.DeepEqual(committed, suspendRecords(t, log)) {
+				t.Fatal("refusal fenced, changed compute, or wrote beyond the peer's append")
+			}
+			// No fence was minted: the peer can still complete its turn under the same token.
+			if _, err := peer.Append(1, fence, api.Event{Kind: api.EventEnd, ExecutionID: "peer", End: &api.HarnessEnd{State: "COMPLETED"}}); err != nil {
+				t.Fatalf("peer could not finish: %v", err)
+			}
+		})
+	}
+}
+
 type resumeRestoreProbe struct {
 	placement.Backend
 	beforeRestore func()

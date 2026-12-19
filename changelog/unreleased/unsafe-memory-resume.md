@@ -12,6 +12,10 @@ category: Compatibility
   before the previous failure, even with no checkpoint. Memory-tier placement checks before
   Restore, allocation tracking, or fencing; the controller repeats the check. The refusal writes
   no ERROR, END, or RESUME. Completed turns still permit compute restoration without Run.
+- A checked memory-tier Resume reports a journal head that moved after initial cursor admission
+  as `ABORTED` / `STALE_CURSOR` before classifying the newly read execution, without fencing or
+  restoring compute. Tool-dedup retry advice now explicitly applies to stateless re-drive;
+  durable tool dedup does not permit ordinary interrupted memory-tier recovery.
 - Owned, decided, unreceipted approval gates retain APR-16 continuation. A receipted gate without
   END, including after `CloseApproval`, now refuses instead of attempting prefix recovery. This
   also applies to input-less Exec routed to approval recovery. A new Exec remains available but

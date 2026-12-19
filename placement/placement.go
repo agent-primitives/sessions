@@ -1292,6 +1292,18 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		return err
 	}
 	if desc.Capabilities.Resumability == api.ResumabilityRequiresMemorySnapshot {
+		// Report movement since the registry's entry check before classifying the new turn.
+		// Compare this read's head, not a separate read that could race with its contents.
+		if cfg.expectedLastSeq != nil {
+			var head int64
+			if len(recs) > 0 {
+				head = recs[len(recs)-1].Seq
+			}
+			if err := checkCursor(head, *cfg.expectedLastSeq); err != nil {
+				sourceFinished(err, "error_kind", placementErrorKind(err))
+				return err
+			}
+		}
 		if err := controller.ValidateResumeState(recs, desc); err != nil {
 			sourceFinished(err, "error_kind", placementErrorKind(err))
 			return markJournalVerificationFailure(err)

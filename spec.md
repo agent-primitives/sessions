@@ -1055,7 +1055,11 @@ fails closed. The class concerns model calls only; tool `Mediation` (§9.1) is i
   Otherwise recovery MUST refuse it (`ErrUnansweredToolCall`, `FAILED_PRECONDITION`: "tool call has
   no recorded result; repeating it could repeat the action") after the chain check (`CHAIN-12`) and
   `EXE-26` and before the controller's own `Describe`, run, or any journal append, so a later
-  recovery with a declaring executor can still re-drive it. A journal that fails `CHAIN-12` is
+  stateless recovery with a declaring executor can still re-drive it after admission. Declaring
+  durable dedup does not make ordinary interrupted memory-tier re-entry safe (`EXE-46`). If
+  admission saw a stateless descriptor but the supplied harness requires memory, this refusal
+  can precede the controller's tier check; a declaring executor then reaches `MEMORY_RESUME_UNSAFE`
+  instead of running the turn. A journal that fails `CHAIN-12` is
   refused as tampered whether or not the tool is declared, and its call is never re-driven. A host
   may act before that refusal without appending: the reference `placement.Placer.Resume` admits
   through the backend's `Describe`, restores compute, and may `Describe` a connected harness first.

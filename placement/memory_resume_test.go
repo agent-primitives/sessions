@@ -3,6 +3,7 @@ package placement_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -28,65 +29,74 @@ type resumeChangingJournal struct {
 func (s *resumeChangingJournal) Read(int64) ([]eventlog.Record, error) { return s.records, nil }
 
 func TestMemoryResumeRevalidatesAfterRestore(t *testing.T) {
-	for _, change := range []string{"append", "tamper", "truncate", "replace"} {
-		t.Run(change, func(t *testing.T) {
-			base := eventlog.New()
-			f := base.NewFence()
-			zero := int64(0)
-			for _, event := range []api.Event{
-				{ExecutionID: "done", Kind: api.EventExecutionStart, ExecutionStart: &api.ExecutionStart{InputCount: &zero}},
-				{ExecutionID: "done", Kind: api.EventOutput, Message: api.TextMessage("assistant", "original")},
-				{ExecutionID: "done", Kind: api.EventEnd, End: &api.HarnessEnd{State: "COMPLETED"}},
-			} {
-				if _, err := base.Append(base.Head(), f, event); err != nil {
-					t.Fatal(err)
+	for _, typed := range []bool{false, true} {
+		for _, change := range []string{"append", "tamper", "truncate", "replace"} {
+			t.Run(fmt.Sprintf("typed=%t/%s", typed, change), func(t *testing.T) {
+				base := eventlog.New()
+				f := base.NewFence()
+				zero := int64(0)
+				events := []api.Event{
+					{ExecutionID: "done", Kind: api.EventExecutionStart, ExecutionStart: &api.ExecutionStart{InputCount: &zero}},
+					{ExecutionID: "done", Kind: api.EventOutput, Message: api.TextMessage("assistant", "original")},
+					{ExecutionID: "done", Kind: api.EventEnd, End: &api.HarnessEnd{State: "COMPLETED"}},
 				}
-			}
-			journal := &resumeChangingJournal{Store: eventlog.AsStore(base), records: base.Read(1)}
-			h := &cutCounter{}
-			desc, err := h.Describe(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			backend := &resumeRestoreProbe{Backend: &routedBackend{desc: desc}}
-			backend.beforeRestore = func() {
-				switch change {
-				case "append":
-					if _, err := base.Append(base.Head(), f, api.Event{ExecutionID: "peer", Kind: api.EventExecutionStart, ExecutionStart: &api.ExecutionStart{InputCount: &zero}}); err != nil {
+				if typed {
+					call := api.ToolCall{ID: "c", Tool: "read", Args: map[string]any{"count": int(3)}, Mediation: api.MediationControllerMediated, IdempotencyKey: "key"}
+					events = append(events[:2], api.Event{ExecutionID: "done", Kind: api.EventToolCall, ToolCall: &call},
+						api.Event{ExecutionID: "done", Kind: api.EventToolResult, Result: &api.ToolResult{ID: "c"}},
+						api.Event{ExecutionID: "done", Kind: api.EventEnd, End: &api.HarnessEnd{State: "COMPLETED"}})
+				}
+				for _, event := range events {
+					if _, err := base.Append(base.Head(), f, event); err != nil {
 						t.Fatal(err)
 					}
-					journal.records = base.Read(1)
-				case "tamper":
-					journal.records[1].Event.Message.Parts[0].Text.Text = "changed"
-				case "truncate":
-					journal.records = journal.records[:1]
-				case "replace":
-					replacement := eventlog.New()
-					fence := replacement.NewFence()
-					for _, rec := range base.Read(1) {
-						if rec.Event.Message != nil {
-							rec.Event.Message = api.TextMessage("assistant", "replacement")
-						}
-						if _, err := replacement.Append(replacement.Head(), fence, rec.Event); err != nil {
+				}
+				journal := &resumeChangingJournal{Store: eventlog.AsStore(base), records: base.Read(1)}
+				h := &cutCounter{}
+				desc, err := h.Describe(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				backend := &resumeRestoreProbe{Backend: &routedBackend{desc: desc}}
+				backend.beforeRestore = func() {
+					switch change {
+					case "append":
+						if _, err := base.Append(base.Head(), f, api.Event{ExecutionID: "peer", Kind: api.EventExecutionStart, ExecutionStart: &api.ExecutionStart{InputCount: &zero}}); err != nil {
 							t.Fatal(err)
 						}
+						journal.records = base.Read(1)
+					case "tamper":
+						journal.records[1].Event.Message.Parts[0].Text.Text = "changed"
+					case "truncate":
+						journal.records = nil
+					case "replace":
+						replacement := eventlog.New()
+						fence := replacement.NewFence()
+						for _, rec := range base.Read(1) {
+							if rec.Event.Message != nil {
+								rec.Event.Message = api.TextMessage("assistant", "replacement")
+							}
+							if _, err := replacement.Append(replacement.Head(), fence, rec.Event); err != nil {
+								t.Fatal(err)
+							}
+						}
+						journal.records = replacement.Read(1)
 					}
-					journal.records = replacement.Read(1)
 				}
-			}
-			p := placement.New(backend, nil, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) { return h, func() error { return nil }, nil }))
-			err = p.Resume(t.Context(), journal, "s")
-			want := controller.ErrJournalTampered
-			if change == "append" {
-				want = controller.ErrUnsafeMemoryResume
-			}
-			if !errors.Is(err, want) || h.runs.Load() != 0 || backend.restores != 1 {
-				t.Fatalf("Resume = %v, runs=%d restores=%d", err, h.runs.Load(), backend.restores)
-			}
-			if change != "append" && !placement.IsJournalVerificationFailure(err) {
-				t.Fatalf("lost trusted verification classification: %v", err)
-			}
-		})
+				p := placement.New(backend, nil, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) { return h, func() error { return nil }, nil }))
+				err = p.Resume(t.Context(), journal, "s")
+				want := controller.ErrJournalTampered
+				if change == "append" {
+					want = controller.ErrUnsafeMemoryResume
+				}
+				if !errors.Is(err, want) || h.runs.Load() != 0 || backend.restores != 1 {
+					t.Fatalf("Resume = %v, runs=%d restores=%d", err, h.runs.Load(), backend.restores)
+				}
+				if change != "append" && !placement.IsJournalVerificationFailure(err) {
+					t.Fatalf("lost trusted verification classification: %v", err)
+				}
+			})
+		}
 	}
 }
 

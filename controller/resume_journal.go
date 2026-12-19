@@ -22,6 +22,9 @@ type ResumeJournal struct {
 	log      eventlog.Store
 	state    *resumeJournalState
 	observed []eventlog.Record
+	// Verified evidence survives projection cache misses and reads of an unverified suffix.
+	// Unlike the wire-normalized comparison snapshot, this always preserves domain types.
+	verified []eventlog.Record
 }
 
 type resumeJournalChanged struct {
@@ -75,15 +78,13 @@ func (j *ResumeJournal) read(log eventlog.Store) (*resumeJournalState, error) {
 	if s := j.state; s != nil && s.matches(records) {
 		return s, nil
 	}
+	if len(j.verified) != 0 && (len(records) < len(j.verified) || !reflect.DeepEqual(j.verified, records[:len(j.verified)])) {
+		return nil, &resumeJournalChanged{owner: j, cause: fmt.Errorf("%w: %w: verified recovery prefix changed", ErrJournalTampered, eventlog.ErrTampered)}
+	}
 	s := &resumeJournalState{records: records, snapshot: make([]eventlog.Record, len(records))}
-	if old := j.state; old != nil && old.verified && old.cacheable {
-		if len(records) < len(old.snapshot) || !reflect.DeepEqual(old.snapshot, records[:len(old.snapshot)]) {
-			return nil, &resumeJournalChanged{owner: j, cause: fmt.Errorf("%w: %w: verified recovery prefix changed", ErrJournalTampered, eventlog.ErrTampered)}
-		}
-		s.verifiedPrefix = len(old.snapshot)
-		if s.verifiedPrefix > 0 {
-			s.verifiedHash = old.snapshot[s.verifiedPrefix-1].Hash
-		}
+	s.verifiedPrefix = len(j.verified)
+	if s.verifiedPrefix > 0 {
+		s.verifiedHash = j.verified[s.verifiedPrefix-1].Hash
 	}
 	for i, record := range records {
 		// Conversion alone can retain pointers (config, input counts, call IDs). Clone to keep
@@ -208,7 +209,76 @@ func (j *ResumeJournal) Validate(desc api.Descriptor) error {
 			return err
 		}
 	}
-	return j.state.validate(desc)
+	if err := j.verify(j.state); err != nil {
+		return err
+	}
+	return validateResumeState(j.state, desc)
+}
+
+func (j *ResumeJournal) verify(s *resumeJournalState) error {
+	if err := s.verify(); err != nil {
+		return err
+	}
+	if s.cacheable {
+		j.verified = s.snapshot // private, lossless, and never exposed across Run
+	} else {
+		// The wire snapshot cannot preserve typed args. Keep independent domain evidence even
+		// though these records deliberately take the uncached projection path.
+		j.verified = cloneResumeValue(reflect.ValueOf(s.records)).Interface().([]eventlog.Record)
+	}
+	return nil
+}
+
+// cloneResumeValue preserves concrete types and nil/empty distinctions in JSON-shaped domain
+// values, including typed maps and slices. Structs are copied first to preserve immutable private
+// fields (notably time.Time); all exported pointer/container fields are recursively detached.
+func cloneResumeValue(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice:
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
+		}
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		out := reflect.New(v.Type().Elem())
+		out.Elem().Set(cloneResumeValue(v.Elem()))
+		return out
+	case reflect.Interface:
+		out := reflect.New(v.Type()).Elem()
+		out.Set(cloneResumeValue(v.Elem()))
+		return out
+	case reflect.Slice:
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := range v.Len() {
+			out.Index(i).Set(cloneResumeValue(v.Index(i)))
+		}
+		return out
+	case reflect.Map:
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		it := v.MapRange()
+		for it.Next() {
+			out.SetMapIndex(it.Key(), cloneResumeValue(it.Value()))
+		}
+		return out
+	case reflect.Struct:
+		out := reflect.New(v.Type()).Elem()
+		out.Set(v)
+		for i := range v.NumField() {
+			if v.Type().Field(i).IsExported() {
+				out.Field(i).Set(cloneResumeValue(v.Field(i)))
+			}
+		}
+		return out
+	case reflect.Array:
+		out := reflect.New(v.Type()).Elem()
+		for i := range v.Len() {
+			out.Index(i).Set(cloneResumeValue(v.Index(i)))
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func cloneResumeRecord(record eventlog.Record) eventlog.Record {

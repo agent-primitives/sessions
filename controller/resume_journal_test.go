@@ -2,7 +2,10 @@ package controller
 
 import (
 	"errors"
+	"fmt"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/agent-primitives/sessions/api"
 	"github.com/agent-primitives/sessions/eventlog"
@@ -213,5 +216,85 @@ func TestResumeJournalPreservesNonNativeArguments(t *testing.T) {
 	}
 	if j.state == first {
 		t.Fatal("reused normalized comparison evidence")
+	}
+}
+
+func TestResumeJournalRetainsVerifiedPrefixAcrossCacheMisses(t *testing.T) {
+	for _, typed := range []bool{false, true} {
+		for _, intervening := range []bool{false, true} {
+			for _, change := range []string{"truncate", "replace", "mutate", "unchanged"} {
+				t.Run(fmt.Sprintf("typed=%t/intervening=%t/%s", typed, intervening, change), func(t *testing.T) {
+					records := completedResumeRecords(t)
+					if typed {
+						events := gateEvents()
+						events[1].ToolCall.Args = map[string]any{"count": int(3), "nested": map[string][]int{"values": {1, 2}}}
+						records = checkpointRecords(t, events...)
+					}
+					store := &changingResumeStore{Store: eventlog.AsStore(eventlog.New()), records: records}
+					j := NewResumeJournal(store)
+					if _, err := j.Read(); err != nil {
+						t.Fatal(err)
+					}
+					if err := j.Validate(api.Descriptor{}); err != nil {
+						t.Fatal(err)
+					}
+					if typed && j.state.cacheable {
+						t.Fatal("fixture did not exercise cache miss")
+					}
+					if !reflect.DeepEqual(j.verified, records) {
+						t.Fatal("verified evidence lost domain representation")
+					}
+					if intervening {
+						log := eventlog.NewFrom(records)
+						if _, err := log.Append(log.Head(), log.NewFence(), api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+							t.Fatal(err)
+						}
+						store.records = log.Read(1)
+						if _, err := j.Approval(); err != nil {
+							t.Fatal(err)
+						}
+						if j.state.verified {
+							t.Fatal("intervening append should be unverified")
+						}
+					}
+					switch change {
+					case "truncate":
+						store.records = nil
+					case "replace":
+						log := eventlog.New()
+						fence := log.NewFence()
+						for _, r := range store.records {
+							r.Event.Timestamp = r.Event.Timestamp.Add(time.Second)
+							if _, err := log.Append(log.Head(), fence, r.Event); err != nil {
+								t.Fatal(err)
+							}
+						}
+						store.records = log.Read(1)
+					case "mutate":
+						if typed {
+							store.records[1].Event.ToolCall.Args["nested"].(map[string][]int)["values"][0] = 99
+						} else {
+							store.records[1].Event.Message.Parts[0].Text.Text = "changed"
+						}
+					}
+					c, err := New(store, nil, WithResumeJournal(j))
+					if err != nil {
+						t.Fatal(err)
+					}
+					h := &resumeDescriptorHarness{}
+					resumed, err := c.Resume(t.Context(), h)
+					if change == "unchanged" {
+						if err != nil {
+							t.Fatalf("unchanged prefix refused: %v", err)
+						}
+					} else if !errors.Is(err, ErrJournalTampered) || !c.IsJournalVerificationFailure(err) {
+						t.Fatalf("lost verified-prefix protection: %v", err)
+					}
+					if resumed || h.runs != 0 {
+						t.Fatal("unexpected Run")
+					}
+				})
+			}
+		}
 	}
 }

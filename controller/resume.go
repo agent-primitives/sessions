@@ -91,7 +91,7 @@ func (c *Controller) Resume(ctx context.Context, har api.Harness) (resumed bool,
 	if c.resumeJournal != nil {
 		journal, err = c.resumeJournal.read(c.log)
 		if err == nil {
-			err = c.markJournalVerificationFailure(journal.verify())
+			err = c.markJournalVerificationFailure(c.resumeJournal.verify(journal))
 		} else if c.resumeJournal.IsVerificationFailure(err) {
 			err = c.markJournalVerificationFailure(err)
 		}
@@ -184,6 +184,7 @@ func (c *Controller) Resume(ctx context.Context, har api.Harness) (resumed bool,
 		// Run receives history/input payloads from the projection. Do not retain a cache that a
 		// harness could mutate through those references after the invocation.
 		c.resumeJournal.state = nil
+		c.resumeJournal.verified = nil
 	}
 	runErr := har.Run(ctx, start, sink)
 	stop := sink.live.guard.close()

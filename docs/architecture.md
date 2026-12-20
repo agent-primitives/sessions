@@ -132,8 +132,10 @@ and a fresh operation scope each iteration. Run it with:
 go test ./placement -run '^$' -bench 'Benchmark.*ResumeJournal' -benchmem -count=3
 ```
 
-On an Apple M3 (darwin/arm64, Go 1.26.12), medians of three local runs against baseline
-`7552bcb` with the same benchmark and the lazy-snapshot implementation were:
+On an Apple M3 (darwin/arm64, Go 1.26.12), the table shows medians of three local runs against
+baseline `7552bcb` with the same benchmark and the lazy-snapshot implementation.
+The typed rows were measured separately against `a4f8889`, after skipping repeat detachment on
+the uncached path; their baseline is also `7552bcb` with the same typed fixture.
 
 | Tier / store | Turns | Before ms/op | After ms/op | Before MB/op | After MB/op | Before allocs/op | After allocs/op |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -145,6 +147,8 @@ On an Apple M3 (darwin/arm64, Go 1.26.12), medians of three local runs against b
 | Memory / SQLite | 2,000 | 128.31 | 83.35 | 152.81 | 124.05 | 2,143,999 | 1,474,834 |
 | Stateless / SQLite | 1,000 | 37.35 | 38.05 | 52.50 | 52.48 | 697,657 | 697,543 |
 | Stateless / SQLite | 2,000 | 78.78 | 74.83 | 114.50 | 114.49 | 1,398,749 | 1,398,659 |
+| Memory / in-memory, typed arguments | 1,000 | 98.61 | 99.65 | 88.76 | 109.14 | 1,297,904 | 1,567,940 |
+| Memory / in-memory, typed arguments | 2,000 | 156.76 | 200.22 | 178.56 | 219.33 | 2,605,102 | 3,145,083 |
 
 These are local no-op-runtime measurements, not end-to-end Substrate latency. Stateless allocation
 counts are essentially unchanged; the small sample and timing variation do not establish a latency
@@ -157,6 +161,12 @@ After the first such miss, the operation stops attempting to detach the whole jo
 it still retains independent wire-prefix evidence and verifies fresh reads. The
 `BenchmarkTypedMemoryResumeJournal` rows cover in-memory journals with `int(3)` tool arguments
 at 1,000 and 2,000 turns; SQLite normalizes these values on storage and does not exercise this path.
+The typed fixture records a tool call and receipt on every turn, so it has five records per turn
+rather than the other rows' three. It still regresses against its own baseline: allocated bytes
+increase about 23% and allocation counts about 21%, with variable local timings. Skipping repeated
+detachment reduces that overhead but does not eliminate the cost of full verification and detached
+wire-prefix evidence. Further optimization of this fallback remains outstanding under
+[issue #318](https://github.com/agent-primitives/sessions/issues/318).
 
 ## Harness transport (`harnesswire/`)
 

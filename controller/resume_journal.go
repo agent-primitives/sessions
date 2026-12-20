@@ -22,6 +22,9 @@ type ResumeJournal struct {
 	log      eventlog.Store
 	state    *resumeJournalState
 	observed []eventlog.Record
+	// Snapshot creation is deferred until memory preflight requests reuse. Stateless routing
+	// retains fresh reads/projections without paying for a copy it cannot reuse.
+	reuse bool
 	// Verified evidence survives projection cache misses and reads of an unverified suffix.
 	// Native records use the private domain snapshot; other values use detached wire evidence,
 	// never a reflective copy that could retain private mutable storage from a custom Go value.
@@ -83,7 +86,7 @@ func (j *ResumeJournal) read(log eventlog.Store) (*resumeJournalState, error) {
 	if !j.matchesVerified(records) {
 		return nil, &resumeJournalChanged{owner: j, cause: fmt.Errorf("%w: %w: verified recovery prefix changed", ErrJournalTampered, eventlog.ErrTampered)}
 	}
-	s := &resumeJournalState{records: records, snapshot: make([]eventlog.Record, len(records))}
+	s := &resumeJournalState{records: records}
 	s.verifiedPrefix = j.verifiedLen()
 	if s.verifiedPrefix > 0 {
 		if j.verifiedWire != nil {
@@ -92,18 +95,25 @@ func (j *ResumeJournal) read(log eventlog.Store) (*resumeJournalState, error) {
 			s.verifiedHash = j.verified[s.verifiedPrefix-1].Hash
 		}
 	}
-	for i, record := range records {
+	if j.reuse {
+		s.detach()
+	}
+	j.state = s
+	return s, nil
+}
+
+func (s *resumeJournalState) detach() {
+	s.snapshot = make([]eventlog.Record, len(s.records))
+	for i, record := range s.records {
 		// Conversion alone can retain pointers (config, input counts, call IDs). Clone to keep
 		// comparison evidence independent of both the store and the projections.
 		s.snapshot[i] = cloneResumeRecord(record)
 	}
-	s.cacheable = reflect.DeepEqual(s.snapshot, records)
+	s.cacheable = reflect.DeepEqual(s.snapshot, s.records)
 	if s.cacheable {
 		// Projections use the private copy, never payload pointers owned by an in-memory store.
 		s.records = s.snapshot
 	}
-	j.state = s
-	return s, nil
 }
 
 func (s *resumeJournalState) matches(records []eventlog.Record) bool {
@@ -214,6 +224,13 @@ func (j *ResumeJournal) Validate(desc api.Descriptor) error {
 		if _, err := j.Read(); err != nil {
 			return err
 		}
+	}
+	if !j.reuse {
+		j.reuse = true
+		// Earlier routing projections may point into an in-process store. Rebuild them from
+		// the private snapshot before allowing the controller to reuse them.
+		j.state = &resumeJournalState{records: j.state.records}
+		j.state.detach()
 	}
 	if err := j.verify(j.state); err != nil {
 		return err

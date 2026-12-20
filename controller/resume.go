@@ -91,7 +91,7 @@ func (c *Controller) Resume(ctx context.Context, har api.Harness) (resumed bool,
 	if c.resumeJournal != nil {
 		journal, err = c.resumeJournal.read(c.log)
 		if err == nil {
-			err = c.markJournalVerificationFailure(c.resumeJournal.verify(journal))
+			err = c.markJournalVerificationFailure(c.journal.verifyResume(c.resumeJournal, journal))
 		} else if c.resumeJournal.IsVerificationFailure(err) {
 			err = c.markJournalVerificationFailure(err)
 		}

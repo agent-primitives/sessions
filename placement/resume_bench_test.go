@@ -3,16 +3,32 @@ package placement_test
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/agent-primitives/sessions/api"
 	"github.com/agent-primitives/sessions/eventlog"
 	"github.com/agent-primitives/sessions/placement"
+	"github.com/agent-primitives/sessions/sqlitelog"
 )
 
 // Keep compute and transport out of the measurement. Each iteration recovers the same completed
 // journal, with a fresh operation scope; the benchmark must not measure a cross-operation cache.
 func BenchmarkMemoryResumeJournal(b *testing.B) {
+	benchmarkResumeJournal(b, api.ResumabilityRequiresMemorySnapshot, "memory")
+}
+
+func BenchmarkStatelessResumeJournal(b *testing.B) {
+	benchmarkResumeJournal(b, api.ResumabilityStatelessReplay, "memory")
+}
+
+func BenchmarkSQLiteResumeJournal(b *testing.B) {
+	for _, tier := range []api.Resumability{api.ResumabilityStatelessReplay, api.ResumabilityRequiresMemorySnapshot} {
+		b.Run(string(tier), func(b *testing.B) { benchmarkResumeJournal(b, tier, "sqlite") })
+	}
+}
+
+func benchmarkResumeJournal(b *testing.B, tier api.Resumability, storage string) {
 	for _, turns := range []int{1000, 2000} {
 		b.Run(fmt.Sprintf("turns=%d", turns), func(b *testing.B) {
 			log := eventlog.New()
@@ -30,9 +46,32 @@ func BenchmarkMemoryResumeJournal(b *testing.B) {
 					}
 				}
 			}
-			store := &resumeBenchmarkStore{Store: eventlog.AsStore(log)}
-			backend := &routedBackend{desc: memDescriptor}
+			journal := eventlog.AsStore(log)
+			if storage == "sqlite" {
+				db, err := sqlitelog.Open(filepath.Join(b.TempDir(), "journal.db"))
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.Cleanup(func() { _ = db.Close() })
+				journal = db.Session("s")
+				f, err := journal.NewFence()
+				if err != nil {
+					b.Fatal(err)
+				}
+				for _, r := range log.Read(1) {
+					if _, err := journal.Append(r.Seq-1, f, r.Event); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			store := &resumeBenchmarkStore{Store: journal}
+			desc := memDescriptor
+			desc.Capabilities.Resumability = tier
+			backend := &routedBackend{desc: desc}
 			p := placement.New(backend, nil, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				if tier == api.ResumabilityStatelessReplay {
+					return placementGateHarness{}, func() error { return nil }, nil
+				}
 				return memoryGateHarness{}, func() error { return nil }, nil
 			}))
 			r, err := placement.NewRegistry("memory", map[string]*placement.Placer{"memory": p})

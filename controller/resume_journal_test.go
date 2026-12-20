@@ -144,6 +144,9 @@ func TestResumeJournalCannotAuthorizeAnotherStore(t *testing.T) {
 func TestResumeJournalApprovalCannotMutateProjection(t *testing.T) {
 	log := gateLog(t, gateEvents()[:4]...)
 	j := NewResumeJournal(log)
+	if err := j.Validate(api.Descriptor{}); err != nil {
+		t.Fatal(err)
+	}
 	state, err := j.Approval()
 	if err != nil {
 		t.Fatal(err)
@@ -216,6 +219,105 @@ func TestResumeJournalPreservesNonNativeArguments(t *testing.T) {
 	}
 	if j.state == first {
 		t.Fatal("reused normalized comparison evidence")
+	}
+}
+
+func TestResumeJournalSharesControllerCheckpoint(t *testing.T) {
+	for _, zeroView := range []bool{false, true} {
+		for _, first := range []string{"outputs", "resume"} {
+			for _, next := range []string{"outputs", "resume", "exec", "replay"} {
+				for _, change := range []string{"truncate", "replace"} {
+					t.Run(fmt.Sprintf("zero=%t/%s/%s/%s", zeroView, first, next, change), func(t *testing.T) {
+						s := &changingResumeStore{Store: eventlog.AsStore(eventlog.New()), records: completedResumeRecords(t)}
+						j := NewResumeJournal(s)
+						if zeroView {
+							j = &ResumeJournal{}
+						}
+						c, err := New(s, nil, WithResumeJournal(j))
+						if err != nil {
+							t.Fatal(err)
+						}
+						h := &resumeDescriptorHarness{}
+						if first == "outputs" {
+							_, err = c.Outputs()
+						} else {
+							_, err = c.Resume(t.Context(), h)
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						if change == "truncate" {
+							s.records = nil
+						} else {
+							log := eventlog.New()
+							f := log.NewFence()
+							for _, r := range s.records {
+								r.Event.Timestamp = r.Event.Timestamp.Add(time.Second)
+								if _, err := log.Append(log.Head(), f, r.Event); err != nil {
+									t.Fatal(err)
+								}
+							}
+							s.records = log.Read(1)
+						}
+						switch next {
+						case "outputs":
+							_, err = c.Outputs()
+						case "resume":
+							_, err = c.Resume(t.Context(), h)
+						case "exec":
+							err = c.Exec(t.Context(), h, nil, 0)
+						case "replay":
+							_, err = c.Replay(t.Context(), h)
+						}
+						if !errors.Is(err, ErrJournalTampered) || !c.IsJournalVerificationFailure(err) || h.runs != 0 {
+							t.Fatalf("checkpoint bypass: %v, runs=%d", err, h.runs)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestResumeJournalRoutingDoesNotBuildSnapshot(t *testing.T) {
+	store := &changingResumeStore{Store: eventlog.AsStore(eventlog.New()), records: completedResumeRecords(t)}
+	j := NewResumeJournal(store)
+	if _, err := j.Approval(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.Invocation(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.Read(); err != nil {
+		t.Fatal(err)
+	}
+	if j.reuse || j.state.snapshot != nil || j.state.cacheable {
+		t.Fatal("routing eagerly copied journal")
+	}
+	if err := j.Validate(api.Descriptor{Capabilities: api.Capabilities{Resumability: api.ResumabilityRequiresMemorySnapshot}}); err != nil {
+		t.Fatal(err)
+	}
+	if !j.reuse || !j.state.cacheable || len(j.state.snapshot) != len(store.records) {
+		t.Fatal("memory preflight did not prepare reusable state")
+	}
+}
+
+func TestResumeVerificationFailureDoesNotAdvanceControllerCheckpoint(t *testing.T) {
+	store := &changingResumeStore{Store: eventlog.AsStore(eventlog.New()), records: completedResumeRecords(t)}
+	c, err := New(store, nil, WithResumeJournal(NewResumeJournal(store)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Outputs(); err != nil {
+		t.Fatal(err)
+	}
+	n, hash := c.journal.n, c.journal.hash
+	store.records = append(store.records, eventlog.Record{Seq: int64(n + 1), PrevHash: hash, Hash: "bad", Event: api.Event{Kind: api.EventLifecycle}})
+	if _, err := c.Resume(t.Context(), &resumeDescriptorHarness{}); !errors.Is(err, ErrJournalTampered) {
+		t.Fatalf("Resume = %v", err)
+	}
+	if c.journal.n != n || c.journal.hash != hash {
+		t.Fatal("failed verification advanced checkpoint")
 	}
 }
 

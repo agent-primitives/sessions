@@ -1399,7 +1399,10 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		return allocationStartError(operationCtx, err)
 	}
 	copts := append(p.controllerOpts(fence, sessionUID, cfg.observer), controller.WithHarness(cfg.harness),
-		p.computeInstance(inc), controller.WithResumeJournal(cfg.journal))
+		p.computeInstance(inc))
+	if desc.Capabilities.Resumability == api.ResumabilityRequiresMemorySnapshot {
+		copts = append(copts, controller.WithResumeJournal(cfg.journal))
+	}
 	if p.modelPolicy != nil {
 		copts = append(copts, controller.WithModelPolicy(*p.modelPolicy))
 	}

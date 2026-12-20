@@ -593,16 +593,32 @@ reads the catalog that registration writes; the reference daemon does.
   child chain that verifies); the session service reports `DATA_LOSS`. Recovery refuses even when
   its no-op case (`EXE-20`) would apply.
 - The reference controller (`controller.ErrJournalTampered`, wrapping `eventlog.ErrTampered`, which
-  is `sqlitelog.ErrTampered`) verifies the whole journal on its first read and afterwards only the
+  is `sqlitelog.ErrTampered`) normally verifies the whole journal on its first read and afterwards only the
   records appended since, after checking that the last verified record still has the same seq and
   `content_hash`. A record below that point whose event changes later in the same controller's life
   is not re-checked.
+- Memory-tier Resume additionally uses a verified view scoped to one serialized Resume operation,
+  not a persistent or cross-session cache. After routing and harness admission, placement reads
+  the journal, checks any expected cursor against that read, and verifies/classifies it before
+  Restore, allocation tracking, or fencing (`EXE-46`). After Restore and the connected-harness
+  checks, the controller reads storage again before Run. It may reuse the preflight's verification
+  and projections only when the observed contents match the independent snapshot. If the later
+  read no longer contains the verified prefix (truncation or changed contents, including a
+  validly rehashed replacement), it refuses with `ErrJournalTampered`, reported as `DATA_LOSS`,
+  before Run or a recovery append. An unchanged prefix with appended records verifies the suffix
+  before rebuilding projections. Non-cacheable domain values retain detached wire-prefix
+  evidence and take full-chain verification. Reads of an unverified suffix do not discard prior
+  verified evidence. The controller also checks its own remembered head before view verification
+  and advances that checkpoint only on success, preserving mixed-operation checks. The operation
+  view is cleared before Run receives its payloads; stateless Resume uses the normal controller
+  verification path without snapshot copying.
 - In the reference host the check runs in the controller, in placement before it answers an owned
   gate with no decision (`APR-13`: the park and the request repair both refuse, so a tampered parked
   journal is `DATA_LOSS` on `Resume` and input-less `Exec`), and at the start of `Fork`. On `Exec`
   and `Resume` earlier steps still run on unverified records: on `Exec`, approval inspection,
   admission (`Describe`), runtime `Create` and the fence mint; on `Resume`, approval inspection,
-  recorded-harness routing, admission, `Restore` and the fence mint. A tampered record that makes
+  recorded-harness routing and admission, and, on the stateless path, `Restore` and the fence mint.
+  Memory-tier Resume instead verifies before Restore as described above. A tampered record that makes
   one of those steps fail is reported with that step's error, not `DATA_LOSS`. `Fork` checks the
   copied records `1..at_seq` before admission, the memory-tier parent snapshot and `SUSPEND`
   (`OPS-25`) and any per-child `Runtime.Fork` (`OPS-24`), and placement checks them before a
@@ -613,7 +629,9 @@ reads the catalog that registration writes; the reference daemon does.
   turn report the stored session row, including `pending_approval`, not journal records, and are not
   gated.
 - The chain is unkeyed. `CHAIN-12` catches storage corruption and edits that do not recompute the
-  hashes. A journal writer that rewrites an event and recomputes every later hash is not detected.
+  hashes. A journal writer that rewrites an event and recomputes every later hash before any
+  trusted observation is not detected. A differing prefix observed within a memory-tier Resume
+  operation is refused against its pre-Restore evidence even if the replacement chain verifies.
 - `agentctl verify --session UID` reads the reference host's session head and records through the
   Sessions API and verifies that prefix locally, preserving protobuf field presence. It refuses
   sequence gaps, hash/link mismatches, and a prefix shorter than the reported head; it does not run

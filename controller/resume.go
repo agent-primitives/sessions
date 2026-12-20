@@ -87,10 +87,23 @@ func (c *Controller) Resume(ctx context.Context, har api.Harness) (resumed bool,
 		return false, err
 	}
 
-	recs, err := c.readJournal()
+	var journal *resumeJournalState
+	if c.resumeJournal != nil {
+		journal, err = c.resumeJournal.read(c.log)
+		if err == nil {
+			err = c.markJournalVerificationFailure(c.journal.verifyResume(c.resumeJournal, journal))
+		} else if c.resumeJournal.IsVerificationFailure(err) {
+			err = c.markJournalVerificationFailure(err)
+		}
+	} else {
+		var records []eventlog.Record
+		records, err = c.readJournal()
+		journal = &resumeJournalState{records: records, verified: err == nil}
+	}
 	if err != nil {
 		return false, err
 	}
+	recs := journal.records
 	recordCount = len(recs)
 	if len(recs) == 0 {
 		return false, nil
@@ -101,15 +114,11 @@ func (c *Controller) Resume(ctx context.Context, har api.Harness) (resumed bool,
 		return false, err
 	}
 
-	events := make([]api.Event, 0, len(recs))
-	for _, record := range recs {
-		events = append(events, record.Event)
-	}
-	executions, err := recordedExecutions(events)
+	events, executions, err := journal.projectExecutions()
 	if err != nil {
 		return false, err
 	}
-	scan, err := scanApprovalRecords(recs, 0)
+	scan, err := journal.projectApprovals()
 	if err != nil {
 		return false, err
 	}
@@ -170,6 +179,13 @@ func (c *Controller) Resume(ctx context.Context, har api.Harness) (resumed bool,
 		History:       harnessHistory(events[:execution.start]),
 		Config:        execution.config,
 		ResumeFromSeq: execution.resumeFromSeq,
+	}
+	if c.resumeJournal != nil {
+		// Run receives history/input payloads from the projection. Do not retain a cache that a
+		// harness could mutate through those references after the invocation.
+		c.resumeJournal.state = nil
+		c.resumeJournal.verified = nil
+		c.resumeJournal.verifiedWire = nil
 	}
 	runErr := har.Run(ctx, start, sink)
 	stop := sink.live.guard.close()

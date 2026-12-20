@@ -401,14 +401,15 @@ func (r *Registry) Resume(ctx context.Context, log eventlog.Store, sessionUID, s
 	if err := checkResumeHead(log, cfg.expectedLastSeq); err != nil {
 		return err
 	}
-	state, err := controller.InspectApproval(log, 0)
+	journal := controller.NewResumeJournal(log)
+	state, err := journal.Approval()
 	if err != nil {
 		return err
 	}
 	if state != nil && state.Inherited && state.Receipt == nil {
 		return controller.ErrInheritedToolIntent
 	}
-	invocation, err := controller.ResumeInvocation(log)
+	invocation, err := journal.Invocation()
 	if err != nil {
 		return err
 	}
@@ -437,7 +438,7 @@ func (r *Registry) Resume(ctx context.Context, log eventlog.Store, sessionUID, s
 	// Placer refuses a memory-tier harness there (ErrStatefulOverride), before it repairs a missing
 	// approval request too. An alias of the session's harness shares its Placer and is not an
 	// override; a session harness this host cannot resolve is treated as another one.
-	resume := resumeConfig{harness: name, observer: cfg.observer, expectedLastSeq: cfg.expectedLastSeq}
+	resume := resumeConfig{harness: name, observer: cfg.observer, expectedLastSeq: cfg.expectedLastSeq, journal: journal}
 	if name != own {
 		ownPlacer, err := r.For(own)
 		resume.override = err != nil || ownPlacer != p

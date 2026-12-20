@@ -20,21 +20,18 @@ var ErrUnsafeMemoryResume = errors.New("controller: interrupted memory-tier exec
 // still park or repair its request without running the harness. A successful preflight is not a
 // lease or permission to skip the controller's checks.
 func ValidateResumeState(records []eventlog.Record, desc api.Descriptor) error {
-	if err := verifyRecords("", records); err != nil {
-		return err
-	}
+	return (&resumeJournalState{records: records}).validate(desc)
+}
+
+func validateResumeState(s *resumeJournalState, desc api.Descriptor) error {
 	if desc.Capabilities.Resumability != api.ResumabilityRequiresMemorySnapshot {
 		return nil
 	}
-	events := make([]api.Event, 0, len(records))
-	for _, record := range records {
-		events = append(events, record.Event)
-	}
-	executions, err := recordedExecutions(events)
+	events, executions, err := s.projectExecutions()
 	if err != nil {
 		return err
 	}
-	scan, err := scanApprovalRecords(records, 0)
+	scan, err := s.projectApprovals()
 	if err != nil {
 		return err
 	}

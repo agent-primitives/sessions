@@ -246,6 +246,7 @@ func WithOverride() ExecOption {
 type ResumeOption func(*resumeConfig)
 
 type resumeConfig struct {
+	journal         *controller.ResumeJournal
 	harness         string
 	observer        controller.Observer
 	expectedLastSeq *int64
@@ -1267,7 +1268,10 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if err := eventlog.CheckWritable(log); err != nil {
 		return err
 	}
-	state, err := controller.InspectApproval(log, 0)
+	if cfg.journal == nil {
+		cfg.journal = controller.NewResumeJournal(log)
+	}
+	state, err := cfg.journal.Approval()
 	if err != nil {
 		return err
 	}
@@ -1286,9 +1290,12 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		return err
 	}
 	_, sourceFinished := observability.BeginDebug(ctx, p.logger, "placement", "resolve_resume_source", "session_uid", sessionUID)
-	recs, err := log.Read(1)
+	recs, err := cfg.journal.Read()
 	if err != nil {
 		sourceFinished(err, "error_kind", placementErrorKind(err))
+		if cfg.journal.IsVerificationFailure(err) {
+			return markJournalVerificationFailure(err)
+		}
 		return err
 	}
 	if desc.Capabilities.Resumability == api.ResumabilityRequiresMemorySnapshot {
@@ -1304,7 +1311,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 				return err
 			}
 		}
-		if err := controller.ValidateResumeState(recs, desc); err != nil {
+		if err := cfg.journal.Validate(desc); err != nil {
 			sourceFinished(err, "error_kind", placementErrorKind(err))
 			return markJournalVerificationFailure(err)
 		}
@@ -1393,6 +1400,9 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	}
 	copts := append(p.controllerOpts(fence, sessionUID, cfg.observer), controller.WithHarness(cfg.harness),
 		p.computeInstance(inc))
+	if desc.Capabilities.Resumability == api.ResumabilityRequiresMemorySnapshot {
+		copts = append(copts, controller.WithResumeJournal(cfg.journal))
+	}
 	if p.modelPolicy != nil {
 		copts = append(copts, controller.WithModelPolicy(*p.modelPolicy))
 	}

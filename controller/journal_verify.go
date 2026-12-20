@@ -82,6 +82,36 @@ func (c *Controller) readJournal() ([]eventlog.Record, error) {
 func (j *journalCheck) verify(recs []eventlog.Record) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if err := j.checkPrefix(recs); err != nil {
+		return err
+	}
+	if len(recs) == j.n {
+		return nil
+	}
+	if err := verifyRecords(j.hash, recs[j.n:]); err != nil {
+		return err
+	}
+	j.remember(recs)
+	return nil
+}
+
+// verifyResume preserves the controller's cross-operation checkpoint while allowing the
+// operation view to supply verification. Only a successful verify advances either checkpoint.
+func (j *journalCheck) verifyResume(view *ResumeJournal, state *resumeJournalState) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.checkPrefix(state.records); err != nil {
+		return err
+	}
+	if err := view.verify(state); err != nil {
+		return err
+	}
+	j.remember(state.records)
+	return nil
+}
+
+// checkPrefix and remember are called with mu held.
+func (j *journalCheck) checkPrefix(recs []eventlog.Record) error {
 	if len(recs) < j.n {
 		return fmt.Errorf("%w: %w: journal has %d records, %d were verified", ErrJournalTampered,
 			eventlog.ErrTampered, len(recs), j.n)
@@ -92,15 +122,14 @@ func (j *journalCheck) verify(recs []eventlog.Record) error {
 				eventlog.ErrTampered, j.seq)
 		}
 	}
-	if len(recs) == j.n {
-		return nil
-	}
-	if err := verifyRecords(j.hash, recs[j.n:]); err != nil {
-		return err
-	}
-	last := recs[len(recs)-1]
-	j.n, j.seq, j.hash = len(recs), last.Seq, last.Hash
 	return nil
+}
+
+func (j *journalCheck) remember(recs []eventlog.Record) {
+	if len(recs) != 0 {
+		last := recs[len(recs)-1]
+		j.n, j.seq, j.hash = len(recs), last.Seq, last.Hash
+	}
 }
 
 // verifyRecords is eventlog.VerifyChain with a tamper reported as ErrJournalTampered. A

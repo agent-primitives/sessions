@@ -231,6 +231,7 @@ type Controller struct {
 	computeInstance     string
 	sameHarness         func(recorded string) bool
 	journal             journalCheck
+	resumeJournal       *ResumeJournal
 	journalVerification *journalVerificationToken
 }
 

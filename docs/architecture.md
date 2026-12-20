@@ -107,6 +107,67 @@ model call (spec `EXE-22`), and its executions cannot be reconstructed. I3 still
 host-executed tools, and I4 applies to it in full, since it must declare
 `REQUIRES_MEMORY_SNAPSHOT`.
 
+Resume's registry, memory-tier preflight, and controller share an operation-scoped
+`controller.ResumeJournal`. Its snapshot is built lazily at memory-tier preflight; stateless
+routing keeps fresh reads/projections and uses the normal controller verification path without
+copying a snapshot. Each boundary still reads storage, but unchanged memory-tier records reuse chain
+verification and execution/approval projections. An independent snapshot is compared with the full
+record contents, so matching hashes alone cannot hide changed payloads. A changed verified prefix
+or truncation is refused; an appended suffix is verified before rebuilding projections. The view
+is discarded before harness Run receives projection payloads and is never shared across Resume
+operations. This preserves the pre-Restore memory check and the final connected-harness check.
+Verified-prefix evidence is kept independently of the current projection cache. Non-native
+domain values use detached protobuf evidence rather than reflective copies of arbitrary private
+fields. Their live arguments retain the original concrete types, and each uncached verification
+checks the full chain. Reading an unverified append cannot discard the previously verified
+prefix's protection against truncation or replacement.
+The controller's own remembered journal head is checked before view verification and advances
+only after successful verification. Mixed Outputs, Exec, Replay, and Resume calls therefore
+retain the same cross-operation truncation and replacement checks.
+
+The Resume benchmarks use a fixed completed journal, no-op compute,
+and a fresh operation scope each iteration. Run it with:
+
+```bash
+go test ./placement -run '^$' -bench 'Benchmark.*ResumeJournal' -benchmem -count=3
+```
+
+On an Apple M3 (darwin/arm64, Go 1.26.12), the table shows medians of three local runs against
+baseline `7552bcb` with the same benchmark and the lazy-snapshot implementation.
+The typed rows were measured separately against `a4f8889`, after skipping repeat detachment on
+the uncached path; their baseline is also `7552bcb` with the same typed fixture.
+
+| Tier / store | Turns | Before ms/op | After ms/op | Before MB/op | After MB/op | Before allocs/op | After allocs/op |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Memory / in-memory | 1,000 | 40.46 | 27.87 | 47.88 | 33.67 | 749,758 | 416,661 |
+| Memory / in-memory | 2,000 | 77.85 | 48.48 | 96.81 | 68.06 | 1,504,901 | 835,784 |
+| Stateless / in-memory | 1,000 | 20.98 | 24.25 | 28.90 | 28.90 | 378,615 | 378,568 |
+| Stateless / in-memory | 2,000 | 39.21 | 46.11 | 58.51 | 58.50 | 759,685 | 759,632 |
+| Memory / SQLite | 1,000 | 64.16 | 44.59 | 71.49 | 57.26 | 1,068,833 | 735,664 |
+| Memory / SQLite | 2,000 | 128.31 | 83.35 | 152.81 | 124.05 | 2,143,999 | 1,474,834 |
+| Stateless / SQLite | 1,000 | 37.35 | 38.05 | 52.50 | 52.48 | 697,657 | 697,543 |
+| Stateless / SQLite | 2,000 | 78.78 | 74.83 | 114.50 | 114.49 | 1,398,749 | 1,398,659 |
+| Memory / in-memory, typed arguments | 1,000 | 98.61 | 99.65 | 88.76 | 109.14 | 1,297,904 | 1,567,940 |
+| Memory / in-memory, typed arguments | 2,000 | 156.76 | 200.22 | 178.56 | 219.33 | 2,605,102 | 3,145,083 |
+
+These are local no-op-runtime measurements, not end-to-end Substrate latency. Stateless allocation
+counts are essentially unchanged; the small sample and timing variation do not establish a latency
+improvement for that path. The SQLite fixture suppresses lifecycle appends to keep journal size
+fixed, so it does not measure write throughput. Storage
+reads and full equality comparisons remain linear in journal length; reuse removes repeated
+canonical hashing and projection of unchanged records. Non-native domain representations that
+change in a protobuf round trip take the uncached path to preserve their original semantics.
+After the first such miss, the operation stops attempting to detach the whole journal again;
+it still retains independent wire-prefix evidence and verifies fresh reads. The
+`BenchmarkTypedMemoryResumeJournal` rows cover in-memory journals with `int(3)` tool arguments
+at 1,000 and 2,000 turns; SQLite normalizes these values on storage and does not exercise this path.
+The typed fixture records a tool call and receipt on every turn, so it has five records per turn
+rather than the other rows' three. It still regresses against its own baseline: allocated bytes
+increase about 23% and allocation counts about 21%, with variable local timings. Skipping repeated
+detachment reduces that overhead but does not eliminate the cost of full verification and detached
+wire-prefix evidence. Further optimization of this fallback remains outstanding under
+[issue #318](https://github.com/agent-primitives/sessions/issues/318).
+
 ## Harness transport (`harnesswire/`)
 
 The controller drives the in-process `api.Harness` interface directly, OR — for a harness in a separate

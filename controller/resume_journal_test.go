@@ -220,6 +220,26 @@ func TestResumeJournalPreservesNonNativeArguments(t *testing.T) {
 	if j.state == first {
 		t.Fatal("reused normalized comparison evidence")
 	}
+	if err := j.Validate(api.Descriptor{}); err != nil {
+		t.Fatal(err)
+	}
+	if !j.detachMiss || j.state.snapshot != nil {
+		t.Fatal("failed detachment retained normalized snapshot")
+	}
+	for range 2 {
+		if _, err := j.Read(); err != nil {
+			t.Fatal(err)
+		}
+		if j.state.snapshot != nil || j.state.cacheable {
+			t.Fatal("repeated detachment after known cache miss")
+		}
+		if err := j.Validate(api.Descriptor{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !j.matchesVerified(j.observed) {
+		t.Fatal("skipping detachment lost verified evidence")
+	}
 }
 
 func TestResumeJournalSharesControllerCheckpoint(t *testing.T) {

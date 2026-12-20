@@ -153,6 +153,10 @@ fixed, so it does not measure write throughput. Storage
 reads and full equality comparisons remain linear in journal length; reuse removes repeated
 canonical hashing and projection of unchanged records. Non-native domain representations that
 change in a protobuf round trip take the uncached path to preserve their original semantics.
+After the first such miss, the operation stops attempting to detach the whole journal again;
+it still retains independent wire-prefix evidence and verifies fresh reads. The
+`BenchmarkTypedMemoryResumeJournal` rows cover in-memory journals with `int(3)` tool arguments
+at 1,000 and 2,000 turns; SQLite normalizes these values on storage and does not exercise this path.
 
 ## Harness transport (`harnesswire/`)
 

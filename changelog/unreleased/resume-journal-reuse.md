@@ -21,3 +21,6 @@ category: Changed
   use detached protobuf evidence and full-chain verification, preserving live domain types without
   aliasing custom values' private mutable fields. No journal or
   protobuf format changes are required.
+- After the first non-cacheable domain representation is observed during memory preflight, the
+  view skips further snapshot-copy attempts for that operation. Fresh reads, full verification,
+  and independent prefix evidence remain active on that fallback path.

@@ -22,6 +22,10 @@ func BenchmarkStatelessResumeJournal(b *testing.B) {
 	benchmarkResumeJournal(b, api.ResumabilityStatelessReplay, "memory")
 }
 
+func BenchmarkTypedMemoryResumeJournal(b *testing.B) {
+	benchmarkResumeJournal(b, api.ResumabilityRequiresMemorySnapshot, "typed")
+}
+
 func BenchmarkSQLiteResumeJournal(b *testing.B) {
 	for _, tier := range []api.Resumability{api.ResumabilityStatelessReplay, api.ResumabilityRequiresMemorySnapshot} {
 		b.Run(string(tier), func(b *testing.B) { benchmarkResumeJournal(b, tier, "sqlite") })
@@ -35,11 +39,18 @@ func benchmarkResumeJournal(b *testing.B, tier api.Resumability, storage string)
 			fence := log.NewFence()
 			zero := int64(0)
 			for i := range turns {
-				for _, ev := range []api.Event{
+				events := []api.Event{
 					{Kind: api.EventExecutionStart, ExecutionStart: &api.ExecutionStart{InputCount: &zero}},
 					{Kind: api.EventOutput, Message: api.TextMessage("assistant", "a completed turn")},
 					{Kind: api.EventEnd, End: &api.HarnessEnd{State: "COMPLETED"}},
-				} {
+				}
+				if storage == "typed" {
+					events = append(events[:2],
+						api.Event{Kind: api.EventToolCall, ToolCall: &api.ToolCall{ID: "call", Tool: "read", Mediation: api.MediationControllerMediated, IdempotencyKey: "key", Args: map[string]any{"count": int(3)}}},
+						api.Event{Kind: api.EventToolResult, Result: &api.ToolResult{ID: "call"}},
+						api.Event{Kind: api.EventEnd, End: &api.HarnessEnd{State: "COMPLETED"}})
+				}
+				for _, ev := range events {
 					ev.ExecutionID = fmt.Sprintf("turn-%d", i)
 					if _, err := log.Append(log.Head(), fence, ev); err != nil {
 						b.Fatal(err)

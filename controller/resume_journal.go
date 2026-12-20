@@ -25,6 +25,9 @@ type ResumeJournal struct {
 	// Snapshot creation is deferred until memory preflight requests reuse. Stateless routing
 	// retains fresh reads/projections without paying for a copy it cannot reuse.
 	reuse bool
+	// Once a round trip changes domain representation, stay on the uncached path for this
+	// operation. Independent verified evidence still protects every later read.
+	detachMiss bool
 	// Verified evidence survives projection cache misses and reads of an unverified suffix.
 	// Native records use the private domain snapshot; other values use detached wire evidence,
 	// never a reflective copy that could retain private mutable storage from a custom Go value.
@@ -95,11 +98,19 @@ func (j *ResumeJournal) read(log eventlog.Store) (*resumeJournalState, error) {
 			s.verifiedHash = j.verified[s.verifiedPrefix-1].Hash
 		}
 	}
-	if j.reuse {
-		s.detach()
+	if j.reuse && !j.detachMiss {
+		j.detach(s)
 	}
 	j.state = s
 	return s, nil
+}
+
+func (j *ResumeJournal) detach(s *resumeJournalState) {
+	s.detach()
+	if !s.cacheable {
+		j.detachMiss = true
+		s.snapshot = nil // the normalized copy is neither a reusable projection nor evidence
+	}
 }
 
 func (s *resumeJournalState) detach() {
@@ -230,7 +241,7 @@ func (j *ResumeJournal) Validate(desc api.Descriptor) error {
 		// Earlier routing projections may point into an in-process store. Rebuild them from
 		// the private snapshot before allowing the controller to reuse them.
 		j.state = &resumeJournalState{records: j.state.records}
-		j.state.detach()
+		j.detach(j.state)
 	}
 	if err := j.verify(j.state); err != nil {
 		return err

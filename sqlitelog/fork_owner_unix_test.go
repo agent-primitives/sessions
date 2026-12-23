@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -34,5 +35,17 @@ func TestForkOwnerSlotInheritsJournalMode(t *testing.T) {
 	}
 	if got := info.Mode().Perm(); got != want {
 		t.Errorf("slot permissions = %#o, want %#o", got, want)
+	}
+}
+
+func TestLongJournalRefusesNonRegularLegacyForkOwnerSlot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), strings.Repeat("j", 237)+".db")
+	owner := mustOpen(t, path)
+	legacy := path + ".fork-lock.1"
+	if err := syscall.Mkfifo(legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.ReserveFork(t.Context(), []sqlitelog.SessionMeta{{UID: "child"}}); err == nil || !strings.Contains(err.Error(), "legacy fork owner slot is not a regular file") {
+		t.Fatalf("ReserveFork with a FIFO legacy slot = %v, want refusal", err)
 	}
 }

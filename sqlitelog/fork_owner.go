@@ -2,14 +2,19 @@ package sqlitelog
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 
+	"golang.org/x/text/unicode/norm"
 	sqlite "modernc.org/sqlite"
 )
 
@@ -24,9 +29,106 @@ type forkOwnerLock struct {
 	tx   *sql.Tx
 }
 
+func forkOwnerSlotPath(path string, slot int) (string, error) {
+	legacy := fmt.Sprintf("%s.fork-lock.%d", path, slot)
+	// Keep the existing namespace whenever the filesystem can address SQLite's rollback
+	// journal. This preserves interoperability with older writers on filesystems whose name
+	// limit is larger than the common 255-byte limit.
+	if _, err := os.Lstat(legacy + "-journal"); err == nil || errors.Is(err, os.ErrNotExist) {
+		return legacy, nil
+	} else if !isNameTooLong(err) {
+		return "", err
+	}
+	// An initialized legacy slot can take BEGIN IMMEDIATE without creating a rollback journal.
+	// Keep using it so a writer from before bounded names and this writer cannot own the same
+	// numeric slot concurrently. Normal legacy slots are empty and cannot lock at this length.
+	if info, err := os.Lstat(legacy); err == nil {
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("legacy fork owner slot is not a regular file")
+		}
+		if info.Size() > 0 {
+			return legacy, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) && !isNameTooLong(err) {
+		return "", err
+	}
+	canonical, err := canonicalJournalPath(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte("agentsessions-fork-owner-v1\x00" + filepath.Base(canonical) + "\x00" + strconv.Itoa(slot)))
+	return filepath.Join(filepath.Dir(canonical), fmt.Sprintf(".fork-lock.%x", sum)), nil
+}
+
+func isNameTooLong(err error) bool {
+	if errors.Is(err, syscall.ENAMETOOLONG) {
+		return true
+	}
+	// Windows reports ERROR_FILENAME_EXCED_RANGE rather than its invented POSIX errno.
+	return runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(206))
+}
+
+func canonicalJournalPath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	journal, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(resolved)
+	base := filepath.Base(resolved)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	var equivalent string
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		exact := entry.Name() == base
+		if !exact && !strings.EqualFold(norm.NFC.String(entry.Name()), norm.NFC.String(base)) {
+			continue
+		}
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if os.SameFile(journal, info) {
+			if exact {
+				return filepath.Join(dir, entry.Name()), nil
+			}
+			if equivalent != "" {
+				return "", fmt.Errorf("sqlitelog: journal name %q is ambiguous", resolved)
+			}
+			equivalent = entry.Name()
+		}
+	}
+	if equivalent != "" {
+		// Refuse a rename/unlink race after discovery instead of silently adopting another
+		// hard link whose name happens to normalize the same way.
+		current, err := os.Stat(resolved)
+		if err != nil {
+			return "", err
+		}
+		if !os.SameFile(journal, current) {
+			return "", fmt.Errorf("sqlitelog: journal path %q changed during resolution", resolved)
+		}
+		return filepath.Join(dir, equivalent), nil
+	}
+	return "", fmt.Errorf("sqlitelog: resolved journal %q has no directory entry", resolved)
+}
+
 func ensureForkOwnerSlot(journal, slot string) error {
-	if _, err := os.Lstat(slot); !errors.Is(err, os.ErrNotExist) {
-		return err // Leave existing slots alone, even if they cannot be written.
+	if _, err := os.Lstat(slot); err == nil {
+		return checkForkOwnerSlot(slot) // Leave existing slots alone, even if they cannot be written.
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	info, err := os.Stat(journal)
 	if err != nil {
@@ -43,14 +145,31 @@ func ensureForkOwnerSlot(journal, slot string) error {
 		return err
 	}
 	// Link publishes without replacing a slot that a concurrent creator already installed.
-	if err := os.Link(f.Name(), slot); !errors.Is(err, os.ErrExist) {
+	if err := os.Link(f.Name(), slot); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		return checkForkOwnerSlot(slot)
+	}
+	return nil
+}
+
+func checkForkOwnerSlot(slot string) error {
+	info, err := os.Lstat(slot)
+	if err != nil {
 		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("fork owner slot is not a regular file")
 	}
 	return nil
 }
 
 func lockForkOwner(ctx context.Context, path string, slot int) (lock *forkOwnerLock, err error) {
-	name := fmt.Sprintf("%s.fork-lock.%d", path, slot)
+	name, err := forkOwnerSlotPath(path, slot)
+	if err != nil {
+		return nil, fmt.Errorf("sqlitelog: resolve fork owner slot %d: %w", slot, err)
+	}
 	if err := ensureForkOwnerSlot(path, name); err != nil {
 		return nil, fmt.Errorf("sqlitelog: create fork owner slot %d: %w", slot, err)
 	}

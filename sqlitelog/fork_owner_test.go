@@ -138,6 +138,73 @@ func TestLongJournalCaseAliasSharesForkOwner(t *testing.T) {
 	}
 }
 
+func TestLongNonASCIIJournalNameFailsClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), strings.Repeat("j", 235)+"\u00e9.db")
+	owner := mustOpen(t, path)
+	if _, err := os.Lstat(path + ".fork-lock.1-journal"); !testNameTooLong(err) {
+		t.Skip("filesystem supports the legacy SQLite sidecar name")
+	}
+	if batch, err := owner.ReserveFork(t.Context(), []sqlitelog.SessionMeta{{UID: "refused"}}); batch != "" || err == nil || !strings.Contains(err.Error(), "non-ASCII journal name cannot safely use a bounded fork owner slot") {
+		t.Fatalf("ReserveFork = batch %q, err %v; want non-ASCII bounded-name refusal", batch, err)
+	}
+}
+
+func TestLongJournalNormalizationAliasDoesNotSplitAtNameLimit(t *testing.T) {
+	dir := t.TempDir()
+	var composed, decomposed string
+	for n := 220; n <= 240; n++ {
+		composed = filepath.Join(dir, strings.Repeat("j", n)+"\u00e9.db")
+		decomposed = filepath.Join(dir, strings.Repeat("j", n)+"e\u0301.db")
+		_, composedErr := os.Lstat(composed + ".fork-lock.1-journal")
+		_, decomposedErr := os.Lstat(decomposed + ".fork-lock.1-journal")
+		if errors.Is(composedErr, os.ErrNotExist) && testNameTooLong(decomposedErr) {
+			break
+		}
+		composed, decomposed = "", ""
+	}
+	if composed == "" {
+		t.Skip("filesystem has no NFC/NFD component-length boundary in the test range")
+	}
+	if err := os.WriteFile(decomposed, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	composedInfo, composedErr := os.Stat(composed)
+	decomposedInfo, decomposedErr := os.Stat(decomposed)
+	if composedErr != nil || decomposedErr != nil || !os.SameFile(composedInfo, decomposedInfo) {
+		t.Skip("filesystem does not treat the NFC and NFD spellings as aliases")
+	}
+
+	ctx := t.Context()
+	observer := mustOpen(t, decomposed)
+	if refused, err := observer.ReserveFork(ctx, []sqlitelog.SessionMeta{{UID: "refused"}}); refused != "" || err == nil || !strings.Contains(err.Error(), "non-ASCII journal name cannot safely use a bounded fork owner slot") {
+		t.Fatalf("ReserveFork through longer alias = batch %q, err %v; want refusal", refused, err)
+	}
+	owner := mustOpen(t, composed)
+	batch, err := owner.ReserveFork(ctx, []sqlitelog.SessionMeta{{UID: "live"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = owner.AbortFork(context.WithoutCancel(ctx), batch) })
+	if err := observer.RecoverForks(ctx); err != nil && !strings.Contains(err.Error(), "non-ASCII journal name cannot safely use a bounded fork owner slot") {
+		t.Fatalf("RecoverForks through longer alias = %v, want legacy contention or refusal", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if name := entry.Name(); strings.HasPrefix(name, ".fork-lock.") && len(name) == len(".fork-lock.")+64 {
+			t.Fatalf("recovery through a normalization alias created bounded slot %q", name)
+		}
+	}
+	if err := owner.Session("live").CheckWritable(); err != nil {
+		t.Fatalf("refused recovery through a normalization alias tombstoned a live reservation: %v", err)
+	}
+	if err := owner.PublishFork(ctx, batch, func([]sqlitelog.SessionInfo) error { return nil }); err != nil {
+		t.Fatalf("could not publish the live batch after refused recovery through a normalization alias: %v", err)
+	}
+}
+
 func TestLongJournalIgnoresUnrelatedHardLink(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), strings.Repeat("j", 237)+".db")
@@ -160,6 +227,41 @@ func TestLongJournalIgnoresUnrelatedHardLink(t *testing.T) {
 	}
 	if err := owner.PublishFork(ctx, batch, func([]sqlitelog.SessionInfo) error { return nil }); err != nil {
 		t.Fatalf("could not publish the live batch after adding a hard link: %v", err)
+	}
+}
+
+func TestLongJournalExactNameWinsEquivalentHardLinks(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), strings.Repeat("j", 237)+".db")
+	owner := mustOpen(t, path)
+	base := filepath.Base(path)
+	aliases := []string{strings.ToUpper(base), strings.ToUpper(base[:1]) + base[1:]}
+	for _, alias := range aliases {
+		if alias >= base {
+			t.Fatalf("test alias %q does not sort before exact name %q", alias, base)
+		}
+		if err := os.Link(path, filepath.Join(filepath.Dir(path), alias)); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				t.Skip("filesystem does not allow distinct case-equivalent hard links")
+			}
+			t.Fatal(err)
+		}
+	}
+	batch, err := owner.ReserveFork(ctx, []sqlitelog.SessionMeta{{UID: "live"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = owner.AbortFork(context.WithoutCancel(ctx), batch) })
+
+	observer := mustOpen(t, path)
+	if err := observer.RecoverForks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Session("live").CheckWritable(); err != nil {
+		t.Fatalf("equivalent hard links displaced the exact journal name: %v", err)
+	}
+	if err := owner.PublishFork(ctx, batch, func([]sqlitelog.SessionInfo) error { return nil }); err != nil {
+		t.Fatalf("could not publish the live batch with equivalent hard links present: %v", err)
 	}
 }
 
@@ -243,6 +345,10 @@ func TestForkOwnerSlotRefusesSymlink(t *testing.T) {
 
 func symlinksUnavailable(err error) bool {
 	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.Errno(1314))
+}
+
+func testNameTooLong(err error) bool {
+	return errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, syscall.Errno(206))
 }
 
 func TestReadOnlyForkOwnerSlot(t *testing.T) {

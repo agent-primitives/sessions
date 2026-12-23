@@ -14,7 +14,6 @@ import (
 	"strings"
 	"syscall"
 
-	"golang.org/x/text/unicode/norm"
 	sqlite "modernc.org/sqlite"
 )
 
@@ -30,34 +29,89 @@ type forkOwnerLock struct {
 }
 
 func forkOwnerSlotPath(path string, slot int) (string, error) {
+	if runtime.GOOS == "windows" {
+		var err error
+		path, err = windowsForkOwnerJournalPath(path)
+		if err != nil {
+			return "", err
+		}
+	}
 	legacy := fmt.Sprintf("%s.fork-lock.%d", path, slot)
+	if usable, err := usableLegacyForkOwnerSlot(legacy); err != nil {
+		return "", err
+	} else if usable {
+		return legacy, nil
+	}
+	canonical, err := canonicalJournalPath(path)
+	if err != nil {
+		return "", err
+	}
+	canonicalLegacy := fmt.Sprintf("%s.fork-lock.%d", canonical, slot)
+	if canonicalLegacy != legacy {
+		if usable, err := usableLegacyForkOwnerSlot(canonicalLegacy); err != nil {
+			return "", err
+		} else if usable {
+			return canonicalLegacy, nil
+		}
+	}
+	// Unicode normalization and case folding are filesystem-specific and can change byte
+	// length in either direction. A shorter alias may still let an older writer hold the
+	// legacy slot, so never mint a second namespace when an accepted spelling crosses the
+	// component limit.
+	if !isASCII(filepath.Base(path)) || !isASCII(filepath.Base(canonical)) {
+		return "", errors.New("sqlitelog: non-ASCII journal name cannot safely use a bounded fork owner slot")
+	}
+	sum := sha256.Sum256([]byte("agentsessions-fork-owner-v1\x00" + filepath.Base(canonical) + "\x00" + strconv.Itoa(slot)))
+	return filepath.Join(filepath.Dir(canonical), fmt.Sprintf(".fork-lock.%x", sum)), nil
+}
+
+func windowsForkOwnerJournalPath(path string) (string, error) {
+	canonical, err := canonicalJournalPath(path)
+	if err != nil {
+		return "", err
+	}
+	if !sameJournalPathSpelling(path, canonical) {
+		return "", fmt.Errorf("sqlitelog: Windows journal alias %q is not safe for fork ownership", path)
+	}
+	return canonical, nil
+}
+
+func sameJournalPathSpelling(a, b string) bool {
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func usableLegacyForkOwnerSlot(legacy string) (bool, error) {
 	// Keep the existing namespace whenever the filesystem can address SQLite's rollback
 	// journal. This preserves interoperability with older writers on filesystems whose name
 	// limit is larger than the common 255-byte limit.
 	if _, err := os.Lstat(legacy + "-journal"); err == nil || errors.Is(err, os.ErrNotExist) {
-		return legacy, nil
+		return true, nil
 	} else if !isNameTooLong(err) {
-		return "", err
+		return false, err
 	}
 	// An initialized legacy slot can take BEGIN IMMEDIATE without creating a rollback journal.
 	// Keep using it so a writer from before bounded names and this writer cannot own the same
 	// numeric slot concurrently. Normal legacy slots are empty and cannot lock at this length.
 	if info, err := os.Lstat(legacy); err == nil {
 		if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("legacy fork owner slot is not a regular file")
+			return false, errors.New("legacy fork owner slot is not a regular file")
 		}
 		if info.Size() > 0 {
-			return legacy, nil
+			return true, nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) && !isNameTooLong(err) {
-		return "", err
+		return false, err
 	}
-	canonical, err := canonicalJournalPath(path)
-	if err != nil {
-		return "", err
+	return false, nil
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
 	}
-	sum := sha256.Sum256([]byte("agentsessions-fork-owner-v1\x00" + filepath.Base(canonical) + "\x00" + strconv.Itoa(slot)))
-	return filepath.Join(filepath.Dir(canonical), fmt.Sprintf(".fork-lock.%x", sum)), nil
+	return true
 }
 
 func isNameTooLong(err error) bool {
@@ -83,13 +137,29 @@ func canonicalJournalPath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	for _, entry := range entries {
+		if entry.Name() != base {
+			continue
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("sqlitelog: journal entry %q is a symlink", resolved)
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return "", err
+		}
+		if !os.SameFile(journal, info) {
+			return "", fmt.Errorf("sqlitelog: journal path %q changed during resolution", resolved)
+		}
+		return validateJournalPath(resolved, filepath.Join(dir, entry.Name()), journal)
+	}
+
 	var equivalent string
 	for _, entry := range entries {
 		if entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		exact := entry.Name() == base
-		if !exact && !strings.EqualFold(norm.NFC.String(entry.Name()), norm.NFC.String(base)) {
+		if !strings.EqualFold(entry.Name(), base) {
 			continue
 		}
 		info, err := entry.Info()
@@ -100,9 +170,6 @@ func canonicalJournalPath(path string) (string, error) {
 			return "", err
 		}
 		if os.SameFile(journal, info) {
-			if exact {
-				return filepath.Join(dir, entry.Name()), nil
-			}
 			if equivalent != "" {
 				return "", fmt.Errorf("sqlitelog: journal name %q is ambiguous", resolved)
 			}
@@ -110,18 +177,22 @@ func canonicalJournalPath(path string) (string, error) {
 		}
 	}
 	if equivalent != "" {
-		// Refuse a rename/unlink race after discovery instead of silently adopting another
-		// hard link whose name happens to normalize the same way.
-		current, err := os.Stat(resolved)
+		return validateJournalPath(resolved, filepath.Join(dir, equivalent), journal)
+	}
+	return "", fmt.Errorf("sqlitelog: resolved journal %q has no directory entry", resolved)
+}
+
+func validateJournalPath(resolved, selected string, journal os.FileInfo) (string, error) {
+	for _, path := range []string{resolved, selected} {
+		current, err := os.Stat(path)
 		if err != nil {
 			return "", err
 		}
 		if !os.SameFile(journal, current) {
-			return "", fmt.Errorf("sqlitelog: journal path %q changed during resolution", resolved)
+			return "", fmt.Errorf("sqlitelog: journal path %q changed during resolution", path)
 		}
-		return filepath.Join(dir, equivalent), nil
 	}
-	return "", fmt.Errorf("sqlitelog: resolved journal %q has no directory entry", resolved)
+	return selected, nil
 }
 
 func ensureForkOwnerSlot(journal, slot string) error {

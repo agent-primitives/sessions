@@ -72,10 +72,13 @@ Version 10 adds the resource plan tables. At startup the daemon and embedded `ag
 `Store.RecoverForks`, which tombstones only abandoned reservations. A SQLite write lock on a
 reusable `JOURNAL.fork-lock.N` slot distinguishes a live owner from abandonment without a timer.
 When that name leaves no room for SQLite's rollback journal, the slot uses a bounded
-`.fork-lock.<sha256>` name derived from the journal's directory entry and owner number. An already
-initialized legacy slot remains in use for mixed-version safety. Both patterns are reserved; do
-not use them for another journal. Writers using bounded slots need read access to the directory in
-addition to the write and search access needed to create a slot.
+`.fork-lock.<sha256>` name derived from an ASCII journal's directory entry and owner number. A
+non-ASCII journal name is refused at that boundary because a filesystem-normalized alias may still
+reach the legacy slot. An already initialized legacy slot remains in use for mixed-version safety.
+Both patterns are reserved; do not use them for another journal. Writers using bounded slots need
+read access to the directory in addition to the write and search access needed to create a slot;
+every Windows writer needs that read access. On Windows, journal aliases whose resolved spelling
+differs at all, including case-only aliases, are refused for fork ownership; use the canonical path.
 A read-only slot causes recovery or reservation to fail rather than assume ownership. Treat
 these files like SQLite's `-wal` and `-shm` files: never remove, rename, or replace them while any
 host has the journal open. Do not open the journal through hard-link aliases; SQLite can use

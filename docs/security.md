@@ -493,11 +493,14 @@ Given the above, there is one safe shape for this release:
   config in the clear, and anyone who can read it can read every session. Do not put credentials in
   execution config; operational logging omits it, but the durable journal and Replay API expose it.
   New `JOURNAL.fork-lock.N` slot files copy the journal's permission bits regardless of the
-  writer's umask. Long journal names use bounded `.fork-lock.<sha256>` slots instead. Use a
+  writer's umask. Long ASCII journal names use bounded `.fork-lock.<sha256>` slots instead;
+  non-ASCII names are refused when the legacy sidecar does not fit, avoiding a split lock through a
+  shorter filesystem-normalized alias, unless an initialized legacy slot remains usable. Use a
   filesystem that supports hard links for slot creation. On Unix, for a group-shared journal, make
   the journal group-writable and use a writable, searchable setgid directory owned by the shared
-  group so new slots inherit that group. Writers that need bounded slots also need to read that
-  directory. Check that every writer can write existing slots: their permissions do not change
+  group so new slots inherit that group. Writers that need bounded slots, and every Windows writer,
+  also need to read that directory. Windows journal aliases whose resolved spelling differs at all
+  are refused. Check that every writer can write existing slots: their permissions do not change
   automatically.
 - Anyone who can **write** the journal can rewrite history. The chain makes that detectable, not
   impossible: verification tells you the log was altered, it does not prevent the alteration. The

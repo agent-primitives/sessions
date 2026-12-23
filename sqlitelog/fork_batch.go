@@ -238,16 +238,23 @@ func (s *Store) RecoverForks(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	if len(owners) == 0 {
+		return nil
+	}
+	paths, err := prepareForkOwnerSlotPaths(path)
+	if err != nil {
+		return err
+	}
 	for _, owner := range owners {
-		if err := s.recoverForkOwner(ctx, path, owner); err != nil {
+		if err := s.recoverForkOwner(ctx, paths, owner); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Store) recoverForkOwner(ctx context.Context, path string, owner int) error {
-	lock, err := lockForkOwner(ctx, path, owner)
+func (s *Store) recoverForkOwner(ctx context.Context, paths *forkOwnerSlotPaths, owner int) error {
+	lock, err := lockForkOwner(ctx, paths, owner)
 	if err != nil || lock == nil {
 		return err // A still-owned slot is not eligible for recovery.
 	}

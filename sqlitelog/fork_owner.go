@@ -28,24 +28,40 @@ type forkOwnerLock struct {
 	tx   *sql.Tx
 }
 
-func forkOwnerSlotPath(path string, slot int) (string, error) {
+type forkOwnerSlotPaths struct {
+	journal   string
+	path      string
+	canonical string
+}
+
+func prepareForkOwnerSlotPaths(path string) (*forkOwnerSlotPaths, error) {
+	paths := &forkOwnerSlotPaths{journal: path, path: path}
 	if runtime.GOOS == "windows" {
-		var err error
-		path, err = windowsForkOwnerJournalPath(path)
+		canonical, err := windowsForkOwnerJournalPath(path)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
+		paths.path, paths.canonical = canonical, canonical
 	}
+	return paths, nil
+}
+
+func (p *forkOwnerSlotPaths) slotPath(slot int) (string, error) {
+	path := p.path
 	legacy := fmt.Sprintf("%s.fork-lock.%d", path, slot)
 	if usable, err := usableLegacyForkOwnerSlot(legacy); err != nil {
 		return "", err
 	} else if usable {
 		return legacy, nil
 	}
-	canonical, err := canonicalJournalPath(path)
-	if err != nil {
-		return "", err
+	if p.canonical == "" {
+		canonical, err := canonicalJournalPath(path)
+		if err != nil {
+			return "", err
+		}
+		p.canonical = canonical
 	}
+	canonical := p.canonical
 	canonicalLegacy := fmt.Sprintf("%s.fork-lock.%d", canonical, slot)
 	if canonicalLegacy != legacy {
 		if usable, err := usableLegacyForkOwnerSlot(canonicalLegacy); err != nil {
@@ -236,12 +252,12 @@ func checkForkOwnerSlot(slot string) error {
 	return nil
 }
 
-func lockForkOwner(ctx context.Context, path string, slot int) (lock *forkOwnerLock, err error) {
-	name, err := forkOwnerSlotPath(path, slot)
+func lockForkOwner(ctx context.Context, paths *forkOwnerSlotPaths, slot int) (lock *forkOwnerLock, err error) {
+	name, err := paths.slotPath(slot)
 	if err != nil {
 		return nil, fmt.Errorf("sqlitelog: resolve fork owner slot %d: %w", slot, err)
 	}
-	if err := ensureForkOwnerSlot(path, name); err != nil {
+	if err := ensureForkOwnerSlot(paths.journal, name); err != nil {
 		return nil, fmt.Errorf("sqlitelog: create fork owner slot %d: %w", slot, err)
 	}
 	name = filepath.ToSlash(name)
@@ -319,8 +335,12 @@ func (s *Store) forkReservationOwner(ctx context.Context) (int, error) {
 	if err != nil || path == "" {
 		return 0, err
 	}
+	paths, err := prepareForkOwnerSlotPaths(path)
+	if err != nil {
+		return 0, err
+	}
 	for slot := 1; ; slot++ {
-		lock, err := lockForkOwner(ctx, path, slot)
+		lock, err := lockForkOwner(ctx, paths, slot)
 		if err != nil {
 			return 0, err
 		}

@@ -45,7 +45,7 @@ func TestLongJournalRefusesNonRegularLegacyForkOwnerSlot(t *testing.T) {
 	if err := syscall.Mkfifo(legacy, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := owner.ReserveFork(t.Context(), []sqlitelog.SessionMeta{{UID: "child"}}); err == nil || !strings.Contains(err.Error(), "legacy fork owner slot is not a regular file") {
+	if _, err := owner.ReserveFork(t.Context(), []sqlitelog.SessionMeta{{UID: "child"}}); err == nil || !strings.Contains(err.Error(), "fork owner slot is not a regular file") {
 		t.Fatalf("ReserveFork with a FIFO legacy slot = %v, want refusal", err)
 	}
 }

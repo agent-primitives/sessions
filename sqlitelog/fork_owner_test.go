@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -40,9 +41,7 @@ func TestRecoverForksSkipsLiveOwnerThroughSymlinks(t *testing.T) {
 	for name, alias := range map[string]string{"directory": filepath.Join(dirLink, "journal.db"), "file": fileLink} {
 		t.Run(name, func(t *testing.T) {
 			observer := mustOpen(t, alias)
-			if err := observer.RecoverForks(ctx); err != nil {
-				t.Fatal(err)
-			}
+			checkAliasRecovery(t, observer.RecoverForks(ctx))
 			if err := owner.Session("live").CheckWritable(); err != nil {
 				t.Errorf("recovery through %s symlink tombstoned a live reservation: %v", name, err)
 			}
@@ -97,9 +96,7 @@ func TestLongJournalNameSharesForkOwnerThroughSymlink(t *testing.T) {
 				t.Fatal(err)
 			}
 			observer := mustOpen(t, alias)
-			if err := observer.RecoverForks(ctx); err != nil {
-				t.Fatal(err)
-			}
+			checkAliasRecovery(t, observer.RecoverForks(ctx))
 			if err := owner.Session("live").CheckWritable(); err != nil {
 				t.Fatalf("recovery through a symlink tombstoned a live reservation: %v", err)
 			}
@@ -127,9 +124,7 @@ func TestLongJournalCaseAliasSharesForkOwner(t *testing.T) {
 	t.Cleanup(func() { _ = owner.AbortFork(context.WithoutCancel(ctx), batch) })
 
 	observer := mustOpen(t, caseAlias)
-	if err := observer.RecoverForks(ctx); err != nil {
-		t.Fatal(err)
-	}
+	checkAliasRecovery(t, observer.RecoverForks(ctx))
 	if err := owner.Session("live").CheckWritable(); err != nil {
 		t.Fatalf("recovery through a case alias tombstoned a live reservation: %v", err)
 	}
@@ -345,6 +340,19 @@ func TestForkOwnerSlotRefusesSymlink(t *testing.T) {
 
 func symlinksUnavailable(err error) bool {
 	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.Errno(1314))
+}
+
+func checkAliasRecovery(t *testing.T, err error) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if err == nil || !strings.Contains(err.Error(), "sqlitelog: Windows journal alias") || !strings.Contains(err.Error(), "is not safe for fork ownership") {
+			t.Fatalf("RecoverForks through a Windows alias = %v, want alias refusal", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func testNameTooLong(err error) bool {

@@ -1,0 +1,664 @@
+package claudecode
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// mcpToken is the placeholder the MCP tests configure; no error or log may carry it.
+const mcpToken = "mcp-placeholder-token"
+
+// newMCPHarness returns a test harness with AllowTurnMCP and a private directory for MCP config
+// files, so a test can check that it is left empty.
+func newMCPHarness(t *testing.T, cfg Config) *Harness {
+	t.Helper()
+	cfg.AllowTurnMCP, cfg.MCPAuthToken = true, mcpToken
+	h := newTestHarness(t, cfg)
+	h.mcpDir = t.TempDir()
+	return h
+}
+
+// mcpConfigJSON builds a Start.Config whose "mcp" member lists servers as id, url pairs.
+func mcpConfigJSON(t *testing.T, pairs ...string) []byte {
+	t.Helper()
+	servers := make([]map[string]string, 0, len(pairs)/2)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		servers = append(servers, map[string]string{"id": pairs[i], "url": pairs[i+1]})
+	}
+	b, err := json.Marshal(map[string]any{"mcp": map[string]any{"servers": servers}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// dirEntries lists dir, failing the test on error.
+func dirEntries(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// mcpFlag returns the path after --mcp-config in args, or "".
+func mcpFlag(args []string) string {
+	if i := slices.Index(args, "--mcp-config"); i >= 0 && i+1 < len(args) {
+		return args[i+1]
+	}
+	return ""
+}
+
+func TestTurnMCPNewValidation(t *testing.T) {
+	t.Parallel()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := Config{Binary: exe, WorkDir: t.TempDir(), PermissionMode: "dontAsk"}
+	for _, test := range []struct {
+		name  string
+		allow bool
+		token string
+		want  string // error substring; empty when New must accept the config
+	}{
+		{name: "off"},
+		{name: "on", allow: true, token: mcpToken},
+		{name: "longest token", allow: true, token: strings.Repeat("t", maxMCPAuthToken)},
+		{name: "on without token", allow: true, want: "AllowTurnMCP also requires MCPAuthToken"},
+		{name: "token without opt-in", token: mcpToken, want: "MCPAuthToken is set but AllowTurnMCP is not"},
+		{name: "token with space", allow: true, token: mcpToken + " x", want: "invalid MCPAuthToken"},
+		{name: "token with newline", allow: true, token: mcpToken + "\r\nX-Other: 1", want: "invalid MCPAuthToken"},
+		{name: "token with NUL", allow: true, token: mcpToken + "\x00", want: "invalid MCPAuthToken"},
+		{name: "token not ASCII", allow: true, token: mcpToken + "é", want: "invalid MCPAuthToken"},
+		{name: "token too long", allow: true, token: mcpToken + strings.Repeat("t", maxMCPAuthToken), want: "invalid MCPAuthToken"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := valid
+			cfg.AllowTurnMCP, cfg.MCPAuthToken = test.allow, test.token
+			h, err := New(cfg)
+			if test.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (h.mcpDir != "") != test.allow {
+					t.Fatalf("mcpDir = %q with AllowTurnMCP %v", h.mcpDir, test.allow)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.want) || h != nil {
+				t.Fatalf("New = %v, %v; want an error containing %q", h, err, test.want)
+			}
+			if strings.Contains(err.Error(), mcpToken) {
+				t.Fatal("error carries the token")
+			}
+		})
+	}
+}
+
+// TestTurnMCPConfigDir: config files go to the temp directory, which New refuses inside WorkDir,
+// symlinks resolved. Not parallel: it sets TMPDIR.
+func TestTurnMCPConfigDir(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, outside := t.TempDir(), t.TempDir()
+	inside := filepath.Join(work, "tmp")
+	link := filepath.Join(outside, "link")
+	if err := os.Mkdir(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inside, link); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Binary: exe, WorkDir: work, PermissionMode: "dontAsk", AllowTurnMCP: true, MCPAuthToken: mcpToken}
+	for _, test := range []struct {
+		name, tmpdir, want string
+	}{
+		{name: "outside", tmpdir: outside},
+		{name: "work dir", tmpdir: work, want: "is inside WorkDir"},
+		{name: "inside", tmpdir: inside, want: "is inside WorkDir"},
+		{name: "symlink to inside", tmpdir: link, want: "is inside WorkDir"},
+		{name: "missing", tmpdir: filepath.Join(outside, "missing"), want: "temp directory"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("TMPDIR", test.tmpdir)
+			h, err := New(cfg)
+			if test.want != "" {
+				if err == nil || !strings.Contains(err.Error(), test.want) {
+					t.Fatalf("New = %v, want an error containing %q", err, test.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.mcpDir != test.tmpdir {
+				t.Fatalf("mcpDir = %q, want %q", h.mcpDir, test.tmpdir)
+			}
+		})
+	}
+}
+
+func TestTurnMCPArgs(t *testing.T) {
+	t.Parallel()
+	h := newMCPHarness(t, Config{Model: "m", MaxTurns: 3})
+	servers := []mcpServer{{id: "github", url: "https://gw.example/github"}, {id: "docs-2", url: "https://gw.example/docs"}}
+	for _, test := range []struct {
+		name     string
+		forkFrom string
+		want     []string
+	}{
+		{
+			name: "first turn",
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+				"--permission-mode", "dontAsk", "--setting-sources", "user",
+				"--mcp-config", "/tmp/mcp.json", "--allowedTools", "mcp__github", "mcp__docs-2",
+				"--strict-mcp-config", "--session-id", "id", "--model", "m", "--max-turns", "3",
+			},
+		},
+		{
+			name:     "fork",
+			forkFrom: "parent",
+			want: []string{
+				"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+				"--permission-mode", "dontAsk", "--setting-sources", "user",
+				"--mcp-config", "/tmp/mcp.json", "--allowedTools", "mcp__github", "mcp__docs-2",
+				"--strict-mcp-config", "--resume", "parent", "--fork-session", "--session-id", "id",
+				"--model", "m", "--max-turns", "3",
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got := h.args("--session-id", "id", test.forkFrom, "m", "/tmp/mcp.json", servers)
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("args = %q, want %q", got, test.want)
+			}
+			// Each list flag is followed by another flag, which ends its list.
+			for _, flag := range []string{"--mcp-config", "--allowedTools"} {
+				i := slices.Index(got, flag)
+				n := 1
+				if flag == "--allowedTools" {
+					n = len(servers)
+				}
+				if next := got[i+1+n]; !strings.HasPrefix(next, "--") {
+					t.Fatalf("%s list is followed by %q, not a flag", flag, next)
+				}
+			}
+		})
+	}
+}
+
+// TestTurnMCPApplied: a turn's servers reach claude in a 0600 file outside WorkDir, with the
+// placeholder header and an allowed-tools entry each; the file is gone when Run returns, and a
+// turn without "mcp" runs with today's argv.
+func TestTurnMCPApplied(t *testing.T) {
+	t.Parallel()
+	h := newMCPHarness(t, Config{})
+	setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+	ctx := context.Background()
+	s := startFor("uid", "e1", nil, "go")
+	s.Config = mcpConfigJSON(t, "github", "https://gw.example/mcp/github", "docs", "https://gw.example:443/mcp/docs")
+	if err := h.Run(ctx, s, &recordingSink{t: t}); err != nil {
+		t.Fatal(err)
+	}
+	got := starts(t, h)
+	if len(got) != 1 {
+		t.Fatalf("spawned %d processes, want 1", len(got))
+	}
+	path := mcpFlag(got[0].Args)
+	wantArgs := []string{
+		"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+		"--permission-mode", "dontAsk", "--setting-sources", "user",
+		"--mcp-config", path, "--allowedTools", "mcp__github", "mcp__docs",
+		"--strict-mcp-config", "--session-id", sessionID("uid", 0),
+	}
+	if !slices.Equal(got[0].Args, wantArgs) {
+		t.Fatalf("args = %q, want %q", got[0].Args, wantArgs)
+	}
+	if filepath.Dir(path) != h.mcpDir || !filepath.IsAbs(path) {
+		t.Fatalf("config file %q is not in %q", path, h.mcpDir)
+	}
+	if rel, err := filepath.Rel(h.cfg.WorkDir, path); err != nil || !strings.HasPrefix(rel, "..") {
+		t.Fatalf("config file %q is inside WorkDir %q", path, h.cfg.WorkDir)
+	}
+	if got[0].MCPMode != 0o600 {
+		t.Fatalf("config file mode = %o, want 600", got[0].MCPMode)
+	}
+	var file map[string]any
+	if err := json.Unmarshal([]byte(got[0].MCPConfig), &file); err != nil {
+		t.Fatalf("config file %q: %v", got[0].MCPConfig, err)
+	}
+	auth := map[string]any{"Authorization": "Bearer " + mcpToken}
+	wantFile := map[string]any{"mcpServers": map[string]any{
+		"github": map[string]any{"type": "http", "url": "https://gw.example/mcp/github", "headers": auth},
+		"docs":   map[string]any{"type": "http", "url": "https://gw.example:443/mcp/docs", "headers": auth},
+	}}
+	if !reflect.DeepEqual(file, wantFile) {
+		t.Fatalf("config file = %v, want %v", file, wantFile)
+	}
+	if left := dirEntries(t, h.mcpDir); len(left) != 0 {
+		t.Fatalf("config files left after the turn: %q", left)
+	}
+	// The placeholder reaches claude only in the file, not its environment or argv.
+	if slices.ContainsFunc(got[0].Args, func(a string) bool { return strings.Contains(a, mcpToken) }) {
+		t.Fatal("argv carries the placeholder")
+	}
+
+	// Turns without "mcp" run as before: no config file and no allowed tools.
+	for i, config := range []string{``, `{"other":true}`, `{"MCP":{"servers":[{"id":"x","url":"https://gw.example/x"}]}}`} {
+		exec := fmt.Sprintf("e%d", i+2)
+		s := startFor("uid", exec, priorTurn("e1"), "go")
+		s.Config = []byte(config)
+		if err := h.Run(ctx, s, &recordingSink{t: t}); err != nil {
+			t.Fatalf("turn %s: %v", exec, err)
+		}
+		all := starts(t, h)
+		want := []string{
+			"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+			"--permission-mode", "dontAsk", "--setting-sources", "user", "--strict-mcp-config",
+			"--resume", sessionID("uid", 0),
+		}
+		if args := all[len(all)-1].Args; !slices.Equal(args, want) {
+			t.Fatalf("turn %s args = %q, want %q", exec, args, want)
+		}
+	}
+	if left := dirEntries(t, h.mcpDir); len(left) != 0 {
+		t.Fatalf("config files written for turns without mcp: %q", left)
+	}
+}
+
+// TestTurnMCPFileRemoved: the config file exists while claude runs and is removed when the turn
+// ends, whatever the outcome; a failed write leaves nothing and starts nothing.
+func TestTurnMCPFileRemoved(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		sc      scenario
+		cancel  bool // cancel once the fake blocks
+		wantErr bool
+	}{
+		{name: "success", sc: scenario{Fixture: "text_turn.jsonl"}},
+		{name: "error result", sc: scenario{Fixture: "error_result.jsonl"}, wantErr: true},
+		{name: "exit before init", sc: scenario{Stderr: "boom", Exit: 1}, wantErr: true},
+		{name: "malformed stream", sc: scenario{Fixture: "malformed.jsonl"}, wantErr: true},
+		{name: "cancelled", sc: scenario{Fixture: "init_only.jsonl", Block: true}, cancel: true, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newMCPHarness(t, Config{})
+			setScenario(t, h, test.sc)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s := startFor("uid", "e1", nil, "go")
+			s.Config = mcpConfigJSON(t, "github", "https://gw.example/mcp/github")
+			done := make(chan error, 1)
+			go func() { done <- h.Run(ctx, s, &recordingSink{t: t}) }()
+			if test.cancel {
+				waitRecord(t, h, "blocking")
+				if left := dirEntries(t, h.mcpDir); len(left) != 1 {
+					t.Fatalf("config files while the turn runs: %q, want one", left)
+				}
+				cancel()
+			}
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("Run did not return")
+			}
+			if (err != nil) != test.wantErr {
+				t.Fatalf("Run = %v, want error %v", err, test.wantErr)
+			}
+			if test.cancel && !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run = %v, want %v", err, context.Canceled)
+			}
+			got := starts(t, h)
+			if len(got) != 1 || got[0].MCPConfig == "" || got[0].MCPConfig == "<missing>" {
+				t.Fatalf("claude did not see the config file: %+v", got)
+			}
+			if left := dirEntries(t, h.mcpDir); len(left) != 0 {
+				t.Fatalf("config files left after the turn: %q", left)
+			}
+		})
+	}
+
+	t.Run("write fails", func(t *testing.T) {
+		t.Parallel()
+		h := newMCPHarness(t, Config{})
+		setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+		h.mcpDir = filepath.Join(h.mcpDir, "missing")
+		s := startFor("uid", "e1", nil, "go")
+		s.Config = mcpConfigJSON(t, "github", "https://gw.example/mcp/github")
+		err := h.Run(context.Background(), s, &recordingSink{t: t})
+		// The error is fixed: the host journals it, so it names neither the directory nor the file.
+		if !errors.Is(err, errMCPConfigWrite) || err.Error() != errMCPConfigWrite.Error() {
+			t.Fatalf("Run = %v, want %v", err, errMCPConfigWrite)
+		}
+		if got := starts(t, h); len(got) != 0 {
+			t.Fatalf("spawned %d processes", len(got))
+		}
+	})
+}
+
+// TestTurnMCPRefused: an invalid "mcp" member refuses the turn before claude starts, with a fixed
+// error that holds no id, url or token.
+func TestTurnMCPRefused(t *testing.T) {
+	t.Parallel()
+	const sentinel = "sentinel"
+	server := func(id, url string) string { return fmt.Sprintf(`{"id":%q,"url":%q}`, id, url) }
+	ok := server("ok", "https://gw.example/ok")
+	servers := func(entries ...string) string { return `{"mcp":{"servers":[` + strings.Join(entries, ",") + `]}}` }
+	many := make([]string, 0, maxTurnMCPServers+1)
+	for i := range maxTurnMCPServers + 1 {
+		many = append(many, server(fmt.Sprintf("s%d", i), "https://gw.example/"+sentinel))
+	}
+	for _, test := range []struct {
+		name, config, want string
+		turnEnv            []string
+	}{
+		{name: "mcp null", config: `{"mcp":null}`, want: "mcp is not an object"},
+		{name: "mcp array", config: `{"mcp":[` + ok + `]}`, want: "mcp is not an object"},
+		{name: "mcp unknown member", config: `{"mcp":{"servers":[` + ok + `],"headers":{"a":"` + sentinel + `"}}}`, want: "mcp has a member other than servers"},
+		{name: "mcp wrong case member", config: `{"mcp":{"Servers":[` + ok + `]}}`, want: "mcp has a member other than servers"},
+		{name: "no servers", config: `{"mcp":{}}`, want: "mcp has no servers member"},
+		{name: "servers null", config: `{"mcp":{"servers":null}}`, want: "mcp servers is not an array of objects"},
+		{name: "servers object", config: `{"mcp":{"servers":{"id":"ok"}}}`, want: "mcp servers is not an array of objects"},
+		{name: "server string", config: servers(`"` + sentinel + `"`), want: "mcp servers is not an array of objects"},
+		{name: "no server", config: servers(), want: "mcp servers is empty"},
+		{name: "too many servers", config: servers(many...), want: "mcp has more than 32 servers"},
+		{name: "server null", config: servers(ok, `null`), want: "an mcp server is not an object"},
+		{name: "stdio command", config: servers(`{"id":"ok","command":"` + sentinel + `"}`), want: "a member other than id and url"},
+		{name: "headers", config: servers(`{"id":"ok","url":"https://gw.example/ok","headers":{"Authorization":"` + sentinel + `"}}`), want: "a member other than id and url"},
+		{name: "type", config: servers(`{"id":"ok","url":"https://gw.example/ok","type":"stdio"}`), want: "a member other than id and url"},
+		{name: "wrong case id", config: servers(`{"ID":"ok","url":"https://gw.example/ok"}`), want: "a member other than id and url"},
+		{name: "id missing", config: servers(`{"url":"https://gw.example/ok"}`), want: "id is missing or not a string"},
+		{name: "id null", config: servers(`{"id":null,"url":"https://gw.example/ok"}`), want: "id is missing or not a string"},
+		{name: "id number", config: servers(`{"id":1,"url":"https://gw.example/ok"}`), want: "id is missing or not a string"},
+		{name: "id empty", config: servers(server("", "https://gw.example/ok")), want: "not a DNS-1123 label"},
+		{name: "id uppercase", config: servers(server("Sentinel", "https://gw.example/ok")), want: "not a DNS-1123 label"},
+		{name: "id underscore", config: servers(server(sentinel+"_x", "https://gw.example/ok")), want: "not a DNS-1123 label"},
+		{name: "id dot", config: servers(server(sentinel+".x", "https://gw.example/ok")), want: "not a DNS-1123 label"},
+		{name: "id slash", config: servers(server(sentinel+"/x", "https://gw.example/ok")), want: "not a DNS-1123 label"},
+		{name: "id space", config: servers(server(sentinel+" x", "https://gw.example/ok")), want: "not a DNS-1123 label"},
+		{name: "id leading hyphen", config: servers(server("-"+sentinel, "https://gw.example/ok")), want: "not a DNS-1123 label"},
+		{name: "id trailing hyphen", config: servers(server(sentinel+"-", "https://gw.example/ok")), want: "not a DNS-1123 label"},
+		{name: "id not ASCII", config: servers(server(sentinel+"é", "https://gw.example/ok")), want: "not a DNS-1123 label"},
+		{name: "id 33 bytes", config: servers(server(sentinel+strings.Repeat("x", maxTurnMCPID+1-len(sentinel)), "https://gw.example/ok")), want: "id is longer than 32 bytes"},
+		{name: "duplicate id", config: servers(server(sentinel, "https://gw.example/a"), ok, server(sentinel, "https://gw.example/b")), want: "two mcp servers have the same id"},
+		{name: "url missing", config: servers(`{"id":"ok"}`), want: "url is missing or not a string"},
+		{name: "url null", config: servers(`{"id":"ok","url":null}`), want: "url is missing or not a string"},
+		{name: "url http", config: servers(server("ok", "http://"+sentinel+".example/mcp")), want: "not an https URL"},
+		{name: "url uppercase scheme", config: servers(server("ok", "HTTPS://"+sentinel+".example/mcp")), want: "not an https URL"},
+		{name: "url no host", config: servers(server("ok", "https:///"+sentinel)), want: "not an https URL"},
+		{name: "url port only", config: servers(server("ok", "https://:443/"+sentinel)), want: "not an https URL"},
+		{name: "url other port", config: servers(server("ok", "https://"+sentinel+".example:8443/mcp")), want: "not an https URL"},
+		{name: "url bad port", config: servers(server("ok", "https://"+sentinel+".example:44x/mcp")), want: "not an https URL"},
+		{name: "url userinfo", config: servers(server("ok", "https://user:"+sentinel+"@gw.example/mcp")), want: "not an https URL"},
+		{name: "url query", config: servers(server("ok", "https://gw.example/mcp?token="+sentinel)), want: "not an https URL"},
+		{name: "url empty query", config: servers(server("ok", "https://gw.example/"+sentinel+"?")), want: "not an https URL"},
+		{name: "url fragment", config: servers(server("ok", "https://gw.example/mcp#"+sentinel)), want: "not an https URL"},
+		{name: "url empty fragment", config: servers(server("ok", "https://gw.example/"+sentinel+"#")), want: "not an https URL"},
+		{name: "url space", config: servers(server("ok", "https://gw.example/"+sentinel+" x")), want: "not an https URL"},
+		{name: "url not ASCII", config: servers(server("ok", "https://gw.example/"+sentinel+"é")), want: "not an https URL"},
+		{name: "url too long", config: servers(server("ok", "https://gw.example/"+sentinel+strings.Repeat("x", maxTurnMCPURL))), want: "url is longer than 1024 bytes"},
+		// The mcp refusal comes before an env one.
+		{name: "mcp before env", config: `{"env":{"PATH":"/x"},"mcp":{"servers":[]}}`, want: "mcp servers is empty", turnEnv: []string{"GIT_CONFIG_*"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newMCPHarness(t, Config{TurnEnvAllowlist: test.turnEnv})
+			setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+			s := startFor("uid", "e1", nil, "go")
+			s.Config = []byte(test.config)
+			err := h.Run(context.Background(), s, &recordingSink{t: t})
+			if !errors.Is(err, errTurnMCP) || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Run = %v, want %v containing %q", err, errTurnMCP, test.want)
+			}
+			if strings.Contains(err.Error(), sentinel) || strings.Contains(err.Error(), "gw.example") || strings.Contains(err.Error(), mcpToken) {
+				t.Fatalf("error %q carries an id, url or token", err)
+			}
+			if got := starts(t, h); len(got) != 0 {
+				t.Fatalf("spawned %d processes", len(got))
+			}
+			if left := dirEntries(t, h.mcpDir); len(left) != 0 {
+				t.Fatalf("config files written for a refused turn: %q", left)
+			}
+		})
+	}
+}
+
+// TestTurnMCPAccepted: the boundary values WIRE-17 allows.
+func TestTurnMCPAccepted(t *testing.T) {
+	t.Parallel()
+	many := make([]string, 0, 2*maxTurnMCPServers)
+	for i := range maxTurnMCPServers {
+		many = append(many, fmt.Sprintf("s%d", i), "https://gw.example/mcp")
+	}
+	long := "https://gw.example/" + strings.Repeat("x", maxTurnMCPURL-len("https://gw.example/"))
+	for _, test := range []struct {
+		name   string
+		config []byte
+		ids    []string
+	}{
+		{name: "32 servers", config: mcpConfigJSON(t, many...), ids: func() []string {
+			var ids []string
+			for i := 0; i < len(many); i += 2 {
+				ids = append(ids, many[i])
+			}
+			return ids
+		}()},
+		{name: "32-byte id", config: mcpConfigJSON(t, strings.Repeat("a", 31)+"9", "https://gw.example/mcp"), ids: []string{strings.Repeat("a", 31) + "9"}},
+		{name: "digits and hyphens", config: mcpConfigJSON(t, "0-a-1", "https://gw.example/mcp"), ids: []string{"0-a-1"}},
+		{name: "1024-byte url", config: mcpConfigJSON(t, "a", long), ids: []string{"a"}},
+		{name: "explicit port and empty port", config: mcpConfigJSON(t, "a", "https://gw.example:443/mcp", "b", "https://gw.example:/mcp", "c", "https://[::1]/mcp"), ids: []string{"a", "b", "c"}},
+		{name: "last duplicate mcp member", config: []byte(`{"mcp":{"servers":[]},"mcp":{"servers":[{"id":"a","url":"https://gw.example/mcp"}]}}`), ids: []string{"a"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newMCPHarness(t, Config{})
+			setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+			s := startFor("uid", "e1", nil, "go")
+			s.Config = test.config
+			if err := h.Run(context.Background(), s, &recordingSink{t: t}); err != nil {
+				t.Fatal(err)
+			}
+			args := starts(t, h)[0].Args
+			i := slices.Index(args, "--allowedTools")
+			var tools []string
+			for _, id := range test.ids {
+				tools = append(tools, "mcp__"+id)
+			}
+			if i < 0 || !slices.Equal(args[i+1:i+1+len(tools)], tools) || args[i+1+len(tools)] != "--strict-mcp-config" {
+				t.Fatalf("args = %q, want --allowedTools %q then --strict-mcp-config", args, tools)
+			}
+		})
+	}
+}
+
+// TestTurnMCPOff: without AllowTurnMCP a turn with an "mcp" member is refused with a fixed error
+// before claude starts. TestTurnMCPAbsent covers every other Start.Config.
+func TestTurnMCPOff(t *testing.T) {
+	t.Parallel()
+	valid := string(mcpConfigJSON(t, "github", "https://gw.example/mcp/github"))
+	for _, test := range []struct {
+		name    string
+		turnEnv []string
+		config  string
+	}{
+		{name: "mcp", config: valid},
+		{name: "invalid mcp", config: `{"mcp":null}`},
+		{name: "mcp with env on", turnEnv: []string{"GIT_CONFIG_*"}, config: valid},
+		{name: "mcp before env refusal", turnEnv: []string{"GIT_CONFIG_*"}, config: `{"env":{"PATH":"/x"},"mcp":{}}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHarness(t, Config{TurnEnvAllowlist: test.turnEnv})
+			setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+			s := startFor("uid", "e1", nil, "go")
+			s.Config = []byte(test.config)
+			err := h.Run(context.Background(), s, &recordingSink{t: t})
+			if !errors.Is(err, errTurnMCPOff) || err.Error() != errTurnMCPOff.Error() {
+				t.Fatalf("Run = %v, want %v", err, errTurnMCPOff)
+			}
+			if got := starts(t, h); len(got) != 0 {
+				t.Fatalf("spawned %d processes", len(got))
+			}
+		})
+	}
+}
+
+// TestTurnMCPAbsent: a Start.Config with no "mcp" member runs the turn as before, with
+// AllowTurnMCP set or not. A Config that is not a JSON object has no "mcp" member: only
+// TurnEnvAllowlist refuses it, as before.
+func TestTurnMCPAbsent(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		turnEnv []string
+		config  string
+		envErr  bool // refused by the per-turn environment, as before
+	}{
+		{name: "empty", config: ``},
+		{name: "null", config: `null`},
+		{name: "string", config: `"x"`},
+		{name: "number", config: `1`},
+		{name: "array", config: `[{"mcp":{"servers":[]}}]`},
+		{name: "not json", config: `not json`},
+		{name: "truncated", config: `{"mcp":{"servers":[`},
+		{name: "other member", config: `{"other":1}`},
+		{name: "other case", config: `{"MCP":{"servers":[]}}`},
+		{name: "env only", config: `{"env":{"PATH":"/x"}}`},
+		{name: "null with env on", turnEnv: []string{"GIT_CONFIG_*"}, config: `null`, envErr: true},
+		{name: "env with env on", turnEnv: []string{"GIT_CONFIG_*"}, config: `{"env":{"GIT_CONFIG_COUNT":"0"}}`},
+	} {
+		for _, mcpOn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/mcp=%t", test.name, mcpOn), func(t *testing.T) {
+				t.Parallel()
+				cfg := Config{TurnEnvAllowlist: test.turnEnv}
+				var h *Harness
+				if mcpOn {
+					h = newMCPHarness(t, cfg)
+				} else {
+					h = newTestHarness(t, cfg)
+				}
+				setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+				s := startFor("uid", "e1", nil, "go")
+				s.Config = []byte(test.config)
+				err := h.Run(context.Background(), s, &recordingSink{t: t})
+				got := starts(t, h)
+				if test.envErr {
+					if !errors.Is(err, errTurnEnv) || !strings.Contains(err.Error(), "not a JSON object") {
+						t.Fatalf("Run = %v, want %v", err, errTurnEnv)
+					}
+					if len(got) != 0 {
+						t.Fatalf("spawned %d processes", len(got))
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := []string{
+					"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+					"--permission-mode", "dontAsk", "--setting-sources", "user", "--strict-mcp-config",
+					"--session-id", sessionID("uid", 0),
+				}
+				if len(got) != 1 || !slices.Equal(got[0].Args, want) {
+					t.Fatalf("starts = %+v, want one with args %q", got, want)
+				}
+				if mcpOn {
+					if left := dirEntries(t, h.mcpDir); len(left) != 0 {
+						t.Fatalf("config files written for a turn without mcp: %q", left)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestTurnMCPNotConnectedLog: each requested server that system/init does not report connected is
+// logged with its status, and the turn goes on; the log holds no url or token.
+func TestTurnMCPNotConnectedLog(t *testing.T) {
+	t.Parallel()
+	initWith := func(servers string) string {
+		return `{"type":"system","subtype":"init","session_id":"{{SESSION_ID}}","model":"claude-test-model-1","mcp_servers":` + servers + `}`
+	}
+	for _, test := range []struct {
+		name    string
+		allow   bool
+		servers string // system/init's mcp_servers
+		want    []string
+	}{
+		{
+			name:  "statuses",
+			allow: true,
+			servers: `[{"name":"github","status":"connected"},{"name":"docs","status":"failed"},` +
+				`{"name":"slow","status":"pending"},{"name":"odd","status":"Bad\u001b[31m"},{"name":"extra","status":"failed"}]`,
+			want: []string{"server=docs status=failed", "server=slow status=pending", "server=odd status=unknown", "server=wiki status=not_reported"},
+		},
+		{name: "malformed list", allow: true, servers: `"oops"`, want: []string{
+			"server=github status=not_reported", "server=docs status=not_reported", "server=slow status=not_reported",
+			"server=odd status=not_reported", "server=wiki status=not_reported",
+		}},
+		{name: "all connected", allow: true, servers: `[{"name":"github","status":"connected"},{"name":"docs","status":"connected"},` +
+			`{"name":"slow","status":"connected"},{"name":"odd","status":"connected"},{"name":"wiki","status":"connected"}]`},
+		{name: "no servers requested", servers: `[{"name":"docs","status":"failed"}]`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			var h *Harness
+			s := startFor("uid", "e1", nil, "go")
+			if test.allow {
+				h = newMCPHarness(t, Config{})
+				s.Config = mcpConfigJSON(t, "github", "https://gw.example/github", "docs", "https://gw.example/docs",
+					"slow", "https://gw.example/slow", "odd", "https://gw.example/odd", "wiki", "https://gw.example/wiki")
+			} else {
+				h = newTestHarness(t, Config{})
+			}
+			var logs bytes.Buffer
+			h.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			setScenario(t, h, scenario{Lines: []string{initWith(test.servers), successLine}})
+			if err := h.Run(context.Background(), s, &recordingSink{t: t}); err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for line := range strings.Lines(logs.String()) {
+				if !strings.Contains(line, `msg="claudecode: MCP server not connected"`) {
+					continue
+				}
+				if !strings.Contains(line, "session_uid=uid") {
+					t.Errorf("log line %q has no session", line)
+				}
+				_, rest, _ := strings.Cut(line, " server=")
+				got = append(got, "server="+strings.TrimSpace(rest))
+			}
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("logged %q, want %q\n%s", got, test.want, logs.String())
+			}
+			if strings.Contains(logs.String(), "gw.example") || strings.Contains(logs.String(), mcpToken) {
+				t.Fatalf("log carries a url or the token:\n%s", logs.String())
+			}
+		})
+	}
+}

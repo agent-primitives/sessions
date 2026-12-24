@@ -70,6 +70,13 @@ Harness:
 - `HARNESS_CLAUDE_TURN_ENV_ALLOWLIST`: optional comma-separated names, or name prefixes ending in
   `*`, that a session may set for one turn through `Start.Config`; see
   [per-turn environment](#per-turn-environment). Empty by default, which turns the feature off.
+- `HARNESS_CLAUDE_ALLOW_TURN_MCP`: a boolean, default false. When true, a session can give one
+  turn remote MCP servers through `Start.Config`, and the harness reports the `turn_mcp`
+  capability; see [per-turn MCP servers](#per-turn-mcp-servers).
+- `HARNESS_CLAUDE_MCP_AUTH_TOKEN`: the placeholder sent to every per-turn MCP server as
+  `Authorization: Bearer <value>`, for the runtime's egress to replace. Required when
+  `HARNESS_CLAUDE_ALLOW_TURN_MCP` is true and refused otherwise. Printable ASCII with no space, at
+  most 4096 bytes.
 - `HARNESS_MODEL`: optional; pins `--model` and the harness's declared model.
 - `HARNESS_CLAUDE_MAX_TURNS`, `HARNESS_CLAUDE_MAX_BUDGET_USD`: optional per-turn limits.
 
@@ -88,7 +95,8 @@ sending a JSON object with an `env` member of string values as `Start.Config`:
 
 - Each name must match the allowlist. The entries are added to the turn's `claude` process
   environment, replacing a variable of the same name, and the next turn starts again from the
-  harness's base environment. Other members of `Start.Config` are ignored.
+  harness's base environment. Other members of `Start.Config` are ignored, except `mcp`
+  ([per-turn MCP servers](#per-turn-mcp-servers)).
 - The node refuses the turn, without starting `claude`, if `Start.Config` is not a JSON object,
   `env` is not valid UTF-8 (an escaped unpaired surrogate such as `\ud800` included) or not an
   object of strings (a `null` value included), a name is invalid, reserved or not allowlisted, a
@@ -116,3 +124,41 @@ sending a JSON object with an `env` member of string values as `Start.Config`:
   as the `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` entries it counts.
 - A node without the allowlist, or a release before this one, ignores `env` and runs the turn with
   its own environment.
+
+## Per-turn MCP servers
+
+When `HARNESS_CLAUDE_ALLOW_TURN_MCP` is true, the harness reports the `turn_mcp` capability and a
+session can give one turn remote MCP servers in an `mcp` member of `Start.Config`
+([spec §12.5](../../spec.md#125-per-turn-mcp-servers-in-startconfig)):
+
+```json
+{"mcp": {"servers": [{"id": "github", "url": "https://gateway.example/mcp/github"}]}}
+```
+
+- `servers` holds 1 to 32 entries, each with exactly `id` and `url`. `id` is a DNS-1123 label
+  (lowercase letters, digits and `-`) of at most 32 bytes, unique in the list. It becomes the
+  Claude Code server name, so the server's tools show as `mcp__<id>__<tool>`. `url` starts with
+  `https://`, is on port 443, is at most 1024 bytes, and has no userinfo, query or fragment.
+  Servers are remote streamable HTTP; an entry names no command and no headers.
+- The node refuses the turn, without starting `claude`, for an `mcp` member of any other shape.
+  The error names no id, URL or token. Without `HARNESS_CLAUDE_ALLOW_TURN_MCP`, a turn with an
+  `mcp` member is refused. A `Start.Config` with no `mcp` member, one that is not a JSON object
+  included, runs the turn as before with the setting on or off.
+- For each such turn the harness writes the servers to a new file in `TMPDIR`, mode 0600, and
+  passes it as `--mcp-config`, with `--allowedTools mcp__<id>` for each server, since
+  `acceptEdits` denies every MCP call without it. `--strict-mcp-config` stays, so the work dir
+  adds no server. The file is removed when the turn ends, a failed or cancelled turn included.
+  `TMPDIR` must be outside `HARNESS_CLAUDE_WORKDIR`; the node refuses to start otherwise. A file a
+  crashed node leaves behind is not cleaned up later.
+- Each server gets `Authorization: Bearer <HARNESS_CLAUDE_MCP_AUTH_TOKEN>`, as `claude` gets
+  `ANTHROPIC_AUTH_TOKEN`: it must be a placeholder the runtime's egress replaces with the session's
+  credential, since a tool in the turn can read the file. With the header set, Claude Code does no
+  OAuth discovery. `Start.Config` is journaled, so it holds no credential.
+- The harness logs a warning for each server that Claude Code's `system/init` does not report as
+  `connected`, with the status it gives (`failed`, `pending`) or `not_reported`. Claude Code gives
+  no reason, and the turn goes on without that server's tools.
+- The harness does not set `ENABLE_TOOL_SEARCH`, so Claude Code's default applies. To change it,
+  add the variable to `HARNESS_CLAUDE_ENV_ALLOWLIST`.
+- A release before this one, or a node without `HARNESS_CLAUDE_ALLOW_TURN_MCP`, does not report
+  `turn_mcp`. A release before this one ignores `mcp` and runs the turn with no MCP servers, so a
+  producer sends `mcp` only to a harness that reports `turn_mcp`.

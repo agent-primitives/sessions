@@ -2,7 +2,8 @@
 // in headless mode. Each Run (one Exec) starts exactly one process:
 //
 //	claude -p --output-format stream-json --verbose --include-partial-messages \
-//	  --permission-mode <mode> --setting-sources user --strict-mcp-config \
+//	  --permission-mode <mode> --setting-sources user \
+//	  [--mcp-config <file> --allowedTools mcp__<id>...] --strict-mcp-config \
 //	  (--session-id <id> | --resume <id> | --resume <from> --fork-session --session-id <id>) \
 //	  [--model m] [--max-turns n] [--max-budget-usd x]
 //
@@ -108,13 +109,13 @@
 // not defaults; a deployment that needs them adds them, knowing a proxy URL can carry credentials.
 //
 // Per-turn environment: when Config.TurnEnvAllowlist is set, a turn's Start.Config can set
-// variables for that turn's claude process only. Start.Config is then a JSON object, of which the
-// harness reads only the member "env", matched case-sensitively: an object that maps variable
-// names to string values. Other members are ignored, so a producer can add its own; an empty
-// Config, or one with no "env" member, sets nothing. With a duplicate member, or a duplicate name
-// in "env", the last one is used, but a duplicate name whose earlier value is a number, boolean,
-// array or object refuses the turn even when a later one is a string. Each name must match an
-// allowlist entry and must not be reserved: PATH, HOME, USER, SHELL, TMPDIR, LANG, LC_ALL,
+// variables for that turn's claude process only. Start.Config is then a JSON object, of which this
+// rule reads only the member "env", matched case-sensitively: an object that maps variable names to
+// string values. Other members are ignored, except "mcp" (below), so a producer can add its own; an
+// empty Config, or one with no "env" member, sets nothing. With a duplicate member, or a duplicate
+// name in "env", the last one is used, but a duplicate name whose earlier value is a number,
+// boolean, array or object refuses the turn even when a later one is a string. Each name must match
+// an allowlist entry and must not be reserved: PATH, HOME, USER, SHELL, TMPDIR, LANG, LC_ALL,
 // LC_CTYPE, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, CLAUDE_CONFIG_DIR, NODE_OPTIONS, BASH_ENV,
 // ENV, PS4, PROMPT_COMMAND, ZDOTDIR, and every name starting with LD_, DYLD_, BASH_FUNC_ or
 // CLAUDE_CODE_OAUTH_. An allowlist entry that covers a reserved name is refused, ANTHROPIC_* and
@@ -126,13 +127,40 @@
 // EXE-43 describes. A Start of an execution already marked started, one refused for its Config
 // included, is refused as a rerun (spec EXE-42), so the caller sends a new Exec. Only the Config
 // bytes are stable: the base environment and TurnEnvAllowlist are those of the harness that runs
-// the turn. The turn is refused before claude starts when Config is not a JSON object, "env" is
-// not valid UTF-8 (an escaped unpaired surrogate included) or not an object of strings (a null
-// value included), a name is not allowed, a value holds a NUL, or "env" has more than 256 names, a
-// name over 256 bytes, or over 64 KiB of names and values. The harness never logs a value or puts
-// one in an error; the first stderr line of a claude that exits before it starts a session is
-// logged as for any turn. Start.Config is journaled and returned by Replay, so a value must not be
-// a credential. With TurnEnvAllowlist empty, the default, Start.Config is not read at all.
+// the turn. The turn is refused before claude starts when Config is not a JSON object, "env" is not
+// valid UTF-8 (an escaped unpaired surrogate included) or not an object of strings (a null value
+// included), a name is not allowed, a value holds a NUL, or "env" has more than 256 names, a name
+// over 256 bytes, or over 64 KiB of names and values. The harness never logs a value or puts one in
+// an error; the first stderr line of a claude that exits before it starts a session is logged as
+// for any turn. Start.Config is journaled and returned by Replay, so a value must not be a
+// credential. With TurnEnvAllowlist empty, the default, "env" is not read.
+//
+// Per-turn MCP servers (spec §12.5): when Config.AllowTurnMCP is set, Describe reports
+// Capabilities.TurnMCP and a turn's Start.Config can give that turn remote MCP servers in its
+// member "mcp", matched case-sensitively: {"mcp": {"servers": [{"id": "github", "url":
+// "https://gateway.example/mcp/github"}]}}. "servers" holds 1 to 32 entries with exactly the string
+// members "id" and "url"; "mcp" has no other member. An id is a DNS-1123 label of at most 32 bytes,
+// unique in the list, and becomes the Claude Code server name, so the server's tools show as
+// mcp__<id>__<tool>. A url is https on port 443, at most 1024 bytes, with a host and no userinfo,
+// query or fragment. Servers are remote streamable HTTP; an entry names no command and no headers.
+// The harness writes them to a new file in the temp directory (TMPDIR, which New refuses inside
+// WorkDir), mode 0600, passes it as --mcp-config followed by --allowedTools mcp__<id> for each
+// server (without it, acceptEdits denies every MCP call), and removes the file when the turn ends,
+// a failed or cancelled turn included; Claude Code reads it once, at startup. A file a crashed
+// harness leaves behind is not removed later. Each server gets the header "Authorization: Bearer
+// <Config.MCPAuthToken>", a placeholder that the runtime's egress replaces, as for
+// ANTHROPIC_AUTH_TOKEN (EXE-40): Config holds no credential, and with the header set Claude Code
+// does no OAuth discovery. A tool can read the file, and so the placeholder. The harness leaves
+// Claude Code's tool search at its default (it does not set ENABLE_TOOL_SEARCH). It logs a warning
+// for each server system/init does not report as connected, with the status Claude Code gives
+// (failed, pending) or not_reported; Claude Code gives no reason, and the turn goes on without that
+// server's tools. Without AllowTurnMCP, a turn whose Start.Config has an "mcp" member is refused
+// before claude starts with a fixed error. A Start.Config with no "mcp" member, one that is not a
+// JSON object included, runs the turn as before whether AllowTurnMCP is set or not: only
+// TurnEnvAllowlist refuses a Config that is not a JSON object. The "mcp" refusals come before any
+// "env" refusal, and their text never holds an id or a url. A file that cannot be written refuses
+// the turn with a fixed error, and the cause is logged. With a duplicate "mcp" member, the last
+// one is used. Retry and rerun rules are those of the per-turn environment above.
 //
 // Credentials: the harness configures no model key. It passes ANTHROPIC_API_KEY or
 // ANTHROPIC_AUTH_TOKEN through from its own environment, where it must be a placeholder that the
@@ -141,11 +169,12 @@
 //
 // Permissions: Claude Code's permission mode is the only gate on what a turn may do; the host does
 // not mediate its tools, and approvals are not supported. To keep the work dir from widening it,
-// every turn passes --setting-sources user and --strict-mcp-config with no --mcp-config: Claude
-// Code loads neither the work dir's project or local settings (permission rules, hooks) nor its
-// MCP servers. Settings in HOME (user settings) and managed settings still apply and are operator
-// input: do not give a turn a mode in which its tools can write them. The bypassPermissions mode
-// turns the gate off, so it needs Config.AllowBypassPermissions as well.
+// every turn passes --setting-sources user and --strict-mcp-config: Claude Code loads neither the
+// work dir's project or local settings (permission rules, hooks) nor its MCP servers. Its only MCP
+// servers are those a turn's Start.Config gives it under AllowTurnMCP. Settings in HOME (user
+// settings) and managed settings still apply and are operator input: do not give a turn a mode in
+// which its tools can write them. The bypassPermissions mode turns the gate off, so it needs
+// Config.AllowBypassPermissions as well.
 //
 // Stderr can carry prompt or tool text, so the harness drops it, except for a process that fails
 // before system/init (no tool has run): then it logs a warning with the exit status and the first
@@ -218,13 +247,24 @@ type Config struct {
 	// process (see the package doc). Each entry is a variable name, or a nonempty name prefix
 	// followed by '*' that allows every name with that prefix. New refuses an entry that names or
 	// could match a reserved variable (see the package doc), such as ANTHROPIC_* or L*. Empty, the
-	// default, disables the feature: Start.Config is not read.
+	// default, disables the feature: the "env" member of Start.Config is not read. AllowTurnMCP
+	// governs the "mcp" member on its own.
 	//
 	// A variable such as GIT_CONFIG_* or ANTHROPIC_BASE_URL can redirect where the process sends
 	// data or make git run commands (core.sshCommand, core.fsmonitor), whatever the permission
 	// mode: whoever can start a turn on the session gets that power. Allow only what the producer
 	// that builds Start.Config needs.
 	TurnEnvAllowlist []string
+	// AllowTurnMCP lets a turn's Start.Config give that turn remote MCP servers (see the package
+	// doc), and makes Describe report Capabilities.TurnMCP. It needs MCPAuthToken, and a temp
+	// directory (TMPDIR) outside WorkDir. Off, the default, a turn whose Start.Config has an "mcp"
+	// member is refused.
+	AllowTurnMCP bool
+	// MCPAuthToken is the placeholder the harness sends to every per-turn MCP server as
+	// "Authorization: Bearer <MCPAuthToken>", for the runtime's egress to replace with the
+	// session's credential. It must not be a credential (spec EXE-40): a tool can read it. Printable
+	// ASCII with no space, at most 4096 bytes. Required with AllowTurnMCP, refused without it.
+	MCPAuthToken string
 	// MaxTurns, when positive, is passed as --max-turns.
 	MaxTurns int
 	// MaxBudgetUSD, when positive, is passed as --max-budget-usd. It caps one turn's spend.
@@ -243,6 +283,7 @@ type Harness struct {
 	cfg     Config
 	env     []string      // the claude process's base environment; never nil, read-only after New
 	turnEnv *envAllowlist // Config.TurnEnvAllowlist, validated; nil when the feature is off
+	mcpDir  string        // where per-turn MCP config files are written; set with AllowTurnMCP
 	logger  *slog.Logger
 
 	// postResultGrace bounds how long the process may run after its result event before the
@@ -335,6 +376,20 @@ func New(cfg Config) (*Harness, error) {
 	if err != nil {
 		return nil, err
 	}
+	var mcpDir string
+	switch {
+	case cfg.AllowTurnMCP && cfg.MCPAuthToken == "":
+		return nil, errors.New("claudecode: AllowTurnMCP also requires MCPAuthToken")
+	case !cfg.AllowTurnMCP && cfg.MCPAuthToken != "":
+		return nil, errors.New("claudecode: MCPAuthToken is set but AllowTurnMCP is not")
+	case cfg.AllowTurnMCP:
+		if !validMCPAuthToken(cfg.MCPAuthToken) {
+			return nil, fmt.Errorf("claudecode: invalid MCPAuthToken: want at most %d bytes of printable ASCII with no space", maxMCPAuthToken)
+		}
+		if mcpDir, err = mcpConfigDir(cfg.WorkDir); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.Model != "" && !argValue(cfg.Model) {
 		return nil, fmt.Errorf("claudecode: invalid Model %q", cfg.Model)
 	}
@@ -360,6 +415,7 @@ func New(cfg Config) (*Harness, error) {
 		cfg:             cfg,
 		env:             env,
 		turnEnv:         turnEnv,
+		mcpDir:          mcpDir,
 		logger:          slog.Default(),
 		postResultGrace: defaultPostResult,
 		drainGrace:      defaultDrainGrace,
@@ -419,7 +475,7 @@ func argValue(v string) bool {
 // Describe declares REQUIRES_MEMORY_SNAPSHOT (the Claude Code session id lives in harness memory
 // and the transcript on the compute's filesystem), not ForkSafe (a fork by replay cannot rebuild
 // the conversation; a fork that clones memory adopts the parent's session, see the package doc),
-// and Streaming.
+// and Streaming, and TurnMCP when AllowTurnMCP is set.
 func (h *Harness) Describe(context.Context) (api.Descriptor, error) {
 	var models []string
 	if h.cfg.Model != "" {
@@ -427,20 +483,23 @@ func (h *Harness) Describe(context.Context) (api.Descriptor, error) {
 	}
 	return api.Descriptor{
 		ID:           "claudecode",
-		Version:      "2", // bump when execution behavior changes, not for host releases
+		Version:      "3", // bump when execution behavior changes, not for host releases
 		Models:       models,
 		HarnessClass: api.HarnessClassUnmediated,
 		Capabilities: api.Capabilities{
 			Resumability: api.ResumabilityRequiresMemorySnapshot,
 			ForkSafe:     false,
 			Streaming:    true,
+			TurnMCP:      h.cfg.AllowTurnMCP,
 		},
 	}, nil
 }
 
 // Errors returned by Run. Their text is fixed: the host journals a failed turn's error text. A
-// per-turn environment refusal (turnEnvFor) wraps errTurnEnv and may add the variable's name,
-// quoted and at most maxTurnEnvName bytes, never its value.
+// per-turn environment refusal (turnEnvFrom) wraps errTurnEnv and may add the variable's name,
+// quoted and at most maxTurnEnvName bytes, never its value. A per-turn MCP refusal is errTurnMCPOff
+// or wraps errTurnMCP with a fixed reason, and a failed MCP config file write is errMCPConfigWrite
+// (turnmcp.go).
 var (
 	errNoSession     = errors.New("claudecode: start has no session UID")
 	errRerun         = errors.New("claudecode: execution already started on this harness; an interrupted turn is not retried")
@@ -458,7 +517,8 @@ var (
 // Run drives one turn: one claude -p process. It returns nil when Claude Code reports a successful
 // result, and an error when the result is an error, the process fails or exits without a result,
 // the stream is malformed, or ctx is cancelled (SIGINT, then a group kill after InterruptGrace).
-// Start.Config is read only when Config.TurnEnvAllowlist is set (see the package doc).
+// Start.Config is read as the package doc describes: "env" with Config.TurnEnvAllowlist, "mcp"
+// always.
 func (h *Harness) Run(ctx context.Context, s *api.Start, sink api.EventSink) error {
 	if s == nil || s.SessionUID == "" {
 		return errNoSession
@@ -480,9 +540,18 @@ func (h *Harness) Run(ctx context.Context, s *api.Start, sink api.EventSink) err
 	}
 	// Validated with the other inputs: after begin, so a refused first turn keeps the session's
 	// state, and before sessionArg uses up an attempt.
-	env, err := h.turnEnvFor(s.Config)
+	env, servers, err := h.turnConfig(s.Config)
 	if err != nil {
 		return err
+	}
+	var mcpConfig string
+	if len(servers) > 0 {
+		if mcpConfig, err = h.writeMCPConfig(servers); err != nil {
+			return err
+		}
+		// Removed once t.run returns, whatever the outcome: a turn that succeeded, one that failed
+		// (claude not started included) or one that was cancelled.
+		defer h.removeMCPConfig(mcpConfig)
 	}
 	flag, id, forkFrom := h.sessionArg(s.SessionUID, forkFrom)
 	t := &turn{
@@ -494,9 +563,10 @@ func (h *Harness) Run(ctx context.Context, s *api.Start, sink api.EventSink) err
 		forkFrom:   forkFrom,
 		model:      model,
 		env:        env,
+		mcp:        servers,
 		receipts:   h.receiptMode(s),
 	}
-	err = t.run(ctx, h.args(flag, id, forkFrom, model), prompt)
+	err = t.run(ctx, h.args(flag, id, forkFrom, model, mcpConfig, servers), prompt)
 	established = t.initSeen
 	return err
 }
@@ -734,18 +804,28 @@ func (h *Harness) turnModel(requested string) (string, error) {
 
 // args builds the claude argv after the binary. The prompt goes on stdin, out of argv and ps. A
 // nonempty forkFrom resumes that session and forks it into id, which Claude Code accepts only with
-// --session-id.
-func (h *Harness) args(flag, id, forkFrom, model string) []string {
+// --session-id. A nonempty mcpConfig is the turn's MCP config file, and servers are its servers.
+func (h *Harness) args(flag, id, forkFrom, model, mcpConfig string, servers []mcpServer) []string {
 	args := []string{
 		"-p",
 		"--output-format", "stream-json",
 		"--verbose",
 		"--include-partial-messages",
 		"--permission-mode", h.cfg.PermissionMode,
-		// Only user settings, and no MCP server: the work dir cannot widen the permission mode.
+		// Only user settings: the work dir cannot widen the permission mode.
 		"--setting-sources", "user",
-		"--strict-mcp-config",
 	}
+	if mcpConfig != "" {
+		// --mcp-config and --allowedTools each take a list of values, which the next flag ends:
+		// --allowedTools ends the config's, and --strict-mcp-config the tools'. The path is
+		// absolute and an id is a DNS-1123 label, so neither starts with '-'.
+		args = append(args, "--mcp-config", mcpConfig, "--allowedTools")
+		for _, s := range servers {
+			args = append(args, "mcp__"+s.id)
+		}
+	}
+	// No MCP server but the turn's own: the work dir's are not loaded.
+	args = append(args, "--strict-mcp-config")
 	if forkFrom != "" {
 		args = append(args, "--resume", forkFrom, "--fork-session")
 	}

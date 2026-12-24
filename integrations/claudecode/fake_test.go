@@ -66,6 +66,10 @@ type record struct {
 	PID   int      `json:"pid,omitempty"`
 	// Values holds the scenario's EnvValues variables that are set, with their values.
 	Values map[string]string `json:"values,omitempty"`
+	// MCPConfig and MCPMode are the content and permission bits of the file after --mcp-config, as
+	// the fake read it while the turn ran; MCPConfig is "<missing>" when it could not.
+	MCPConfig string `json:"mcp_config,omitempty"`
+	MCPMode   uint32 `json:"mcp_mode,omitempty"`
 }
 
 func fakeClaude(args []string) int {
@@ -95,7 +99,17 @@ func fakeClaude(args []string) int {
 			values[name] = v
 		}
 	}
-	writeRecord(record{Event: "start", Args: args, Env: env, Values: values, Stdin: string(stdin)})
+	start := record{Event: "start", Args: args, Env: env, Values: values, Stdin: string(stdin)}
+	if i := slices.Index(args, "--mcp-config"); i >= 0 && i+1 < len(args) {
+		start.MCPConfig = "<missing>"
+		if fi, err := os.Stat(args[i+1]); err == nil {
+			start.MCPMode = uint32(fi.Mode().Perm())
+		}
+		if b, err := os.ReadFile(args[i+1]); err == nil {
+			start.MCPConfig = string(b)
+		}
+	}
+	writeRecord(start)
 	if sc.Stderr != "" {
 		fmt.Fprintln(os.Stderr, sc.Stderr)
 	}

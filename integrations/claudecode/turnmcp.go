@@ -1,0 +1,326 @@
+package claudecode
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Bounds on a turn's MCP servers from Start.Config (spec WIRE-17) and on Config.MCPAuthToken.
+const (
+	maxTurnMCPServers = 32
+	maxTurnMCPID      = 32
+	maxTurnMCPURL     = 1024
+	maxMCPAuthToken   = 4096
+)
+
+// Refusals of a turn's "mcp" member. Their text is fixed: it never carries an id, a URL or the
+// placeholder. errTurnMCP is wrapped with the reason.
+var (
+	errTurnMCPOff = errors.New("claudecode: Start.Config has an mcp member but this harness does not allow per-turn MCP servers (AllowTurnMCP)")
+	errTurnMCP    = errors.New("claudecode: invalid per-turn MCP servers in Start.Config")
+)
+
+// errMCPConfigWrite refuses a turn whose MCP config file cannot be written. Its text is fixed; the
+// cause, which names the temp directory and file, is logged instead.
+var errMCPConfigWrite = errors.New("claudecode: cannot write the turn's MCP config file")
+
+// mcpServer is one validated entry of a turn's "mcp" member.
+type mcpServer struct {
+	id  string // a DNS-1123 label of at most 32 bytes, unique in the turn
+	url string // https on port 443, no userinfo, query or fragment
+}
+
+// turnConfig reads the members of a turn's Start.Config this harness uses: "env" (turnEnvFrom)
+// and "mcp" (turnMCPFrom). It returns the claude process's environment for the turn and the MCP
+// servers it asks for, none when it has no "mcp" member.
+//
+// The two members are gated independently. A Config that is not a JSON object has no "mcp"
+// member, so the "mcp" rules never refuse it: it refuses the turn only when TurnEnvAllowlist is
+// set, as before, and otherwise runs the turn as before, whether AllowTurnMCP is set or not. A
+// JSON object with an "mcp" member refuses the turn without AllowTurnMCP (errTurnMCPOff), rather
+// than run it without the servers it asks for, and is validated with it. The "mcp" refusals come
+// before any "env" refusal, so the same Config always gets the same error.
+func (h *Harness) turnConfig(config []byte) ([]string, []mcpServer, error) {
+	if len(config) == 0 {
+		return h.env, nil, nil
+	}
+	// A map, not a struct: encoding/json matches struct field names case-insensitively, and only
+	// "env" and "mcp" exactly are this harness's members. With a duplicate member, the last one
+	// is used.
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(config, &members); err != nil || members == nil {
+		if h.turnEnv != nil {
+			return nil, nil, fmt.Errorf("%w: Config is not a JSON object", errTurnEnv)
+		}
+		return h.env, nil, nil // not read: it has no "mcp" member
+	}
+	var servers []mcpServer
+	if raw, ok := members["mcp"]; ok {
+		if !h.cfg.AllowTurnMCP {
+			return nil, nil, errTurnMCPOff
+		}
+		var err error
+		if servers, err = turnMCPFrom(raw); err != nil {
+			return nil, nil, err
+		}
+	}
+	if h.turnEnv == nil {
+		return h.env, servers, nil
+	}
+	env, err := h.turnEnvFrom(members)
+	if err != nil {
+		return nil, nil, err
+	}
+	return env, servers, nil
+}
+
+// turnMCPFrom validates a turn's "mcp" member (spec WIRE-17): an object whose only member is
+// "servers", an array of 1 to 32 objects with exactly the string members "id" and "url". Members
+// are matched case-sensitively. Entries are checked in order, so the same member always gets the
+// same error; no error names an id or a URL.
+func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
+	var mcp map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &mcp); err != nil || mcp == nil {
+		return nil, fmt.Errorf("%w: mcp is not an object", errTurnMCP)
+	}
+	for name := range mcp {
+		if name != "servers" {
+			return nil, fmt.Errorf("%w: mcp has a member other than servers", errTurnMCP)
+		}
+	}
+	rawServers, ok := mcp["servers"]
+	if !ok {
+		return nil, fmt.Errorf("%w: mcp has no servers member", errTurnMCP)
+	}
+	// A null entry decodes to a nil map and is refused below; any other non-object fails here.
+	var entries []map[string]json.RawMessage
+	if err := json.Unmarshal(rawServers, &entries); err != nil || entries == nil {
+		return nil, fmt.Errorf("%w: mcp servers is not an array of objects", errTurnMCP)
+	}
+	switch {
+	case len(entries) == 0:
+		return nil, fmt.Errorf("%w: mcp servers is empty", errTurnMCP)
+	case len(entries) > maxTurnMCPServers:
+		return nil, fmt.Errorf("%w: mcp has more than %d servers", errTurnMCP, maxTurnMCPServers)
+	}
+	servers := make([]mcpServer, 0, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if e == nil {
+			return nil, fmt.Errorf("%w: an mcp server is not an object", errTurnMCP)
+		}
+		for name := range e {
+			if name != "id" && name != "url" {
+				return nil, fmt.Errorf("%w: an mcp server has a member other than id and url", errTurnMCP)
+			}
+		}
+		id, ok := jsonString(e["id"])
+		switch {
+		case !ok:
+			return nil, fmt.Errorf("%w: an mcp server id is missing or not a string", errTurnMCP)
+		case len(id) > maxTurnMCPID:
+			return nil, fmt.Errorf("%w: an mcp server id is longer than %d bytes", errTurnMCP, maxTurnMCPID)
+		case !dnsLabel(id):
+			return nil, fmt.Errorf("%w: an mcp server id is not a DNS-1123 label", errTurnMCP)
+		case seen[id]:
+			return nil, fmt.Errorf("%w: two mcp servers have the same id", errTurnMCP)
+		}
+		seen[id] = true
+		u, ok := jsonString(e["url"])
+		switch {
+		case !ok:
+			return nil, fmt.Errorf("%w: an mcp server url is missing or not a string", errTurnMCP)
+		case len(u) > maxTurnMCPURL:
+			return nil, fmt.Errorf("%w: an mcp server url is longer than %d bytes", errTurnMCP, maxTurnMCPURL)
+		case !mcpURL(u):
+			return nil, fmt.Errorf("%w: an mcp server url is not an https URL on port 443 with a host and no userinfo, query or fragment", errTurnMCP)
+		}
+		servers = append(servers, mcpServer{id: id, url: u})
+	}
+	return servers, nil
+}
+
+// jsonString decodes raw as a JSON string. A missing member, null or any other value is not one.
+func jsonString(raw json.RawMessage) (string, bool) {
+	var s *string
+	if raw == nil || json.Unmarshal(raw, &s) != nil || s == nil {
+		return "", false
+	}
+	return *s, true
+}
+
+// dnsLabel reports whether s is a DNS-1123 label: lowercase letters, digits and '-', starting and
+// ending with a letter or digit. Claude Code turns other characters of a server name into '_',
+// and two names that then match shadow each other, so no other id is passed on.
+func dnsLabel(s string) bool {
+	if s == "" || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// mcpURL reports whether s is an https URL, in printable ASCII, with a host, on port 443 (explicit
+// or default), and with no userinfo, query or fragment, so it can carry no credential.
+func mcpURL(s string) bool {
+	if !strings.HasPrefix(s, "https://") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= ' ' || s[i] >= 0x7f {
+			return false
+		}
+	}
+	if strings.ContainsAny(s, "?#") {
+		return false // a query or fragment, even an empty one
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.User != nil || u.Hostname() == "" {
+		return false
+	}
+	return u.Port() == "" || u.Port() == "443"
+}
+
+// validMCPAuthToken reports whether t can follow "Bearer " in an HTTP header: nonempty, at most
+// maxMCPAuthToken bytes, printable ASCII with no space.
+func validMCPAuthToken(t string) bool {
+	if t == "" || len(t) > maxMCPAuthToken {
+		return false
+	}
+	for i := 0; i < len(t); i++ {
+		if t[i] <= ' ' || t[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// mcpConfigDir returns the directory per-turn MCP config files are written to: the temp directory
+// (TMPDIR), which must exist and must not be, or be inside, workDir, after symlinks on both. The
+// work dir is where the turn's tools write and Claude Code looks for project settings.
+func mcpConfigDir(workDir string) (string, error) {
+	dir, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return "", fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
+	}
+	realWork, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		return "", fmt.Errorf("claudecode: AllowTurnMCP: WorkDir: %w", err)
+	}
+	if rel, err := filepath.Rel(realWork, realDir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is inside WorkDir; set TMPDIR outside it", dir)
+	}
+	return dir, nil
+}
+
+// mcpConfigFile is Claude Code's --mcp-config file shape.
+type mcpConfigFile struct {
+	MCPServers map[string]mcpConfigServer `json:"mcpServers"`
+}
+
+type mcpConfigServer struct {
+	Type    string            `json:"type"` // "http": streamable HTTP
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+}
+
+// writeMCPConfig writes the turn's servers to a new file in h.mcpDir, mode 0600, and returns its
+// path. Each server gets an Authorization header with the placeholder token: Claude Code then
+// sends it on every request to the server and does no OAuth discovery. The caller removes the
+// file when the turn ends (removeMCPConfig); on error nothing is left behind.
+func (h *Harness) writeMCPConfig(servers []mcpServer) (string, error) {
+	file := mcpConfigFile{MCPServers: make(map[string]mcpConfigServer, len(servers))}
+	auth := map[string]string{"Authorization": "Bearer " + h.cfg.MCPAuthToken}
+	for _, s := range servers {
+		file.MCPServers[s.id] = mcpConfigServer{Type: "http", URL: s.url, Headers: auth}
+	}
+	b, err := json.Marshal(file)
+	if err != nil {
+		h.logger.Warn("claudecode: encode the turn's MCP config file", "error", err)
+		return "", errMCPConfigWrite
+	}
+	// CreateTemp opens the file O_EXCL with mode 0600.
+	f, err := os.CreateTemp(h.mcpDir, "claudecode-mcp-*.json")
+	if err != nil {
+		h.logger.Warn("claudecode: create the turn's MCP config file", "error", err)
+		return "", errMCPConfigWrite
+	}
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		h.logger.Warn("claudecode: write the turn's MCP config file", "error", err)
+		h.removeMCPConfig(f.Name())
+		return "", errMCPConfigWrite
+	}
+	return f.Name(), nil
+}
+
+// removeMCPConfig removes a turn's MCP config file. Claude Code reads it once, at startup.
+func (h *Harness) removeMCPConfig(path string) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		h.logger.Warn("claudecode: remove the turn's MCP config file", "path", path, "error", err)
+	}
+}
+
+// mcpStatus returns a server status from system/init that is safe to log: lowercase letters, '-'
+// and '_', at most 32 bytes, else "unknown".
+func mcpStatus(s string) string {
+	if s == "" || len(s) > 32 {
+		return "unknown"
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < 'a' || c > 'z') && c != '-' && c != '_' {
+			return "unknown"
+		}
+	}
+	return s
+}
+
+// logMCP logs each server the turn asked for that system/init's mcp_servers does not report as
+// connected, with its status ("not_reported" when absent). Claude Code reports no reason. A server
+// that failed to connect has no tools and the turn goes on. A malformed list reports no server.
+func (t *turn) logMCP(raw json.RawMessage) {
+	if len(t.mcp) == 0 {
+		return
+	}
+	var reported []struct {
+		Name   string `json:"name"`
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(raw, &reported) != nil {
+		reported = nil
+	}
+	status := make(map[string]string, len(reported))
+	for _, r := range reported {
+		status[r.Name] = r.Status
+	}
+	for _, s := range t.mcp {
+		st, ok := status[s.id]
+		switch {
+		case st == "connected":
+			continue
+		case !ok:
+			st = "not_reported"
+		default:
+			st = mcpStatus(st)
+		}
+		t.h.logger.Warn("claudecode: MCP server not connected",
+			"session_uid", t.sessionUID, "claude_session_id", t.sessionID, "server", s.id, "status", st)
+	}
+}

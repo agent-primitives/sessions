@@ -54,6 +54,8 @@ type streamLine struct {
 	IsError         bool            `json:"is_error"`
 	Result          string          `json:"result"`
 	Usage           *tokenUsage     `json:"usage"`
+	// MCPServers is system/init's mcp_servers, read only when the turn has MCP servers (logMCP).
+	MCPServers json.RawMessage `json:"mcp_servers"`
 }
 
 // message is the Anthropic-shaped message inside assistant and user events. Content is a string or
@@ -106,8 +108,9 @@ type turn struct {
 	sessionID  string
 	forkFrom   string // with --session-id: the session the turn forks into sessionID
 	model      string
-	env        []string // the process's environment for this turn (Harness.turnEnvFor)
-	receipts   bool     // full receipts; false once the session or turn budget is spent
+	env        []string    // the process's environment for this turn (Harness.turnConfig)
+	mcp        []mcpServer // the turn's MCP servers (Harness.turnConfig)
+	receipts   bool        // full receipts; false once the session or turn budget is spent
 
 	receiptBytes int
 	initSeen     bool
@@ -496,6 +499,9 @@ func (t *turn) handle(ctx context.Context, line []byte) error {
 		}
 		if ev.SessionID != t.sessionID {
 			return errSessionMismatch
+		}
+		if !t.initSeen {
+			t.logMCP(ev.MCPServers)
 		}
 		t.initSeen, t.initModel = true, ev.Model
 		return nil

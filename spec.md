@@ -1815,9 +1815,9 @@ harness ([`integrations/claudecode`](integrations/claudecode/)) gives it one opt
 described here as an example of a harness-defined `config` shape. Nothing in this section is a
 requirement on a host or on other harnesses.
 
-- Opt-in. The harness reads `Start.config` only when its operator sets `TurnEnvAllowlist`. With
-  the allowlist empty, the default, `config` is not read, and a node that predates the feature
-  ignores it and runs the turn with its own environment.
+- Opt-in. The harness reads `env` only when its operator sets `TurnEnvAllowlist`. With the
+  allowlist empty, the default, `env` is not read, and a node that predates the feature ignores it
+  and runs the turn with its own environment. The harness reads `mcp` as §12.5 describes.
 - Shape. `config` is a JSON object whose member `env`, matched case-sensitively, maps variable
   names to string values, for example:
 
@@ -1898,6 +1898,25 @@ harness's capability.
   credential, which is why it has no headers, userinfo or query. The harness authenticates to each
   server with a credential of its own; an unmediated harness holds only a placeholder that the
   runtime's egress replaces, as for its provider credential (`EXE-40`).
+- Reference harness (informative). [`integrations/claudecode`](integrations/claudecode/) reports
+  `turn_mcp` only when its operator sets `AllowTurnMCP`, which also needs a placeholder token
+  (`MCPAuthToken`). Without it, a `Start` whose `config` has an `mcp` member is refused before
+  `claude` starts, with a fixed error. A `config` with no `mcp` member, one that is not a JSON
+  object included, runs the turn as before with or without it; only the `env` allowlist (§12.4)
+  refuses a `config` that is not a JSON object. With it, for each turn with servers the harness:
+  - writes them to a new file in its temp directory, which must be outside the work dir, with mode
+    0600, and removes the file when the turn ends, a failed or cancelled turn included;
+  - adds `Authorization: Bearer <placeholder>` to each server, so the journaled `config` holds no
+    credential and Claude Code does no OAuth discovery;
+  - passes `--mcp-config <file>`, then `--allowedTools mcp__<id>` for each server, then
+    `--strict-mcp-config`, so the work dir still adds no server and each list ends at a flag;
+  - leaves Claude Code's tool search at its default (it does not set `ENABLE_TOOL_SEARCH`);
+  - logs each server that Claude Code's `system/init` does not report as `connected`. Claude Code
+    gives no reason, and the turn goes on without that server's tools.
+
+  Its refusals name no id, URL or token, and come before any `env` refusal. A file it cannot write
+  refuses the turn with a fixed error. With a duplicate `mcp` member the last one is used. Retry
+  and rerun follow §12.4.
 
 ## 13. Placement and runtime contract
 

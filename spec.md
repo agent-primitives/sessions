@@ -2654,8 +2654,14 @@ The reference implementation protects the integrity of the record, not access to
     is no downgrade; restore the backup to roll back.
   - Version 12 adds hidden fork batches and their recovery owner slots without rewriting existing
     rows' journals. Stop all older writers and back up the database and WAL before migration.
-    Older binaries refuse v12 on open; the stamp cannot fence already-open writers. There is no
-    downgrade migration. Each reserving Store holds a SQLite `BEGIN IMMEDIATE` write transaction
+    Binaries whose schema version is below 12 refuse v12 on open; the stamp cannot fence
+    already-open writers. Fork-owner slots debut with this unreleased v12. If a pre-fix v12 Windows
+    build was deployed from source, drain its forks, disable its restart, and confirm every such
+    writer has exited before starting a fixed writer, even when the journal is already stamped v12.
+    Do not restart or roll back to that build while a fixed writer can access the journal: both
+    accept v12, so the schema stamp cannot fence their different lock namespaces. There is no
+    downgrade migration. Each reserving Store holds a SQLite
+    `BEGIN IMMEDIATE` write transaction
     on a separate `JOURNAL.fork-lock.N` slot file until Close or process exit. When that name leaves
     no room for SQLite's rollback journal, an ASCII journal name uses a bounded
     `.fork-lock.<sha256>` name derived from the journal's directory entry and owner number. A
@@ -2667,8 +2673,9 @@ The reference implementation protects the integrity of the record, not access to
     touches slots it can write-lock; it skips slots still held by an open Store, even for ended
     forks whose tombstone write failed. A read-only slot connection is an error during recovery or
     reservation, not evidence that the slot is abandoned. Every Windows writer needs read access to
-    the journal directory; aliases whose resolved spelling differs at all, including case-only
-    aliases, are refused for fork ownership.
+    the journal directory; aliases whose resolved spelling differs at all are refused for fork
+    ownership. This includes case-only paths and can include lowercase drive-letter spellings and
+    8.3 short names.
     Multiple daemons can share the journal under SQLite's filesystem locking requirements. Treat
     slot files like SQLite's `-wal` and `-shm` files: never remove, rename, or replace them while any
     host has the journal open. Do not open a WAL journal through hard-link aliases; SQLite may use

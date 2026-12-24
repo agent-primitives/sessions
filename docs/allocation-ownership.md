@@ -59,8 +59,12 @@ runtime Fork succeeded, not children whose create outcome is unknown.
 
 Version 7 adds the allocation ledger and inventory completeness/evidence columns. Version 12 adds
 fork reservations, not a cleanup worker. Stop **all** old daemon and embedded writers before migration.
-Back up first: there is no downgrade to v0.3.0 or older after migration, and an already-open old
-writer cannot be fenced by a schema stamp.
+Fork-owner slots debut with this unreleased v12. If a pre-fix v12 Windows build was deployed from
+source, drain its forks, disable its restart, and confirm every such writer has exited before
+starting a fixed writer, even if the journal is already stamped v12. Do not restart or roll back to
+that build while a fixed writer can access the journal: both accept v12, so the schema stamp cannot
+fence their different lock namespaces. Back up first: there is no downgrade to v0.3.0 or older after
+migration, and an already-open old writer cannot be fenced by a schema stamp.
 
 All inventories, including fresh metadata rows and implicit logs, remain incomplete. Tracking
 Create/Restore alone cannot cover a subsequent legacy Fork. Neither an empty ledger, a successful
@@ -78,7 +82,8 @@ reach the legacy slot. An already initialized legacy slot remains in use for mix
 Both patterns are reserved; do not use them for another journal. Writers using bounded slots need
 read access to the directory in addition to the write and search access needed to create a slot;
 every Windows writer needs that read access. On Windows, journal aliases whose resolved spelling
-differs at all, including case-only aliases, are refused for fork ownership; use the canonical path.
+differs at all are refused for fork ownership. This includes case-only paths and can include
+lowercase drive-letter spellings and 8.3 short names; use the canonical path.
 A read-only slot causes recovery or reservation to fail rather than assume ownership. Treat
 these files like SQLite's `-wal` and `-shm` files: never remove, rename, or replace them while any
 host has the journal open. Do not open the journal through hard-link aliases; SQLite can use

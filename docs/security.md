@@ -500,8 +500,12 @@ Given the above, there is one safe shape for this release:
   the journal group-writable and use a writable, searchable setgid directory owned by the shared
   group so new slots inherit that group. Writers that need bounded slots, and every Windows writer,
   also need to read that directory. Windows journal aliases whose resolved spelling differs at all
-  are refused. Check that every writer can write existing slots: their permissions do not change
-  automatically.
+  are refused for fork ownership. This includes case-only paths and can include lowercase
+  drive-letter spellings and 8.3 short names. Check that every writer can write existing slots:
+  their permissions do not change automatically. If a pre-fix v12 Windows build was deployed from
+  source, drain its forks, disable its restart, and confirm it has exited before starting a fixed
+  writer, even for an already-v12 journal. Do not restart or roll back to it while a fixed writer can
+  access the journal; the shared v12 stamp cannot fence their different lock namespaces.
 - Anyone who can **write** the journal can rewrite history. The chain makes that detectable, not
   impossible: verification tells you the log was altered, it does not prevent the alteration. The
   chain is also unkeyed, so a writer that recomputes every hash after an edit, or removes records

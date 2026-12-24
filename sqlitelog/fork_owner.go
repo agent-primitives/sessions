@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -149,53 +150,78 @@ func canonicalJournalPath(path string) (string, error) {
 	}
 	dir := filepath.Dir(resolved)
 	base := filepath.Base(resolved)
-	entries, err := os.ReadDir(dir)
+	directory, err := os.Open(dir)
 	if err != nil {
 		return "", err
 	}
-	for _, entry := range entries {
-		if entry.Name() != base {
-			continue
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("sqlitelog: journal entry %q is a symlink", resolved)
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return "", err
-		}
-		if !os.SameFile(journal, info) {
-			return "", fmt.Errorf("sqlitelog: journal path %q changed during resolution", resolved)
-		}
-		return validateJournalPath(resolved, filepath.Join(dir, entry.Name()), journal)
+	defer func() { _ = directory.Close() }()
+	selected, err := canonicalJournalEntry(directory, resolved, base, journal)
+	if err != nil {
+		return "", err
 	}
-
-	var equivalent string
-	for _, entry := range entries {
-		if entry.Type()&os.ModeSymlink != 0 {
-			continue
-		}
-		if !strings.EqualFold(entry.Name(), base) {
-			continue
-		}
-		info, err := entry.Info()
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return "", err
-		}
-		if os.SameFile(journal, info) {
-			if equivalent != "" {
-				return "", fmt.Errorf("sqlitelog: journal name %q is ambiguous", resolved)
-			}
-			equivalent = entry.Name()
-		}
-	}
-	if equivalent != "" {
-		return validateJournalPath(resolved, filepath.Join(dir, equivalent), journal)
+	if selected != "" {
+		return validateJournalPath(resolved, filepath.Join(dir, selected), journal)
 	}
 	return "", fmt.Errorf("sqlitelog: resolved journal %q has no directory entry", resolved)
+}
+
+func canonicalJournalEntry(directory interface {
+	ReadDir(int) ([]os.DirEntry, error)
+}, resolved, base string, journal os.FileInfo) (string, error) {
+	var equivalent string
+	var equivalentErr error
+	ambiguous := false
+	for {
+		entries, readErr := directory.ReadDir(256)
+		for _, entry := range entries {
+			if entry.Name() == base {
+				if entry.Type()&os.ModeSymlink != 0 {
+					return "", fmt.Errorf("sqlitelog: journal entry %q is a symlink", resolved)
+				}
+				info, err := entry.Info()
+				if err != nil {
+					return "", err
+				}
+				if !os.SameFile(journal, info) {
+					return "", fmt.Errorf("sqlitelog: journal path %q changed during resolution", resolved)
+				}
+				return entry.Name(), nil
+			}
+			if ambiguous || entry.Type()&os.ModeSymlink != 0 || !strings.EqualFold(entry.Name(), base) {
+				continue
+			}
+			info, err := entry.Info()
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				if equivalentErr == nil {
+					equivalentErr = err
+				}
+				continue
+			}
+			if os.SameFile(journal, info) {
+				if equivalent != "" {
+					ambiguous = true
+				} else {
+					equivalent = entry.Name()
+				}
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return "", readErr
+		}
+	}
+	if ambiguous {
+		return "", fmt.Errorf("sqlitelog: journal name %q is ambiguous", resolved)
+	}
+	if equivalentErr != nil {
+		return "", equivalentErr
+	}
+	return equivalent, nil
 }
 
 func validateJournalPath(resolved, selected string, journal os.FileInfo) (string, error) {

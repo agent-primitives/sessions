@@ -15,7 +15,18 @@ category: Compatibility
   uses `AbortFork`.
 - `sqlitelog.Store.Close` can return `ErrForksInFlight` and leave the journal open. Drain active
   forks before retrying Close. Journal schema v12 requires stopping older writers before upgrading.
-  New `JOURNAL.fork-lock.N` files copy the journal's permission bits regardless of umask. Creating
-  them requires a filesystem that supports hard links. Every journal writer needs write access
-  to the slots; existing slots keep their permissions. Do not remove, rename, or replace these
-  files while any writer has the journal open.
+  Fork-owner slots debut with this unreleased v12. If a pre-fix v12 Windows build was deployed from
+  source, drain its forks, disable its restart, and confirm it has exited before starting a fixed
+  writer, even for an already-v12 journal. Do not restart or roll back to it while a fixed writer can
+  access the journal; the shared v12 stamp cannot fence their different lock namespaces.
+  New `JOURNAL.fork-lock.N` files copy the journal's permission bits regardless of umask. When that
+  name leaves no room for SQLite's rollback journal, an ASCII journal name uses a bounded
+  `.fork-lock.<sha256>` name derived from the journal's directory entry and owner number. A
+  non-ASCII journal name is refused at that boundary because filesystem normalization can expose
+  a shorter legacy alias; an already initialized legacy slot remains in use for mixed-version
+  safety. Creating the files requires a filesystem that supports hard links. Writers using bounded
+  slots, and every Windows writer, also need read access to the journal directory. Every writer
+  needs write access to the slots; existing slots keep their permissions. Do not remove, rename, or
+  replace these files while any writer has the journal open. Windows journal aliases whose resolved
+  spelling differs at all are refused for fork ownership. This includes case-only paths and can
+  include lowercase drive-letter spellings and 8.3 short names.

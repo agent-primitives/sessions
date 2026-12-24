@@ -95,8 +95,12 @@ type Capabilities struct {
 	// reasoning_replay: harness replays opaque reasoning parts verbatim via the provider
 	// stateless path; keeps reasoning on STATELESS_REPLAY (no memory-snapshot edge).
 	ReasoningReplay bool `protobuf:"varint,5,opt,name=reasoning_replay,json=reasoningReplay,proto3" json:"reasoning_replay,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// turn_mcp: the harness applies a Start.config "mcp" member (remote MCP servers for one turn)
+	// or fails the Start; it never ignores it (spec WIRE-16). A harness that does not report it
+	// may ignore the member, so a producer sends "mcp" only to a harness that reports it.
+	TurnMcp       bool `protobuf:"varint,6,opt,name=turn_mcp,json=turnMcp,proto3" json:"turn_mcp,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Capabilities) Reset() {
@@ -160,6 +164,13 @@ func (x *Capabilities) GetStreaming() bool {
 func (x *Capabilities) GetReasoningReplay() bool {
 	if x != nil {
 		return x.ReasoningReplay
+	}
+	return false
+}
+
+func (x *Capabilities) GetTurnMcp() bool {
+	if x != nil {
+		return x.TurnMcp
 	}
 	return false
 }
@@ -856,13 +867,14 @@ var File_harness_proto protoreflect.FileDescriptor
 
 const file_harness_proto_rawDesc = "" +
 	"\n" +
-	"\rharness.proto\x12\x10agentsessions.v1\x1a\fcommon.proto\"\xdb\x01\n" +
+	"\rharness.proto\x12\x10agentsessions.v1\x1a\fcommon.proto\"\xf6\x01\n" +
 	"\fCapabilities\x12B\n" +
 	"\fresumability\x18\x01 \x01(\x0e2\x1e.agentsessions.v1.ResumabilityR\fresumability\x12\x1b\n" +
 	"\tfork_safe\x18\x02 \x01(\bR\bforkSafe\x12!\n" +
 	"\frequires_gpu\x18\x03 \x01(\bR\vrequiresGpu\x12\x1c\n" +
 	"\tstreaming\x18\x04 \x01(\bR\tstreaming\x12)\n" +
-	"\x10reasoning_replay\x18\x05 \x01(\bR\x0freasoningReplay\"{\n" +
+	"\x10reasoning_replay\x18\x05 \x01(\bR\x0freasoningReplay\x12\x19\n" +
+	"\bturn_mcp\x18\x06 \x01(\bR\aturnMcp\"{\n" +
 	"\bToolSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x129\n" +

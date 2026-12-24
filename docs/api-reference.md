@@ -758,6 +758,7 @@ the gated call first and does not re-emit the execution&#39;s earlier effects.
 | requires_gpu | [bool](#bool) |  |  |
 | streaming | [bool](#bool) |  |  |
 | reasoning_replay | [bool](#bool) |  | reasoning_replay: harness replays opaque reasoning parts verbatim via the provider stateless path; keeps reasoning on STATELESS_REPLAY (no memory-snapshot edge). |
+| turn_mcp | [bool](#bool) |  | turn_mcp: the harness applies a Start.config &#34;mcp&#34; member (remote MCP servers for one turn) or fails the Start; it never ignores it (spec WIRE-16). A harness that does not report it may ignore the member, so a producer sends &#34;mcp&#34; only to a harness that reports it. |
 
 
 

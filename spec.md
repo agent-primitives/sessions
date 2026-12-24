@@ -1826,8 +1826,9 @@ requirement on a host or on other harnesses.
            "GIT_CONFIG_VALUE_0": "bot"}}
   ```
 
-  Other members are ignored, so a producer can add its own. An empty `config`, a missing `env`
-  member, or an empty `env` sets nothing.
+  Other members are ignored, so a producer can add its own, except `mcp`: a harness that reports
+  `turn_mcp` applies it or fails the `Start` (§12.5, `WIRE-16`). An empty `config`, a missing
+  `env` member, or an empty `env` sets nothing.
 - Allowlist. Each name must match an allowlist entry: an exact name, or a nonempty name prefix
   followed by `*`. A name that does not match refuses the turn.
 - Reserved names. These can be neither set nor allowlisted: `PATH`, `HOME`, `USER`, `SHELL`,
@@ -1865,6 +1866,38 @@ requirement on a host or on other harnesses.
   producer building `config` needs. The reserved list covers the credentials and code-loading
   variables known when written; checking that an allowed name is not a credential is the
   operator's responsibility.
+
+### 12.5 Per-turn MCP servers in `Start.config`
+
+A producer can give one turn remote MCP servers through an `mcp` member of `Start.config`. The
+host still passes `config` without interpreting it; the producer that builds `config` checks the
+harness's capability.
+
+- `WIRE-16`: A harness that reports `Capabilities.turn_mcp` MUST apply a `Start.config` `mcp`
+  member, every server in it, or fail the `Start` before the turn runs; it MUST NOT ignore the
+  member. A harness that does not report `turn_mcp` may ignore it, as every harness built before
+  the capability does, so a producer sends `mcp` only to a harness whose `Describe` reports
+  `turn_mcp`. The reference host neither reads `config` nor checks this rule.
+- `WIRE-17`: A `config` has an `mcp` member when it is a JSON object with a member named `mcp`,
+  matched case-sensitively. That member is an object whose only member is `servers`: an array of 1
+  to 32 objects, each with exactly the string members `id` and `url`, for example:
+
+  ```json
+  {"mcp": {"servers": [{"id": "github", "url": "https://gateway.example/mcp/github"}]}}
+  ```
+
+  `id` is a DNS-1123 label (lowercase letters, digits and `-`, starting and ending with a letter
+  or digit) of at most 32 bytes, unique in the list. `url` is at most 1024 bytes of printable
+  ASCII, starts with `https://`, has a host, is on port 443 (explicit or default), and has no
+  userinfo, query or fragment. Each server is a remote MCP server reached over streamable HTTP;
+  an entry names no other transport, no command and no headers. A harness that reports `turn_mcp`
+  refuses an `mcp` member of any other shape. A `config` with no `mcp` member, one that is not a
+  JSON object included, is outside this rule: the harness treats it as it would without the
+  capability.
+- Credentials. `config` is durable and returned by `Replay` (`OPS-15`), so an entry carries no
+  credential, which is why it has no headers, userinfo or query. The harness authenticates to each
+  server with a credential of its own; an unmediated harness holds only a placeholder that the
+  runtime's egress replaces, as for its provider credential (`EXE-40`).
 
 ## 13. Placement and runtime contract
 
@@ -2599,6 +2632,11 @@ The reference implementation protects the integrity of the record, not access to
 - A server built before `ResumeRequest.expected_last_seq` (`OPS-29`) ignores the field, and the
   API has no capability query. A client cannot learn from the API that the check ran; it needs to
   know which server version is deployed.
+- A harness built before `Capabilities.turn_mcp` (`WIRE-16`), `integrations/claudecode` among
+  them, ignores a `Start.config` `mcp` member and runs the turn with no MCP servers and no error.
+  A producer sends `mcp` only to a harness whose `Describe` reports `turn_mcp`; since `Describe` is
+  not bound to `Connect` (§17), upgrade every node that serves a harness name before sending `mcp`
+  to it.
 - The memory-checkpoint admission and quarantine rules in `OPS-3`, `OPS-17`, and `RT-4i` have no
   journal feature bit that can stop an already-running older host. Before upgrading either
   component, drain memory checkpoint traffic, then stop every older Sessions host sharing its

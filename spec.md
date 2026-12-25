@@ -2676,7 +2676,13 @@ The reference implementation protects the integrity of the record, not access to
   them, ignores a `Start.config` `mcp` member and runs the turn with no MCP servers and no error.
   A producer sends `mcp` only to a harness whose `Describe` reports `turn_mcp`; since `Describe` is
   not bound to `Connect` (§17), upgrade every node that serves a harness name before sending `mcp`
-  to it.
+  to it. The API has no per-session capability query. `GetHarness` with `observe` reports what the
+  backend's `Describe` returns (`RT-4f`), which for a backend that returns a declaration fixed when
+  it was built is the configured descriptor, not what the harness serving a given session reports.
+  A backend that restores a session's compute from a snapshot (§13.1) can bring back a harness
+  built before `turn_mcp` that the snapshot captured, even after every node was upgraded. So a
+  producer leaves `mcp` unset unless its operator guarantees that every instance serving the
+  harness name, restored ones included, runs a harness that applies it.
 - The memory-checkpoint admission and quarantine rules in `OPS-3`, `OPS-17`, and `RT-4i` have no
   journal feature bit that can stop an already-running older host. Before upgrading either
   component, drain memory checkpoint traffic, then stop every older Sessions host sharing its

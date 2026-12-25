@@ -198,4 +198,8 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
   avoided it. The harness does not check how a producer reuses an `id`.
 - A release before this one, or a node without `HARNESS_CLAUDE_ALLOW_TURN_MCP`, does not report
   `turn_mcp`. A release before this one ignores `mcp` and runs the turn with no MCP servers, so a
-  producer sends `mcp` only to a harness that reports `turn_mcp`.
+  producer sends `mcp` only to a harness that reports `turn_mcp`. The harness is memory-tier, so a
+  session restored from a memory snapshot taken before an upgrade runs the release the snapshot
+  captured, and Sessions cannot tell a producer which release that is
+  ([spec §18](../../spec.md#18-versioning-and-compatibility)). Send `mcp` only when the operator
+  guarantees that every instance serving the harness, restored ones included, applies it.

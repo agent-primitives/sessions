@@ -161,9 +161,11 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
   every file to the directory it checked, so retargeting a symlink later does not move them. It
   resolves the symlinks in `HARNESS_CLAUDE_WORKDIR` the same way and runs each turn with an `mcp`
   member in the directory it checked, so retargeting a symlink on the way to the work dir does not
-  move those turns; that takes a restart. A turn with no `mcp` member runs as before, in
-  `HARNESS_CLAUDE_WORKDIR` as given, so it follows a retargeted symlink. A file a crashed node
-  leaves behind is not cleaned up later.
+  move those turns; that takes a restart. Once that directory is replaced or removed (renamed, a
+  symlink put in its place), the node refuses every turn with an `mcp` member, before `claude`
+  starts, until the directory is put back or the node restarts. A turn with no `mcp` member runs as
+  before, in `HARNESS_CLAUDE_WORKDIR` as given, so it follows a retargeted symlink.
+  A file a crashed node leaves behind is not cleaned up later.
 - Each server gets `Authorization: Bearer <HARNESS_CLAUDE_MCP_AUTH_TOKEN>`, as `claude` gets
   `ANTHROPIC_AUTH_TOKEN`: it must be a placeholder the runtime's egress replaces with the session's
   credential, since a tool in the turn can read the file. With the header set, Claude Code does no

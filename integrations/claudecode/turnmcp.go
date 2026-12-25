@@ -31,6 +31,12 @@ var (
 // cause, which names the temp directory and file, is logged instead.
 var errMCPConfigWrite = errors.New("claudecode: cannot write the turn's MCP config file")
 
+// errWorkDirReplaced refuses a turn with MCP servers whose work dir was replaced or removed, so it
+// is no longer the directory New checked (checkWorkDir). Its text is fixed; the work dir and the
+// cause are logged instead.
+var errWorkDirReplaced = errors.New(
+	"claudecode: the work dir was replaced or removed after the harness started")
+
 // claudeReservedIDs are the DNS-1123 labels Claude Code 2.1.306 reserves as MCP server names when
 // a name is compared as is, and claudeReservedLoose the names it reserves after lowercasing the
 // name and dropping everything but letters and digits (looseName): it compares Claude_Pages and
@@ -678,17 +684,17 @@ func validMCPAuthToken(t string) bool {
 }
 
 // mcpConfigDir returns the directory per-turn MCP config files are written to: the temp directory
-// (TMPDIR) with its symlinks resolved, which must be a directory and must not be, or be inside,
-// workDir, which New has already resolved. The work dir is where the turn's tools write and
-// Claude Code looks for project settings. Containment is checked by identity, not spelling: no
-// directory on the resolved path to TMPDIR, TMPDIR itself included, may be the work dir
-// (os.SameFile), so another spelling of the work dir (a different case on a case-insensitive file
-// system, a bind mount of the work dir itself) is caught too. A separate mount of a directory
+// (TMPDIR) with its symlinks resolved, which must be a directory and must not be, or be inside, the
+// work dir, work: the directory New resolved WorkDir to. The work dir is where the turn's tools
+// write and Claude Code looks for project settings. Containment is checked by identity, not
+// spelling: no directory on the resolved path to TMPDIR, TMPDIR itself included, may be the work
+// dir (os.SameFile), so another spelling of the work dir (a different case on a case-insensitive
+// file system, a bind mount of the work dir itself) is caught too. A separate mount of a directory
 // inside the work dir is not: none of the directories on its path is the work dir, and telling
 // would take reading the mount table.
-// It returns the resolved path, the one it checked: a symlink on the way to TMPDIR, even one
-// inside workDir that a turn can retarget, does not move later files.
-func mcpConfigDir(workDir string) (string, error) {
+// It returns the resolved path, the one it checked: a symlink on the way to TMPDIR, even one inside
+// the work dir that a turn can retarget, does not move later files.
+func mcpConfigDir(work os.FileInfo) (string, error) {
 	dir, err := filepath.Abs(os.TempDir())
 	if err != nil {
 		return "", fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
@@ -704,10 +710,6 @@ func mcpConfigDir(workDir string) (string, error) {
 	if !fi.IsDir() {
 		return "", fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is not a directory; set TMPDIR to one", dir)
 	}
-	work, err := os.Stat(workDir)
-	if err != nil {
-		return "", fmt.Errorf("claudecode: AllowTurnMCP: WorkDir: %w", err)
-	}
 	// realDir has no symlinks, so each lexical parent is the directory it is in.
 	for d := realDir; ; d = filepath.Dir(d) {
 		fi, err := os.Stat(d)
@@ -721,6 +723,32 @@ func mcpConfigDir(workDir string) (string, error) {
 			return realDir, nil
 		}
 	}
+}
+
+// checkWorkDir, with AllowTurnMCP, refuses a turn with MCP servers when the path New resolved
+// WorkDir to (h.mcpWorkDir) no longer names the directory New checked the temp directory against
+// (h.workDir), compared by identity (os.SameFile), or names nothing at all. Such a turn runs in
+// h.mcpWorkDir, but its process resolves that path again when it starts: a turn that can write
+// above the work dir could rename it and put a symlink to the temp directory in its place, and the
+// next turn would run where its MCP config file is written. Only a turn with servers is checked:
+// one with no "mcp" member writes no config file and runs in WorkDir as configured, as before. The
+// check comes before the config file is written and claude starts, so a directory replaced between
+// the two is not caught.
+func (h *Harness) checkWorkDir() error {
+	if h.workDir == nil {
+		return nil
+	}
+	fi, err := os.Stat(h.mcpWorkDir)
+	if err == nil && os.SameFile(fi, h.workDir) {
+		return nil
+	}
+	if err == nil {
+		err = errors.New("another directory has its path")
+	}
+	h.logger.Warn(
+		"claudecode: the work dir was replaced or removed after the harness started; refusing the turn",
+		"work_dir", h.mcpWorkDir, "error", err)
+	return errWorkDirReplaced
 }
 
 // mcpConfigFile is Claude Code's --mcp-config file shape.

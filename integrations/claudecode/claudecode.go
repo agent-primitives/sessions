@@ -265,9 +265,10 @@ type Config struct {
 	// doc), and makes Describe report Capabilities.TurnMCP. It needs MCPAuthToken, and a temp
 	// directory (TMPDIR) outside WorkDir. With it, New resolves WorkDir's symlinks once, and a turn
 	// with MCP servers runs in that resolved directory, so retargeting a symlink on the way to the
-	// work dir later does not move such a turn (that takes a restart). A turn with no servers runs
-	// in WorkDir as given, as before, so it follows a retargeted symlink. Off, the default, a turn
-	// whose Start.Config has an "mcp" member is refused.
+	// work dir later does not move such a turn (that takes a restart). It is refused once that
+	// directory was replaced or removed (renamed, a symlink put in its place). A turn with no
+	// servers runs in WorkDir as given, as before, so it follows a retargeted symlink. Off, the
+	// default, a turn whose Start.Config has an "mcp" member is refused.
 	AllowTurnMCP bool
 	// MCPAuthToken is the placeholder the harness sends to every per-turn MCP server as
 	// "Authorization: Bearer <MCPAuthToken>", for the runtime's egress to replace with the
@@ -296,9 +297,10 @@ type Harness struct {
 	mcpDir  string        // where per-turn MCP config files are written; set with AllowTurnMCP
 	logger  *slog.Logger
 
-	// mcpWorkDir is WorkDir with its symlinks resolved, where a turn with MCP servers runs; set
-	// with AllowTurnMCP.
+	// Set with AllowTurnMCP: WorkDir with its symlinks resolved, where a turn with MCP servers
+	// runs, and the directory it named in New, which mcpDir was checked against.
 	mcpWorkDir string
+	workDir    os.FileInfo
 
 	// postResultGrace bounds how long the process may run after its result event before the
 	// harness interrupts it. drainGrace bounds how long the harness waits for stdout to close
@@ -390,7 +392,11 @@ func New(cfg Config) (*Harness, error) {
 	if err != nil {
 		return nil, err
 	}
-	var mcpDir, mcpWorkDir string
+	var (
+		mcpDir     string
+		mcpWorkDir string
+		workDir    os.FileInfo
+	)
 	switch {
 	case cfg.AllowTurnMCP && cfg.MCPAuthToken == "":
 		return nil, errors.New("claudecode: AllowTurnMCP also requires MCPAuthToken")
@@ -407,7 +413,10 @@ func New(cfg Config) (*Harness, error) {
 		if mcpWorkDir, err = filepath.EvalSymlinks(cfg.WorkDir); err != nil {
 			return nil, fmt.Errorf("claudecode: AllowTurnMCP: WorkDir: %w", err)
 		}
-		if mcpDir, err = mcpConfigDir(mcpWorkDir); err != nil {
+		if workDir, err = os.Stat(mcpWorkDir); err != nil {
+			return nil, fmt.Errorf("claudecode: AllowTurnMCP: WorkDir: %w", err)
+		}
+		if mcpDir, err = mcpConfigDir(workDir); err != nil {
 			return nil, err
 		}
 	}
@@ -438,6 +447,7 @@ func New(cfg Config) (*Harness, error) {
 		turnEnv:         turnEnv,
 		mcpDir:          mcpDir,
 		mcpWorkDir:      mcpWorkDir,
+		workDir:         workDir,
 		logger:          slog.Default(),
 		postResultGrace: defaultPostResult,
 		drainGrace:      defaultDrainGrace,
@@ -520,8 +530,9 @@ func (h *Harness) Describe(context.Context) (api.Descriptor, error) {
 // Errors returned by Run. Their text is fixed: the host journals a failed turn's error text. A
 // per-turn environment refusal (turnEnvFrom) wraps errTurnEnv and may add the variable's name,
 // quoted and at most maxTurnEnvName bytes, never its value. A per-turn MCP refusal is errTurnMCPOff
-// or wraps errTurnMCP with a fixed reason, and a failed MCP config file write is errMCPConfigWrite
-// (turnmcp.go).
+// or wraps errTurnMCP with a fixed reason, a failed MCP config file write is errMCPConfigWrite,
+// and a turn with MCP servers whose work dir was replaced or removed after New is
+// errWorkDirReplaced (turnmcp.go).
 var (
 	errNoSession     = errors.New("claudecode: start has no session UID")
 	errRerun         = errors.New("claudecode: execution already started on this harness; an interrupted turn is not retried")
@@ -569,6 +580,9 @@ func (h *Harness) Run(ctx context.Context, s *api.Start, sink api.EventSink) err
 	var mcpConfig string
 	dir := h.cfg.WorkDir
 	if len(servers) > 0 {
+		if err := h.checkWorkDir(); err != nil {
+			return err
+		}
 		dir = h.mcpWorkDir
 		if mcpConfig, err = h.writeMCPConfig(servers); err != nil {
 			return err

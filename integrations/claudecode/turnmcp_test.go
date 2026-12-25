@@ -343,6 +343,90 @@ func TestTurnMCPWorkDirRetargeted(t *testing.T) {
 	}
 }
 
+// TestTurnMCPWorkDirReplaced: with AllowTurnMCP, a turn with MCP servers is refused, before its
+// config file is written or claude starts, once the work dir New checked was renamed and a symlink
+// to the temp directory put in its place, removed, or replaced with another directory. A turn with
+// no "mcp" member writes no file and runs as before, in whatever directory the path names. Put
+// back, turns with servers run again.
+func TestTurnMCPWorkDirReplaced(t *testing.T) {
+	t.Parallel()
+	work := filepath.Join(t.TempDir(), "work")
+	if err := os.Mkdir(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := newMCPHarness(t, Config{WorkDir: work})
+	setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+	withMCP := mcpConfigJSON(t, "github", "https://gw.example/mcp/github")
+	n := 0
+	run := func(config []byte) error {
+		t.Helper()
+		n++
+		s := startFor("uid", fmt.Sprintf("e%d", n), nil, "go")
+		s.Config = config
+		return h.Run(context.Background(), s, &recordingSink{t: t})
+	}
+	refused := func(what string) {
+		t.Helper()
+		err := run(withMCP)
+		// The error is fixed: the host journals it, so it names no directory.
+		if !errors.Is(err, errWorkDirReplaced) || err.Error() != errWorkDirReplaced.Error() {
+			t.Fatalf("Run with mcp, work dir %s = %v, want %v", what, err, errWorkDirReplaced)
+		}
+		if left := dirEntries(t, h.mcpDir); len(left) != 0 {
+			t.Fatalf("work dir %s: files in the temp directory: %q", what, left)
+		}
+	}
+
+	moved := work + ".old"
+	if err := os.Rename(h.cfg.WorkDir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(h.mcpDir, h.cfg.WorkDir); err != nil {
+		t.Fatal(err)
+	}
+	refused("a symlink to the temp directory")
+	if err := os.Remove(h.cfg.WorkDir); err != nil {
+		t.Fatal(err)
+	}
+	refused("removed")
+
+	// Another directory at the path: a turn with no "mcp" member runs there, as before the
+	// feature, and one with servers is still refused.
+	if err := os.Mkdir(h.cfg.WorkDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+	for i, config := range [][]byte{nil, []byte(`{}`)} {
+		if err := run(config); err != nil {
+			t.Fatalf("Run with Config %q: %v", config, err)
+		}
+		got := starts(t, h)
+		if len(got) != i+1 {
+			t.Fatalf("spawned %d processes in the new directory, want %d", len(got), i+1)
+		}
+		if f := mcpFlag(got[i].Args); f != "" {
+			t.Fatalf("Run with Config %q passed --mcp-config %q", config, f)
+		}
+	}
+	refused("another directory")
+	if got := starts(t, h); len(got) != 2 {
+		t.Fatalf("spawned %d processes in the new directory, want 2", len(got))
+	}
+
+	if err := os.RemoveAll(h.cfg.WorkDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(moved, h.cfg.WorkDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(withMCP); err != nil {
+		t.Fatal(err)
+	}
+	if got := starts(t, h); len(got) != 1 {
+		t.Fatalf("spawned %d processes in the work dir, want 1", len(got))
+	}
+}
+
 // TestWorkDirSymlinkWithoutTurnMCP: without AllowTurnMCP, New keeps the symlinks in WorkDir, so
 // retargeting one still moves later turns, as before the feature.
 func TestWorkDirSymlinkWithoutTurnMCP(t *testing.T) {

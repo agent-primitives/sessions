@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"math/rand/v2"
 	"os"
@@ -571,6 +572,28 @@ func TestOpenMCPDirReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 	root.Close()
+}
+
+// TestOpenMCPDirUnreadable: os.OpenRoot opens the temp directory for reading, so a temp directory
+// the harness can write and search but not read (mode 0300) is refused at startup, as the README
+// says. Root can read it anyway, so the test is skipped as root.
+func TestOpenMCPDirUnreadable(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a mode 0300 directory")
+	}
+	dir := t.TempDir()
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	if _, err := openMCPDir(dir, fi); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("openMCPDir = %v, want a permission error", err)
+	}
 }
 
 // TestWorkDirSymlinkWithoutTurnMCP: without AllowTurnMCP, New keeps the symlinks in WorkDir, so

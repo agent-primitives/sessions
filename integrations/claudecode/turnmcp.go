@@ -733,8 +733,9 @@ func mcpConfigDir(work os.FileInfo) (string, os.FileInfo, error) {
 // unless it is still the directory mcpConfigDir found there (want), compared by identity
 // (os.SameFile). The harness keeps the Root for its lifetime and creates and removes every MCP
 // config file through it (writeMCPConfig, removeMCPConfig), so a file is removed from the
-// directory it was written to even after that directory is renamed. Its descriptor is
-// close-on-exec, so claude does not inherit it.
+// directory it was written to even after that directory is renamed. os.OpenRoot opens dir for
+// reading, so the harness needs read permission on it as well as write and search. Its descriptor
+// is close-on-exec, so claude does not inherit it.
 func openMCPDir(dir string, want os.FileInfo) (*os.Root, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {

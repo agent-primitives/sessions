@@ -154,23 +154,24 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
   it as `--mcp-config`, with `--allowedTools mcp__<id>` for each server, since `acceptEdits` denies
   every MCP call without it. `--strict-mcp-config` stays, so the work dir adds no server. The file
   is removed when the turn ends, a failed or cancelled turn included. `TMPDIR` must be a directory
-  outside `HARNESS_CLAUDE_WORKDIR`. The node refuses to start when `TMPDIR` or a directory above it
-  is the work dir, however either is spelled (a symlink, another case, a bind mount of the work dir
-  itself). It cannot tell when `TMPDIR` is a separate mount of a directory inside the work dir, so
-  do not set it to one. The node resolves the symlinks in `TMPDIR` once, at startup, and writes
-  every file to the directory it checked, so retargeting a symlink later does not move them. It
-  keeps that directory open and creates and removes each file through it, so a file is removed even
-  when the directory was renamed while the turn ran. `claude` reads the file by its path, so once
-  `TMPDIR` no longer names that directory (renamed with another put in its place, or removed), the
-  node refuses every turn with an `mcp` member, before `claude` starts and with the error for a file
-  it cannot write, until the directory is put back or the node restarts. A directory replaced after
-  that check, while `claude` starts, is not caught; the file is still removed. It resolves the
-  symlinks in `HARNESS_CLAUDE_WORKDIR` the same way and runs each turn with an `mcp` member in the
-  directory it checked, so retargeting a symlink on the way to the work dir does not move those
-  turns; that takes a restart. Once that directory is replaced or removed (renamed, a symlink put in
-  its place), the node refuses every turn with an `mcp` member, before `claude` starts, until the
-  directory is put back or the node restarts. A turn with no `mcp` member runs as before, in
-  `HARNESS_CLAUDE_WORKDIR` as given, so it follows a retargeted symlink.
+  outside `HARNESS_CLAUDE_WORKDIR` that the node can read as well as write and search, since it
+  opens the directory at startup and refuses to start if it cannot. The node also refuses to start
+  when `TMPDIR` or a directory above it is the work dir, however either is spelled (a symlink,
+  another case, a bind mount of the work dir itself). It cannot tell when `TMPDIR` is a separate
+  mount of a directory inside the work dir, so do not set it to one. The node resolves the symlinks
+  in `TMPDIR` once, at startup, and writes every file to the directory it checked, so retargeting a
+  symlink later does not move them. It keeps that directory open and creates and removes each file
+  through it, so a file is removed even when the directory was renamed while the turn ran. `claude`
+  reads the file by its path, so once `TMPDIR` no longer names that directory (renamed with another
+  put in its place, or removed), the node refuses every turn with an `mcp` member, before `claude`
+  starts and with the error for a file it cannot write, until the directory is put back or the node
+  restarts. A directory replaced after that check, while `claude` starts, is not caught; the file is
+  still removed. It resolves the symlinks in `HARNESS_CLAUDE_WORKDIR` the same way and runs each
+  turn with an `mcp` member in the directory it checked, so retargeting a symlink on the way to the
+  work dir does not move those turns; that takes a restart. Once that directory is replaced or
+  removed (renamed, a symlink put in its place), the node refuses every turn with an `mcp` member,
+  before `claude` starts, until the directory is put back or the node restarts. A turn with no `mcp`
+  member runs as before, in `HARNESS_CLAUDE_WORKDIR` as given, so it follows a retargeted symlink.
   A file a crashed node leaves behind is not cleaned up later.
 - Each server gets `Authorization: Bearer <HARNESS_CLAUDE_MCP_AUTH_TOKEN>`, as `claude` gets
   `ANTHROPIC_AUTH_TOKEN`: it must be a placeholder the runtime's egress replaces with the session's

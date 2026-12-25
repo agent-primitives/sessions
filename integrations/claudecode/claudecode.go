@@ -269,13 +269,14 @@ type Config struct {
 	TurnEnvAllowlist []string
 	// AllowTurnMCP lets a turn's Start.Config give that turn remote MCP servers (see the package
 	// doc), and makes Describe report Capabilities.TurnMCP. It needs MCPAuthToken, and a temp
-	// directory (TMPDIR) outside WorkDir, which New opens and the harness keeps open; a turn with
-	// MCP servers is refused once TMPDIR no longer names it. New also resolves WorkDir's symlinks
-	// once, and a turn with MCP servers runs in that resolved directory, so retargeting a symlink
-	// on the way to the work dir later does not move such a turn (that takes a restart). It is
-	// refused once that directory was replaced or removed (renamed, a symlink put in its place). A
-	// turn with no servers runs in WorkDir as given, as before, so it follows a retargeted symlink.
-	// Off, the default, a turn whose Start.Config has an "mcp" member is refused.
+	// directory (TMPDIR) outside WorkDir that the harness can read, write and search, which New
+	// opens and the harness keeps open; a turn with MCP servers is refused once TMPDIR no longer
+	// names it. New also resolves WorkDir's symlinks once, and a turn with MCP servers runs in that
+	// resolved directory, so retargeting a symlink on the way to the work dir later does not move
+	// such a turn (that takes a restart). It is refused once that directory was replaced or removed
+	// (renamed, a symlink put in its place). A turn with no servers runs in WorkDir as given, as
+	// before, so it follows a retargeted symlink. Off, the default, a turn whose Start.Config has an
+	// "mcp" member is refused.
 	AllowTurnMCP bool
 	// MCPAuthToken is the placeholder the harness sends to every per-turn MCP server as
 	// "Authorization: Bearer <MCPAuthToken>", for the runtime's egress to replace with the

@@ -460,6 +460,19 @@ func TestTurnMCPRefused(t *testing.T) {
 		{name: "url port only", config: servers(server("ok", "https://:443/"+sentinel)), want: "not an https URL"},
 		{name: "url other port", config: servers(server("ok", "https://"+sentinel+".example:8443/mcp")), want: "not an https URL"},
 		{name: "url bad port", config: servers(server("ok", "https://"+sentinel+".example:44x/mcp")), want: "not an https URL"},
+		{name: "url port zero", config: servers(server("ok", "https://"+sentinel+".example:0/mcp")), want: "not an https URL"},
+		{name: "url port 4430", config: servers(server("ok", "https://"+sentinel+".example:4430/mcp")), want: "not an https URL"},
+		// net/url accepts these hosts; no URL has them.
+		{name: "url host closing bracket", config: servers(server("ok", "https://"+sentinel+".example]/mcp")), want: "not an https URL"},
+		{name: "url host closing bracket and port", config: servers(server("ok", "https://a]"+sentinel+":443/mcp")), want: "not an https URL"},
+		{name: "url host opening bracket", config: servers(server("ok", "https://a["+sentinel+"/mcp")), want: "not an https URL"},
+		{name: "url host colon", config: servers(server("ok", "https://a:"+sentinel+":443/mcp")), want: "not an https URL"},
+		{name: "url host angle bracket", config: servers(server("ok", "https://a<"+sentinel+".example/mcp")), want: "not an https URL"},
+		{name: "url host IPv4 in brackets", config: servers(server("ok", "https://[192.0.2.1]/"+sentinel)), want: "not an https URL"},
+		{name: "url host IPv6 zone", config: servers(server("ok", "https://[fe80::1%25en0]/"+sentinel)), want: "not an https URL"},
+		{name: "url host IPv6 unclosed", config: servers(server("ok", "https://[::1/"+sentinel)), want: "not an https URL"},
+		{name: "url host IPv6 then text", config: servers(server("ok", "https://[::1]x/"+sentinel)), want: "not an https URL"},
+		{name: "url host IPv6 other port", config: servers(server("ok", "https://[::1]:8443/"+sentinel)), want: "not an https URL"},
 		{name: "url userinfo", config: servers(server("ok", "https://user:"+sentinel+"@gw.example/mcp")), want: "not an https URL"},
 		{name: "url query", config: servers(server("ok", "https://gw.example/mcp?token="+sentinel)), want: "not an https URL"},
 		{name: "url empty query", config: servers(server("ok", "https://gw.example/"+sentinel+"?")), want: "not an https URL"},
@@ -711,6 +724,8 @@ func TestTurnMCPAccepted(t *testing.T) {
 		{name: "braces without dollar", config: mcpConfigJSON(t, "a", "https://gw.example/mcp/{x}"), ids: []string{"a"}},
 		{name: "1024-byte url", config: mcpConfigJSON(t, "a", long), ids: []string{"a"}},
 		{name: "explicit port and empty port", config: mcpConfigJSON(t, "a", "https://gw.example:443/mcp", "b", "https://gw.example:/mcp", "c", "https://[::1]/mcp"), ids: []string{"a", "b", "c"}},
+		{name: "port with leading zero", config: mcpConfigJSON(t, "a", "https://gw.example:0443/mcp", "b", "https://[2001:db8::1]:443/mcp"), ids: []string{"a", "b"}},
+		{name: "reg-name characters", config: mcpConfigJSON(t, "a", "https://GW_x~1.example/mcp"), ids: []string{"a"}},
 		{name: "last duplicate mcp member", config: []byte(`{"mcp":{"servers":[]},"mcp":{"servers":[{"id":"a","url":"https://gw.example/mcp"}]}}`), ids: []string{"a"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

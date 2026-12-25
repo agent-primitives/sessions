@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -326,7 +327,8 @@ func dnsLabel(s string) bool {
 // mcpURL reports whether s is an https URL, in printable ASCII, with a host, on port 443 (explicit
 // or default), and with no userinfo, query or fragment, so it can carry no credential.
 func mcpURL(s string) bool {
-	if !strings.HasPrefix(s, "https://") {
+	rest, ok := strings.CutPrefix(s, "https://")
+	if !ok {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -337,11 +339,69 @@ func mcpURL(s string) bool {
 	if strings.ContainsAny(s, "?#") {
 		return false // a query or fragment, even an empty one
 	}
-	u, err := url.Parse(s)
-	if err != nil || u.User != nil || u.Hostname() == "" {
+	authority, _, _ := strings.Cut(rest, "/")
+	if !mcpAuthority(authority) {
 		return false
 	}
-	return u.Port() == "" || u.Port() == "443"
+	u, err := url.Parse(s) // checks the path's escapes
+	return err == nil && u.User == nil && u.Hostname() != ""
+}
+
+// mcpAuthority reports whether a is an RFC 3986 authority with no userinfo, on port 443: a host,
+// either an IPv6 literal with no zone or a reg-name, then optionally ':' and a port of digits that
+// is empty or denotes 443 ("0443" included). net/url accepts more in a host ('[', ']', ':', '<'),
+// which no URL holds.
+func mcpAuthority(a string) bool {
+	var port string
+	if lit, ok := strings.CutPrefix(a, "["); ok {
+		addr, after, closed := strings.Cut(lit, "]")
+		ip, err := netip.ParseAddr(addr)
+		if !closed || err != nil || !ip.Is6() || ip.Zone() != "" {
+			return false
+		}
+		if after != "" {
+			if port, ok = strings.CutPrefix(after, ":"); !ok {
+				return false
+			}
+		}
+	} else {
+		host := a
+		if i := strings.LastIndexByte(a, ':'); i >= 0 {
+			host, port = a[:i], a[i+1:]
+		}
+		if !regName(host) {
+			return false
+		}
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	return port == "" || strings.TrimLeft(port, "0") == "443"
+}
+
+// regName reports whether s is a nonempty RFC 3986 reg-name: unreserved characters, sub-delims and
+// percent-encoded octets.
+func regName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9',
+			strings.IndexByte("-._~!$&'()*+,;=", c) >= 0:
+		case c == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]):
+			i += 2
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
 }
 
 // validMCPAuthToken reports whether t can follow "Bearer " in an HTTP header: nonempty, at most

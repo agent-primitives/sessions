@@ -1903,7 +1903,9 @@ harness's capability.
   (`MCPAuthToken`). Without it, a `Start` whose `config` has an `mcp` member is refused before
   `claude` starts, with a fixed error. A `config` with no `mcp` member, one that is not a JSON
   object included, runs the turn as before with or without it; only the `env` allowlist (§12.4)
-  refuses a `config` that is not a JSON object. With it, for each turn with servers the harness:
+  refuses a `config` that is not a JSON object. With it, the harness also refuses an `id` that
+  Claude Code reserves as a server name, which it would skip at startup, and a `url` with a `$`,
+  which Claude Code expands from its environment. For each turn with servers the harness:
   - writes them to a new file in its temp directory, which must be outside the work dir, with mode
     0600, and removes the file when the turn ends, a failed or cancelled turn included;
   - adds `Authorization: Bearer <placeholder>` to each server, so the journaled `config` holds no

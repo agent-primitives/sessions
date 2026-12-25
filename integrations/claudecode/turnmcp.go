@@ -29,10 +29,31 @@ var (
 // cause, which names the temp directory and file, is logged instead.
 var errMCPConfigWrite = errors.New("claudecode: cannot write the turn's MCP config file")
 
+// claudeReservedIDs are the DNS-1123 labels Claude Code 2.1.306 reserves as MCP server names. Its
+// --mcp-config loader skips such a server with only a warning, so claude would start without it,
+// or refuses the name outright. Some are reserved only for hosted Claude Code; every one is
+// refused, so no environment the operator passes to claude drops a server. A later Claude Code can
+// reserve more names: the harness then logs the server as not_reported (logMCP).
+var claudeReservedIDs = map[string]bool{
+	"ccr-email":          true,
+	"claude-code-remote": true,
+	"claude-device":      true,
+	"claude-in-chrome":   true,
+	"computer-use":       true,
+	"constructor":        true,
+	"hearthbot":          true,
+	"prototype":          true,
+	"remote-browser":     true,
+	"remote-devices":     true,
+	"webagent":           true,
+	"widgets":            true,
+	"workspace":          true,
+}
+
 // mcpServer is one validated entry of a turn's "mcp" member.
 type mcpServer struct {
-	id  string // a DNS-1123 label of at most 32 bytes, unique in the turn
-	url string // https on port 443, no userinfo, query or fragment
+	id  string // a DNS-1123 label of at most 32 bytes, unique in the turn, not claudeReservedIDs
+	url string // https on port 443, no userinfo, query, fragment or '$'
 }
 
 // turnConfig reads the members of a turn's Start.Config this harness uses: "env" (turnEnvFrom)
@@ -82,7 +103,10 @@ func (h *Harness) turnConfig(config []byte) ([]string, []mcpServer, error) {
 // turnMCPFrom validates a turn's "mcp" member (spec WIRE-17): an object whose only member is
 // "servers", an array of 1 to 32 objects with exactly the string members "id" and "url". Members
 // are matched case-sensitively. Entries are checked in order, so the same member always gets the
-// same error; no error names an id or a URL.
+// same error; no error names an id or a URL. On top of WIRE-17, it refuses an id Claude Code
+// reserves (claudeReservedIDs), which claude would skip, and a url with a '$', which Claude Code
+// expands from its environment (${NAME}): the url claude requests is the one validated and
+// journaled, and no variable of the node goes to a host the producer picks.
 func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
 	var mcp map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &mcp); err != nil || mcp == nil {
@@ -127,6 +151,8 @@ func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
 			return nil, fmt.Errorf("%w: an mcp server id is longer than %d bytes", errTurnMCP, maxTurnMCPID)
 		case !dnsLabel(id):
 			return nil, fmt.Errorf("%w: an mcp server id is not a DNS-1123 label", errTurnMCP)
+		case claudeReservedIDs[id]:
+			return nil, fmt.Errorf("%w: an mcp server id is a name Claude Code reserves", errTurnMCP)
 		case seen[id]:
 			return nil, fmt.Errorf("%w: two mcp servers have the same id", errTurnMCP)
 		}
@@ -137,6 +163,8 @@ func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
 			return nil, fmt.Errorf("%w: an mcp server url is missing or not a string", errTurnMCP)
 		case len(u) > maxTurnMCPURL:
 			return nil, fmt.Errorf("%w: an mcp server url is longer than %d bytes", errTurnMCP, maxTurnMCPURL)
+		case strings.Contains(u, "$"):
+			return nil, fmt.Errorf("%w: an mcp server url has a '$', which Claude Code would expand", errTurnMCP)
 		case !mcpURL(u):
 			return nil, fmt.Errorf("%w: an mcp server url is not an https URL on port 443 with a host and no userinfo, query or fragment", errTurnMCP)
 		}
@@ -192,13 +220,14 @@ func mcpURL(s string) bool {
 }
 
 // validMCPAuthToken reports whether t can follow "Bearer " in an HTTP header: nonempty, at most
-// maxMCPAuthToken bytes, printable ASCII with no space.
+// maxMCPAuthToken bytes, printable ASCII with no space. It also has no '$': Claude Code expands
+// ${NAME} in a header value from its environment, so the header sent would not be t.
 func validMCPAuthToken(t string) bool {
 	if t == "" || len(t) > maxMCPAuthToken {
 		return false
 	}
 	for i := 0; i < len(t); i++ {
-		if t[i] <= ' ' || t[i] >= 0x7f {
+		if t[i] <= ' ' || t[i] >= 0x7f || t[i] == '$' {
 			return false
 		}
 	}

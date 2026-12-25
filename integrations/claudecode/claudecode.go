@@ -143,6 +143,9 @@
 // unique in the list, and becomes the Claude Code server name, so the server's tools show as
 // mcp__<id>__<tool>. A url is https on port 443, at most 1024 bytes, with a host and no userinfo,
 // query or fragment. Servers are remote streamable HTTP; an entry names no command and no headers.
+// The harness also refuses an id Claude Code 2.1.306 reserves as a server name (webagent,
+// workspace and others: claudeReservedIDs), since claude would start without that server, and a url
+// with a '$', since Claude Code expands ${NAME} in it from its own environment.
 // The harness writes them to a new file in the temp directory (TMPDIR, which New refuses inside
 // WorkDir), mode 0600, passes it as --mcp-config followed by --allowedTools mcp__<id> for each
 // server (without it, acceptEdits denies every MCP call), and removes the file when the turn ends,
@@ -263,7 +266,8 @@ type Config struct {
 	// MCPAuthToken is the placeholder the harness sends to every per-turn MCP server as
 	// "Authorization: Bearer <MCPAuthToken>", for the runtime's egress to replace with the
 	// session's credential. It must not be a credential (spec EXE-40): a tool can read it. Printable
-	// ASCII with no space, at most 4096 bytes. Required with AllowTurnMCP, refused without it.
+	// ASCII with no space and no '$' (Claude Code expands ${NAME} in a header value), at most 4096
+	// bytes. Required with AllowTurnMCP, refused without it.
 	MCPAuthToken string
 	// MaxTurns, when positive, is passed as --max-turns.
 	MaxTurns int
@@ -384,7 +388,7 @@ func New(cfg Config) (*Harness, error) {
 		return nil, errors.New("claudecode: MCPAuthToken is set but AllowTurnMCP is not")
 	case cfg.AllowTurnMCP:
 		if !validMCPAuthToken(cfg.MCPAuthToken) {
-			return nil, fmt.Errorf("claudecode: invalid MCPAuthToken: want at most %d bytes of printable ASCII with no space", maxMCPAuthToken)
+			return nil, fmt.Errorf("claudecode: invalid MCPAuthToken: want at most %d bytes of printable ASCII with no space or '$'", maxMCPAuthToken)
 		}
 		if mcpDir, err = mcpConfigDir(cfg.WorkDir); err != nil {
 			return nil, err

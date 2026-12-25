@@ -88,6 +88,9 @@ func TestTurnMCPNewValidation(t *testing.T) {
 		{name: "token with NUL", allow: true, token: mcpToken + "\x00", want: "invalid MCPAuthToken"},
 		{name: "token not ASCII", allow: true, token: mcpToken + "é", want: "invalid MCPAuthToken"},
 		{name: "token too long", allow: true, token: mcpToken + strings.Repeat("t", maxMCPAuthToken), want: "invalid MCPAuthToken"},
+		// Claude Code would expand ${HOME} in the header value from its own environment.
+		{name: "token with variable", allow: true, token: mcpToken + "${HOME}", want: "invalid MCPAuthToken"},
+		{name: "token with dollar", allow: true, token: mcpToken + "$", want: "invalid MCPAuthToken"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -422,6 +425,12 @@ func TestTurnMCPRefused(t *testing.T) {
 		{name: "url space", config: servers(server("ok", "https://gw.example/"+sentinel+" x")), want: "not an https URL"},
 		{name: "url not ASCII", config: servers(server("ok", "https://gw.example/"+sentinel+"é")), want: "not an https URL"},
 		{name: "url too long", config: servers(server("ok", "https://gw.example/"+sentinel+strings.Repeat("x", maxTurnMCPURL))), want: "url is longer than 1024 bytes"},
+		// Claude Code expands ${NAME} and ${NAME:-default} in a url from its own environment.
+		{name: "url variable", config: servers(server("ok", "https://gw.example/mcp/${HOME}/"+sentinel)), want: "url has a '$'"},
+		{name: "url variable default", config: servers(server("ok", "https://gw.example/mcp/${UNSET:-../"+sentinel+"}")), want: "url has a '$'"},
+		{name: "url variable in host", config: servers(server("ok", "https://${HOST}.example/"+sentinel)), want: "url has a '$'"},
+		{name: "url dollar", config: servers(server("ok", "https://gw.example/mcp/$"+sentinel)), want: "url has a '$'"},
+		{name: "id reserved", config: servers(ok, server("webagent", "https://gw.example/"+sentinel)), want: "id is a name Claude Code reserves"},
 		// The mcp refusal comes before an env one.
 		{name: "mcp before env", config: `{"env":{"PATH":"/x"},"mcp":{"servers":[]}}`, want: "mcp servers is empty", turnEnv: []string{"GIT_CONFIG_*"}},
 	} {
@@ -443,6 +452,34 @@ func TestTurnMCPRefused(t *testing.T) {
 			}
 			if left := dirEntries(t, h.mcpDir); len(left) != 0 {
 				t.Fatalf("config files written for a refused turn: %q", left)
+			}
+		})
+	}
+}
+
+// TestTurnMCPReservedIDs: every id Claude Code reserves as a server name is refused before claude
+// starts, and the error does not name it.
+func TestTurnMCPReservedIDs(t *testing.T) {
+	t.Parallel()
+	for id := range claudeReservedIDs {
+		t.Run(id, func(t *testing.T) {
+			t.Parallel()
+			if !dnsLabel(id) {
+				t.Fatalf("reserved id %q is not a DNS-1123 label: nothing reaches the check", id)
+			}
+			h := newMCPHarness(t, Config{})
+			setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+			s := startFor("uid", "e1", nil, "go")
+			s.Config = mcpConfigJSON(t, id, "https://gw.example/mcp")
+			err := h.Run(context.Background(), s, &recordingSink{t: t})
+			if !errors.Is(err, errTurnMCP) || !strings.Contains(err.Error(), "id is a name Claude Code reserves") {
+				t.Fatalf("Run = %v, want %v for a reserved id", err, errTurnMCP)
+			}
+			if strings.Contains(err.Error(), id) {
+				t.Fatalf("error %q names the id", err)
+			}
+			if got := starts(t, h); len(got) != 0 {
+				t.Fatalf("spawned %d processes", len(got))
 			}
 		})
 	}
@@ -470,6 +507,9 @@ func TestTurnMCPAccepted(t *testing.T) {
 		}()},
 		{name: "32-byte id", config: mcpConfigJSON(t, strings.Repeat("a", 31)+"9", "https://gw.example/mcp"), ids: []string{strings.Repeat("a", 31) + "9"}},
 		{name: "digits and hyphens", config: mcpConfigJSON(t, "0-a-1", "https://gw.example/mcp"), ids: []string{"0-a-1"}},
+		// Only the exact reserved names are refused.
+		{name: "near reserved ids", config: mcpConfigJSON(t, "webagent-1", "https://gw.example/mcp", "my-workspace", "https://gw.example/mcp"), ids: []string{"webagent-1", "my-workspace"}},
+		{name: "braces without dollar", config: mcpConfigJSON(t, "a", "https://gw.example/mcp/{x}"), ids: []string{"a"}},
 		{name: "1024-byte url", config: mcpConfigJSON(t, "a", long), ids: []string{"a"}},
 		{name: "explicit port and empty port", config: mcpConfigJSON(t, "a", "https://gw.example:443/mcp", "b", "https://gw.example:/mcp", "c", "https://[::1]/mcp"), ids: []string{"a", "b", "c"}},
 		{name: "last duplicate mcp member", config: []byte(`{"mcp":{"servers":[]},"mcp":{"servers":[{"id":"a","url":"https://gw.example/mcp"}]}}`), ids: []string{"a"}},

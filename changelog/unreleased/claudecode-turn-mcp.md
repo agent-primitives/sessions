@@ -8,6 +8,7 @@ category: Added
   harness then reports `turn_mcp`. Off by default. Each turn's servers go to a 0600 file in
   `TMPDIR`, outside the work dir, passed as `--mcp-config` with `--allowedTools mcp__<id>` for each
   server and removed when the turn ends. Each server gets `Authorization: Bearer <placeholder>`
-  for the runtime's egress to replace, so `Start.Config` holds no credential. A server Claude Code
-  does not report as connected is logged. See the
+  for the runtime's egress to replace, so `Start.Config` holds no credential. An `id` Claude Code
+  reserves as a server name and a `url` with a `$` are refused. A server Claude Code does not
+  report as connected is logged. See the
   [harness README](../../integrations/claudecode/README.md#per-turn-mcp-servers).

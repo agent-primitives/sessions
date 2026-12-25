@@ -168,11 +168,12 @@
 // refuses a Config that is not a JSON object. The "mcp" refusals come before any "env" refusal, and
 // their text never holds an id or a url. A file that cannot be written refuses the turn with a
 // fixed error, and the cause is logged. So does a temp directory replaced or removed after New
-// (TMPDIR renamed and another directory put at its path), since claude reads the file by that
-// path: every turn with servers is refused until the directory is put back or the harness
-// restarts. A directory replaced between that check and claude's start is not caught; the file is
-// still removed. With a duplicate "mcp" member, the last one is used. Retry and rerun rules are
-// those of the per-turn environment above.
+// (TMPDIR renamed and another directory put at its path), since claude reads the file by that path,
+// or moved into WorkDir (it, or a directory above it, with a symlink left at its path), since the
+// file would then be written where the turn's tools write: every turn with servers is refused until
+// the directory is put back or the harness restarts. A directory replaced or moved between that
+// check and claude's start is not caught; the file is still removed. With a duplicate "mcp" member,
+// the last one is used. Retry and rerun rules are those of the per-turn environment above.
 //
 // Credentials: the harness configures no model key. It passes ANTHROPIC_API_KEY or
 // ANTHROPIC_AUTH_TOKEN through from its own environment, where it must be a placeholder that the

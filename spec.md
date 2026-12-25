@@ -1928,8 +1928,8 @@ harness's capability.
 
   Its refusals name no id, URL or token, and come before any `env` refusal. A file it cannot write
   refuses the turn with a fixed error, as does a temp directory replaced or removed since the
-  harness started, since `claude` reads the file by its path. With a duplicate `mcp` member the last
-  one is used. Retry and rerun follow §12.4.
+  harness started, since `claude` reads the file by its path, or moved into the work dir since then.
+  With a duplicate `mcp` member the last one is used. Retry and rerun follow §12.4.
 
 ## 13. Placement and runtime contract
 

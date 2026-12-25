@@ -512,6 +512,90 @@ func TestTurnMCPTempDirReplaced(t *testing.T) {
 	}
 }
 
+// TestTurnMCPTempDirMovedIntoWorkDir: with AllowTurnMCP, a turn with MCP servers is refused, with
+// the fixed write error and before claude starts, once the temp directory New checked, or a
+// directory above it, was moved into the work dir with a symlink left at its path. The path still
+// names the same directory, but the file would be written inside the work dir. Nothing is written
+// there, and a turn with no "mcp" member runs as before. Moved back, turns with servers run again.
+func TestTurnMCPTempDirMovedIntoWorkDir(t *testing.T) {
+	t.Parallel()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, parent := filepath.Join(base, "work"), filepath.Join(base, "parent")
+	tmp := filepath.Join(parent, "tmp")
+	for _, dir := range []string{work, tmp} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := newMCPHarness(t, Config{WorkDir: work})
+	setMCPDir(t, h, tmp)
+	setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+	withMCP := mcpConfigJSON(t, "github", "https://gw.example/mcp/github")
+	n := 0
+	run := func(config []byte) error {
+		t.Helper()
+		n++
+		s := startFor("uid", fmt.Sprintf("e%d", n), nil, "go")
+		s.Config = config
+		return h.Run(context.Background(), s, &recordingSink{t: t})
+	}
+	move := func(from, to string) {
+		t.Helper()
+		if err := os.Rename(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		name  string
+		moved string // the directory moved into the work dir
+	}{
+		{name: "temp directory", moved: tmp},
+		{name: "directory above it", moved: parent},
+	} {
+		inWork := filepath.Join(work, filepath.Base(test.moved))
+		movedTmp := filepath.Join(inWork, strings.TrimPrefix(tmp, test.moved))
+		move(test.moved, inWork)
+		if err := os.Symlink(inWork, test.moved); err != nil {
+			t.Fatal(err)
+		}
+		before := len(starts(t, h))
+		err := run(withMCP)
+		// The error is fixed: the host journals it, so it names no directory.
+		if !errors.Is(err, errMCPConfigWrite) || err.Error() != errMCPConfigWrite.Error() {
+			t.Fatalf("%s moved into the work dir: Run with mcp = %v, want %v",
+				test.name, err, errMCPConfigWrite)
+		}
+		if got := starts(t, h); len(got) != before {
+			t.Fatalf("%s moved into the work dir: spawned %d processes, want %d",
+				test.name, len(got), before)
+		}
+		if left := dirEntries(t, movedTmp); len(left) != 0 {
+			t.Fatalf("%s moved into the work dir: files in it: %q", test.name, left)
+		}
+		if err := run([]byte(`{}`)); err != nil {
+			t.Fatalf("%s moved into the work dir: Run without mcp: %v", test.name, err)
+		}
+
+		if err := os.Remove(test.moved); err != nil {
+			t.Fatal(err)
+		}
+		move(inWork, test.moved)
+		if err := run(withMCP); err != nil {
+			t.Fatalf("%s moved back: Run with mcp: %v", test.name, err)
+		}
+		got := starts(t, h)
+		if f := mcpFlag(got[len(got)-1].Args); filepath.Dir(f) != tmp {
+			t.Fatalf("%s moved back: config file %q is not in %q", test.name, f, tmp)
+		}
+		if left := dirEntries(t, tmp); len(left) != 0 {
+			t.Fatalf("%s moved back: config files left after the turn: %q", test.name, left)
+		}
+	}
+}
+
 // TestTurnMCPFileRemovedAfterTempDirRenamed: a config file is removed from the directory it was
 // written to when the turn ends, even when that directory was renamed, and another put at its
 // path, while the turn ran.

@@ -30,8 +30,8 @@ var (
 )
 
 // errMCPConfigWrite refuses a turn whose MCP config file cannot be written, including when the
-// temp directory New checked no longer has its path (checkMCPDir). Its text is fixed; the cause,
-// which names the temp directory and file, is logged instead.
+// temp directory New checked no longer has its path or is now inside the work dir (checkMCPDir).
+// Its text is fixed; the cause, which names the temp directory and file, is logged instead.
 var errMCPConfigWrite = errors.New("claudecode: cannot write the turn's MCP config file")
 
 // errWorkDirReplaced refuses a turn with MCP servers whose work dir was replaced or removed, so it
@@ -748,7 +748,7 @@ func validMCPAuthToken(t string) bool {
 // would take reading the mount table.
 // It returns the resolved path, the one it checked, and the directory it named then: a symlink on
 // the way to TMPDIR, even one inside the work dir that a turn can retarget, does not move later
-// files (openMCPDir).
+// files (openMCPDir). checkMCPDir checks again before each file is written.
 func mcpConfigDir(work os.FileInfo) (string, os.FileInfo, error) {
 	dir, err := filepath.Abs(os.TempDir())
 	if err != nil {
@@ -765,17 +765,30 @@ func mcpConfigDir(work os.FileInfo) (string, os.FileInfo, error) {
 	if !dirInfo.IsDir() {
 		return "", nil, fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is not a directory; set TMPDIR to one", dir)
 	}
-	// realDir has no symlinks, so each lexical parent is the directory it is in.
-	for d := realDir; ; d = filepath.Dir(d) {
+	inside, err := inWorkDir(realDir, work)
+	if err != nil {
+		return "", nil, fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
+	}
+	if inside {
+		return "", nil, fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is inside WorkDir; set TMPDIR outside it", dir)
+	}
+	return realDir, dirInfo, nil
+}
+
+// inWorkDir reports whether dir, a path with no symlinks, or a directory above it is work,
+// compared by identity (os.SameFile). dir has no symlinks, so each lexical parent is the directory
+// it is in.
+func inWorkDir(dir string, work os.FileInfo) (bool, error) {
+	for d := dir; ; d = filepath.Dir(d) {
 		fi, err := os.Stat(d)
 		if err != nil {
-			return "", nil, fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
+			return false, err
 		}
 		if os.SameFile(fi, work) {
-			return "", nil, fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is inside WorkDir; set TMPDIR outside it", dir)
+			return true, nil
 		}
 		if filepath.Dir(d) == d {
-			return realDir, dirInfo, nil
+			return false, nil
 		}
 	}
 }
@@ -805,20 +818,34 @@ func openMCPDir(dir string, want os.FileInfo) (*os.Root, error) {
 
 // checkMCPDir reports whether the temp directory's path New checked (h.mcpDir) still names the
 // directory it opened there (h.mcpRoot, whose identity is h.mcpDirInfo), compared by identity
-// (os.SameFile). claude reads a turn's MCP config file by that path, but the harness writes it
-// through h.mcpRoot: a turn that can write above the temp directory could rename it and put another
-// directory in its place, and claude would then read whatever that directory holds under the
-// file's name. writeMCPConfig refuses the turn instead. Like checkWorkDir, the check comes before
-// the file is written and claude starts, so a directory replaced between the two is not caught;
-// the file is still removed (removeMCPConfig).
+// (os.SameFile), and whether that directory is still outside the work dir (h.workDir), checked as
+// mcpConfigDir checks it in New, after the symlinks now on that path. claude reads a turn's MCP
+// config file by that path, but the harness writes it through h.mcpRoot: a turn that can write
+// above the temp directory could rename it and put another directory in its place, and claude
+// would then read whatever that directory holds under the file's name; or it could move the
+// directory into the work dir and leave a symlink at its path, and the file would be written where
+// the turn's tools write. writeMCPConfig refuses the turn instead. Like checkWorkDir, the check
+// comes before the file is written and claude starts, so a directory replaced or moved between the
+// two is not caught; the file is still removed (removeMCPConfig).
 func (h *Harness) checkMCPDir() error {
-	fi, err := os.Stat(h.mcpDir)
+	realDir, err := filepath.EvalSymlinks(h.mcpDir)
+	var fi os.FileInfo
+	if err == nil {
+		fi, err = os.Stat(realDir)
+	}
 	if err == nil && !os.SameFile(fi, h.mcpDirInfo) {
 		err = errors.New("another directory has its path")
 	}
 	if err != nil {
 		return fmt.Errorf(
 			"the temp directory was replaced or removed after the harness started: %w", err)
+	}
+	inside, err := inWorkDir(realDir, h.workDir)
+	if err != nil {
+		return fmt.Errorf("the temp directory: %w", err)
+	}
+	if inside {
+		return errors.New("the temp directory was moved into the work dir after the harness started")
 	}
 	return nil
 }
@@ -863,9 +890,9 @@ type mcpConfigServer struct {
 // writeMCPConfig writes the turn's servers to a new file in the temp directory, through h.mcpRoot,
 // mode 0600, and returns its path under h.mcpDir. Each server gets an Authorization header with
 // the placeholder token: Claude Code then sends it on every request to the server and does no
-// OAuth discovery. It refuses the turn when h.mcpDir no longer names that directory (checkMCPDir).
-// The caller removes the file when the turn ends (removeMCPConfig); on error nothing is left
-// behind.
+// OAuth discovery. It refuses the turn when h.mcpDir no longer names that directory, or that
+// directory is now inside the work dir (checkMCPDir). The caller removes the file when the turn
+// ends (removeMCPConfig); on error nothing is left behind.
 func (h *Harness) writeMCPConfig(servers []mcpServer) (string, error) {
 	if err := h.checkMCPDir(); err != nil {
 		h.logger.Warn("claudecode: create the turn's MCP config file; refusing the turn",

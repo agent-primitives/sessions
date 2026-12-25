@@ -189,6 +189,13 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
   `deniedMcpServers`) can also drop a requested server, which the harness logs as `not_reported`.
 - The harness does not set `ENABLE_TOOL_SEARCH`, so Claude Code's default applies. To change it,
   add the variable to `HARNESS_CLAUDE_ENV_ALLOWLIST`.
+- Each later turn resumes the same Claude Code session (`--resume`), so the model can go on using
+  what an earlier turn showed it of a server's tools. Treat an `id` as a stable tool contract within
+  a session: keep the tool names and input schemas behind a reused `id` compatible with earlier
+  turns, and use a new `id` when a schema changes. In one report with Claude Code 2.1.345, a turn
+  reused an `id` after the server renamed a tool's required argument: Claude Code fetched the new
+  tool list, but the model was still given the earlier schema, so its call failed. A new `id`
+  avoided it. The harness does not check how a producer reuses an `id`.
 - A release before this one, or a node without `HARNESS_CLAUDE_ALLOW_TURN_MCP`, does not report
   `turn_mcp`. A release before this one ignores `mcp` and runs the turn with no MCP servers, so a
   producer sends `mcp` only to a harness that reports `turn_mcp`.

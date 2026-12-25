@@ -1898,6 +1898,14 @@ harness's capability.
   A harness that reports `turn_mcp` refuses an `mcp` member of any other shape. A `config` with no
   `mcp` member, one that is not a JSON object included, is outside this rule: the harness treats it
   as it would without the capability.
+- Server ids across turns (informative). `WIRE-17` makes an `id` unique in one turn's list and says
+  nothing about other turns of the session, and no harness or host checks how a producer reuses
+  one. An agent that keeps its context across turns can go on using what an earlier turn showed it
+  of a server's tools, so a producer treats an `id` as a stable tool contract within a session: it
+  keeps the tool names and input schemas behind a reused `id` compatible with earlier turns, and
+  uses a new `id` when a schema changes. In one report with Claude Code 2.1.345, a turn reused an
+  `id` after the server renamed a tool's required argument: Claude Code fetched the new tool list,
+  but the model was still given the earlier schema, so its call failed. A new `id` avoided it.
 - Credentials. `config` is durable and returned by `Replay` (`OPS-15`), so an entry carries no
   credential, which is why it has no headers, userinfo or query. That covers the whole `url`: a
   harness refuses userinfo, a query and a fragment, but cannot tell a token in the path

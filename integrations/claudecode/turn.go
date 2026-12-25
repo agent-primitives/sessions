@@ -107,6 +107,7 @@ type turn struct {
 	flag       string // --session-id or --resume
 	sessionID  string
 	forkFrom   string // with --session-id: the session the turn forks into sessionID
+	dir        string // where claude runs: WorkDir, or with MCP servers the resolved one (Run)
 	model      string
 	env        []string    // the process's environment for this turn (Harness.turnConfig)
 	mcp        []mcpServer // the turn's MCP servers (Harness.turnConfig)
@@ -173,7 +174,7 @@ func (t *turn) run(ctx context.Context, args []string, prompt string) error {
 	}
 	defer func() { _ = er.Close() }()
 	cmd := exec.Command(t.h.cfg.Binary, args...)
-	cmd.Dir = t.h.cfg.WorkDir
+	cmd.Dir = t.dir
 	cmd.Env = t.env
 	if cmd.Env == nil {
 		cmd.Env = []string{} // exec.Cmd passes a nil Env as the harness's whole environment

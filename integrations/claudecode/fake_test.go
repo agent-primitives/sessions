@@ -264,6 +264,12 @@ func newTestHarness(t *testing.T, cfg Config) *Harness {
 // setScenario writes the fake's scenario for the harness's next turn.
 func setScenario(t *testing.T, h *Harness, sc scenario) {
 	t.Helper()
+	setScenarioIn(t, h.cfg.WorkDir, sc)
+}
+
+// setScenarioIn writes the fake's scenario for the next turn that runs in dir.
+func setScenarioIn(t *testing.T, dir string, sc scenario) {
+	t.Helper()
 	if sc.Fixture != "" && !filepath.IsAbs(sc.Fixture) {
 		abs, err := filepath.Abs(filepath.Join("testdata", sc.Fixture))
 		if err != nil {
@@ -275,7 +281,7 @@ func setScenario(t *testing.T, h *Harness, sc scenario) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(h.cfg.WorkDir, scenarioFile), b, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, scenarioFile), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -283,7 +289,13 @@ func setScenario(t *testing.T, h *Harness, sc scenario) {
 // records returns what the fake recorded so far, across turns.
 func records(t *testing.T, h *Harness) []record {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(h.cfg.WorkDir, recordFile))
+	return recordsIn(t, h.cfg.WorkDir)
+}
+
+// recordsIn returns what the fake recorded so far in dir, across turns.
+func recordsIn(t *testing.T, dir string) []record {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, recordFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -309,8 +321,14 @@ func records(t *testing.T, h *Harness) []record {
 // starts returns the fake's start records: one per spawned process.
 func starts(t *testing.T, h *Harness) []record {
 	t.Helper()
+	return startsIn(t, h.cfg.WorkDir)
+}
+
+// startsIn returns the fake's start records in dir: one per process spawned there.
+func startsIn(t *testing.T, dir string) []record {
+	t.Helper()
 	var out []record
-	for _, r := range records(t, h) {
+	for _, r := range recordsIn(t, dir) {
 		if r.Event == "start" {
 			out = append(out, r)
 		}

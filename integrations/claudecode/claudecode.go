@@ -263,8 +263,11 @@ type Config struct {
 	TurnEnvAllowlist []string
 	// AllowTurnMCP lets a turn's Start.Config give that turn remote MCP servers (see the package
 	// doc), and makes Describe report Capabilities.TurnMCP. It needs MCPAuthToken, and a temp
-	// directory (TMPDIR) outside WorkDir. Off, the default, a turn whose Start.Config has an "mcp"
-	// member is refused.
+	// directory (TMPDIR) outside WorkDir. With it, New resolves WorkDir's symlinks once, and a turn
+	// with MCP servers runs in that resolved directory, so retargeting a symlink on the way to the
+	// work dir later does not move such a turn (that takes a restart). A turn with no servers runs
+	// in WorkDir as given, as before, so it follows a retargeted symlink. Off, the default, a turn
+	// whose Start.Config has an "mcp" member is refused.
 	AllowTurnMCP bool
 	// MCPAuthToken is the placeholder the harness sends to every per-turn MCP server as
 	// "Authorization: Bearer <MCPAuthToken>", for the runtime's egress to replace with the
@@ -292,6 +295,10 @@ type Harness struct {
 	turnEnv *envAllowlist // Config.TurnEnvAllowlist, validated; nil when the feature is off
 	mcpDir  string        // where per-turn MCP config files are written; set with AllowTurnMCP
 	logger  *slog.Logger
+
+	// mcpWorkDir is WorkDir with its symlinks resolved, where a turn with MCP servers runs; set
+	// with AllowTurnMCP.
+	mcpWorkDir string
 
 	// postResultGrace bounds how long the process may run after its result event before the
 	// harness interrupts it. drainGrace bounds how long the harness waits for stdout to close
@@ -383,7 +390,7 @@ func New(cfg Config) (*Harness, error) {
 	if err != nil {
 		return nil, err
 	}
-	var mcpDir string
+	var mcpDir, mcpWorkDir string
 	switch {
 	case cfg.AllowTurnMCP && cfg.MCPAuthToken == "":
 		return nil, errors.New("claudecode: AllowTurnMCP also requires MCPAuthToken")
@@ -393,7 +400,14 @@ func New(cfg Config) (*Harness, error) {
 		if !validMCPAuthToken(cfg.MCPAuthToken) {
 			return nil, fmt.Errorf("claudecode: invalid MCPAuthToken: want at most %d bytes of printable ASCII with no space or '$'", maxMCPAuthToken)
 		}
-		if mcpDir, err = mcpConfigDir(cfg.WorkDir); err != nil {
+		// Resolve the work dir's symlinks once, so a turn with MCP servers runs in the directory
+		// mcpConfigDir checks: a symlink on the way to it, even one inside it that a turn can
+		// retarget, does not move such a turn into the temp directory. cfg.WorkDir stays as
+		// configured, so a turn with no servers runs wherever it leads, as before.
+		if mcpWorkDir, err = filepath.EvalSymlinks(cfg.WorkDir); err != nil {
+			return nil, fmt.Errorf("claudecode: AllowTurnMCP: WorkDir: %w", err)
+		}
+		if mcpDir, err = mcpConfigDir(mcpWorkDir); err != nil {
 			return nil, err
 		}
 	}
@@ -423,6 +437,7 @@ func New(cfg Config) (*Harness, error) {
 		env:             env,
 		turnEnv:         turnEnv,
 		mcpDir:          mcpDir,
+		mcpWorkDir:      mcpWorkDir,
 		logger:          slog.Default(),
 		postResultGrace: defaultPostResult,
 		drainGrace:      defaultDrainGrace,
@@ -552,7 +567,9 @@ func (h *Harness) Run(ctx context.Context, s *api.Start, sink api.EventSink) err
 		return err
 	}
 	var mcpConfig string
+	dir := h.cfg.WorkDir
 	if len(servers) > 0 {
+		dir = h.mcpWorkDir
 		if mcpConfig, err = h.writeMCPConfig(servers); err != nil {
 			return err
 		}
@@ -568,6 +585,7 @@ func (h *Harness) Run(ctx context.Context, s *api.Start, sink api.EventSink) err
 		flag:       flag,
 		sessionID:  id,
 		forkFrom:   forkFrom,
+		dir:        dir,
 		model:      model,
 		env:        env,
 		mcp:        servers,

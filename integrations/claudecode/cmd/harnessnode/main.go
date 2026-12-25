@@ -22,7 +22,10 @@
 //     give that turn remote MCP servers in an "mcp" member (claudecode.Config.AllowTurnMCP), and
 //     Describe reports the turn_mcp capability. When false, a turn with an "mcp" member is refused.
 //     Either way, a Start.Config with no "mcp" member runs as before.
-//     TMPDIR, where each turn's MCP config file is written, must be outside the work dir.
+//     TMPDIR, where each turn's MCP config file is written, must be outside the work dir. When
+//     true, the node also resolves the symlinks in HARNESS_CLAUDE_WORKDIR and TMPDIR once, at
+//     startup, so retargeting a link later does not move the files or a turn with an "mcp"
+//     member. A turn without one runs in HARNESS_CLAUDE_WORKDIR as given.
 //   - HARNESS_CLAUDE_MCP_AUTH_TOKEN: the placeholder sent to every per-turn MCP server as
 //     "Authorization: Bearer <value>" (claudecode.Config.MCPAuthToken), for the runtime's egress to
 //     replace. Required when HARNESS_CLAUDE_ALLOW_TURN_MCP is true, refused otherwise. It must not

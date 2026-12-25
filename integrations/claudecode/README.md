@@ -158,8 +158,12 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
   is the work dir, however either is spelled (a symlink, another case, a bind mount of the work dir
   itself). It cannot tell when `TMPDIR` is a separate mount of a directory inside the work dir, so
   do not set it to one. The node resolves the symlinks in `TMPDIR` once, at startup, and writes
-  every file to the directory it checked, so retargeting a symlink later does not move them. A file
-  a crashed node leaves behind is not cleaned up later.
+  every file to the directory it checked, so retargeting a symlink later does not move them. It
+  resolves the symlinks in `HARNESS_CLAUDE_WORKDIR` the same way and runs each turn with an `mcp`
+  member in the directory it checked, so retargeting a symlink on the way to the work dir does not
+  move those turns; that takes a restart. A turn with no `mcp` member runs as before, in
+  `HARNESS_CLAUDE_WORKDIR` as given, so it follows a retargeted symlink. A file a crashed node
+  leaves behind is not cleaned up later.
 - Each server gets `Authorization: Bearer <HARNESS_CLAUDE_MCP_AUTH_TOKEN>`, as `claude` gets
   `ANTHROPIC_AUTH_TOKEN`: it must be a placeholder the runtime's egress replaces with the session's
   credential, since a tool in the turn can read the file. With the header set, Claude Code does no

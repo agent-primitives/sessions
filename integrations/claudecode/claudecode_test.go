@@ -942,7 +942,7 @@ func TestCancelledBeforeStart(t *testing.T) {
 		t.Fatalf("retry = %v", err)
 	}
 	// A ctx cancelled after begin, while the inputs are checked, still launches nothing.
-	tr := &turn{h: h, sink: &recordingSink{t: t}, sessionUID: "uid", flag: "--resume", sessionID: sessionID("uid", 0)}
+	tr := &turn{h: h, sink: &recordingSink{t: t}, sessionUID: "uid", flag: "--resume", sessionID: sessionID("uid", 0), dir: h.cfg.WorkDir}
 	if err := tr.run(ctx, h.args(tr.flag, tr.sessionID, "", "", "", nil), "go"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("run = %v", err)
 	}

@@ -679,12 +679,13 @@ func validMCPAuthToken(t string) bool {
 
 // mcpConfigDir returns the directory per-turn MCP config files are written to: the temp directory
 // (TMPDIR) with its symlinks resolved, which must be a directory and must not be, or be inside,
-// workDir. The work dir is where the turn's tools write and Claude Code looks for project
-// settings. Containment is checked by identity, not spelling: no directory on the resolved path
-// to TMPDIR, TMPDIR itself included, may be the work dir (os.SameFile), so another spelling of
-// the work dir (a different case on a case-insensitive file system, a bind mount of the work dir
-// itself) is caught too. A separate mount of a directory inside the work dir is not: none of the
-// directories on its path is the work dir, and telling would take reading the mount table.
+// workDir, which New has already resolved. The work dir is where the turn's tools write and
+// Claude Code looks for project settings. Containment is checked by identity, not spelling: no
+// directory on the resolved path to TMPDIR, TMPDIR itself included, may be the work dir
+// (os.SameFile), so another spelling of the work dir (a different case on a case-insensitive file
+// system, a bind mount of the work dir itself) is caught too. A separate mount of a directory
+// inside the work dir is not: none of the directories on its path is the work dir, and telling
+// would take reading the mount table.
 // It returns the resolved path, the one it checked: a symlink on the way to TMPDIR, even one
 // inside workDir that a turn can retarget, does not move later files.
 func mcpConfigDir(workDir string) (string, error) {

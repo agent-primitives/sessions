@@ -150,14 +150,16 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
   token. Without `HARNESS_CLAUDE_ALLOW_TURN_MCP`, a turn with an `mcp` member is refused. A
   `Start.Config` with no `mcp` member, one that is not a JSON object included, runs the turn as
   before with the setting on or off.
-- For each such turn the harness writes the servers to a new file in `TMPDIR`, mode 0600, and
-  passes it as `--mcp-config`, with `--allowedTools mcp__<id>` for each server, since
-  `acceptEdits` denies every MCP call without it. `--strict-mcp-config` stays, so the work dir
-  adds no server. The file is removed when the turn ends, a failed or cancelled turn included.
-  `TMPDIR` must be outside `HARNESS_CLAUDE_WORKDIR`; the node refuses to start otherwise. The node
-  resolves the symlinks in `TMPDIR` once, at startup, and writes every file to the directory it
-  checked, so retargeting a symlink later does not move them. A file a crashed node leaves behind
-  is not cleaned up later.
+- For each such turn the harness writes the servers to a new file in `TMPDIR`, mode 0600, and passes
+  it as `--mcp-config`, with `--allowedTools mcp__<id>` for each server, since `acceptEdits` denies
+  every MCP call without it. `--strict-mcp-config` stays, so the work dir adds no server. The file
+  is removed when the turn ends, a failed or cancelled turn included. `TMPDIR` must be a directory
+  outside `HARNESS_CLAUDE_WORKDIR`. The node refuses to start when `TMPDIR` or a directory above it
+  is the work dir, however either is spelled (a symlink, another case, a bind mount of the work dir
+  itself). It cannot tell when `TMPDIR` is a separate mount of a directory inside the work dir, so
+  do not set it to one. The node resolves the symlinks in `TMPDIR` once, at startup, and writes
+  every file to the directory it checked, so retargeting a symlink later does not move them. A file
+  a crashed node leaves behind is not cleaned up later.
 - Each server gets `Authorization: Bearer <HARNESS_CLAUDE_MCP_AUTH_TOKEN>`, as `claude` gets
   `ANTHROPIC_AUTH_TOKEN`: it must be a placeholder the runtime's egress replaces with the session's
   credential, since a tool in the turn can read the file. With the header set, Claude Code does no

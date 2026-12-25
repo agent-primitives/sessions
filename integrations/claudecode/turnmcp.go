@@ -420,10 +420,15 @@ func validMCPAuthToken(t string) bool {
 }
 
 // mcpConfigDir returns the directory per-turn MCP config files are written to: the temp directory
-// (TMPDIR) with its symlinks resolved, which must exist and must not be, or be inside, workDir,
-// after symlinks on both. The work dir is where the turn's tools write and Claude Code looks for
-// project settings. It returns the resolved path, the one it checked: a symlink on the way to
-// TMPDIR, even one inside workDir that a turn can retarget, does not move later files.
+// (TMPDIR) with its symlinks resolved, which must be a directory and must not be, or be inside,
+// workDir. The work dir is where the turn's tools write and Claude Code looks for project
+// settings. Containment is checked by identity, not spelling: no directory on the resolved path
+// to TMPDIR, TMPDIR itself included, may be the work dir (os.SameFile), so another spelling of
+// the work dir (a different case on a case-insensitive file system, a bind mount of the work dir
+// itself) is caught too. A separate mount of a directory inside the work dir is not: none of the
+// directories on its path is the work dir, and telling would take reading the mount table.
+// It returns the resolved path, the one it checked: a symlink on the way to TMPDIR, even one
+// inside workDir that a turn can retarget, does not move later files.
 func mcpConfigDir(workDir string) (string, error) {
 	dir, err := filepath.Abs(os.TempDir())
 	if err != nil {
@@ -433,14 +438,30 @@ func mcpConfigDir(workDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
 	}
-	realWork, err := filepath.EvalSymlinks(workDir)
+	fi, err := os.Stat(realDir)
+	if err != nil {
+		return "", fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is not a directory; set TMPDIR to one", dir)
+	}
+	work, err := os.Stat(workDir)
 	if err != nil {
 		return "", fmt.Errorf("claudecode: AllowTurnMCP: WorkDir: %w", err)
 	}
-	if rel, err := filepath.Rel(realWork, realDir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is inside WorkDir; set TMPDIR outside it", dir)
+	// realDir has no symlinks, so each lexical parent is the directory it is in.
+	for d := realDir; ; d = filepath.Dir(d) {
+		fi, err := os.Stat(d)
+		if err != nil {
+			return "", fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
+		}
+		if os.SameFile(fi, work) {
+			return "", fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is inside WorkDir; set TMPDIR outside it", dir)
+		}
+		if filepath.Dir(d) == d {
+			return realDir, nil
+		}
 	}
-	return realDir, nil
 }
 
 // mcpConfigFile is Claude Code's --mcp-config file shape.

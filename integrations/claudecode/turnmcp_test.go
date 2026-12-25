@@ -117,7 +117,8 @@ func TestTurnMCPNewValidation(t *testing.T) {
 }
 
 // TestTurnMCPConfigDir: config files go to the temp directory with its symlinks resolved, which
-// New refuses inside WorkDir. Not parallel: it sets TMPDIR.
+// New refuses when it or a directory above it is WorkDir, however spelled, or when it is not a
+// directory. Not parallel: it sets TMPDIR.
 func TestTurnMCPConfigDir(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -140,6 +141,10 @@ func TestTurnMCPConfigDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	file := filepath.Join(outside, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg := Config{Binary: exe, WorkDir: work, PermissionMode: "dontAsk", AllowTurnMCP: true, MCPAuthToken: mcpToken}
 	for _, test := range []struct {
 		name, tmpdir, want string
@@ -150,6 +155,7 @@ func TestTurnMCPConfigDir(t *testing.T) {
 		{name: "inside", tmpdir: inside, want: "is inside WorkDir"},
 		{name: "symlink to inside", tmpdir: link, want: "is inside WorkDir"},
 		{name: "missing", tmpdir: filepath.Join(outside, "missing"), want: "temp directory"},
+		{name: "not a directory", tmpdir: file, want: "is not a directory"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv("TMPDIR", test.tmpdir)
@@ -193,6 +199,24 @@ func TestTurnMCPConfigDir(t *testing.T) {
 	if left := dirEntries(t, inside); len(left) != 0 {
 		t.Fatalf("config files in the work dir: %q", left)
 	}
+
+	// On a case-insensitive file system, another case of the work dir names the work dir.
+	t.Run("work dir in another case", func(t *testing.T) {
+		parent := t.TempDir()
+		work := filepath.Join(parent, "work")
+		if err := os.MkdirAll(filepath.Join(work, "tmp"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(parent, "WORK")); err != nil {
+			t.Skip("the file system is case-sensitive")
+		}
+		t.Setenv("TMPDIR", filepath.Join(parent, "WORK", "tmp"))
+		cfg := cfg
+		cfg.WorkDir = work
+		if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "is inside WorkDir") {
+			t.Fatalf("New = %v, want an error containing %q", err, "is inside WorkDir")
+		}
+	})
 }
 
 func TestTurnMCPArgs(t *testing.T) {

@@ -104,28 +104,17 @@ type mcpServer struct {
 // than run it without the servers it asks for, and is validated with it. The "mcp" refusals come
 // before any "env" refusal, so the same Config always gets the same error.
 //
-// json.Unmarshal also refuses a JSON object nested more than 10000 levels deep, which does not
-// show it has no "mcp" member, so a Config it refuses is read again with no depth limit
-// (jsonMemberDeep) for its "mcp" member alone. Its "env" member is not read: TurnEnvAllowlist
-// refuses such a Config, as before, with an error that says it is nested too deeply to read.
+// The "mcp" member is found with jsonMemberDeep, which allocates nothing per member, so a turn
+// pays for decoding every member into a map only when TurnEnvAllowlist is set. jsonMemberDeep has
+// no depth limit, unlike json.Unmarshal, which refuses a JSON object nested more than 10000 levels
+// deep: that does not show it has no "mcp" member, so such a Config is still read for one. Its
+// "env" member is not read: TurnEnvAllowlist refuses such a Config, as before, with an error that
+// says it is nested too deeply to read.
 func (h *Harness) turnConfig(config []byte) ([]string, []mcpServer, error) {
 	if len(config) == 0 {
 		return h.env, nil, nil
 	}
-	// A map, not a struct: encoding/json matches struct field names case-insensitively, and only
-	// "env" and "mcp" exactly are this harness's members. With a duplicate member, the last one
-	// is used.
-	var members map[string]json.RawMessage
-	err := json.Unmarshal(config, &members)
-	isObject := err == nil && members != nil
-	var rawMCP json.RawMessage
-	var hasMCP, deepObject bool
-	switch {
-	case isObject:
-		rawMCP, hasMCP = members["mcp"]
-	case err != nil:
-		rawMCP, hasMCP, deepObject = jsonMemberDeep(config, "mcp")
-	}
+	rawMCP, hasMCP, isObject := jsonMemberDeep(config, "mcp")
 	var servers []mcpServer
 	if hasMCP {
 		if !h.cfg.AllowTurnMCP {
@@ -136,12 +125,17 @@ func (h *Harness) turnConfig(config []byte) ([]string, []mcpServer, error) {
 			return nil, nil, err
 		}
 	}
-	switch {
-	case h.turnEnv == nil:
+	if h.turnEnv == nil {
 		return h.env, servers, nil
-	case deepObject:
-		return nil, nil, fmt.Errorf("%w: Config is a JSON object nested too deeply to read", errTurnEnv)
-	case !isObject:
+	}
+	// A map, not a struct: encoding/json matches struct field names case-insensitively, and only
+	// "env" and "mcp" exactly are this harness's members. With a duplicate member, the last one
+	// is used.
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(config, &members); err != nil || members == nil {
+		if isObject {
+			return nil, nil, fmt.Errorf("%w: Config is a JSON object nested too deeply to read", errTurnEnv)
+		}
 		return nil, nil, fmt.Errorf("%w: Config is not a JSON object", errTurnEnv)
 	}
 	env, err := h.turnEnvFrom(members)
@@ -155,12 +149,11 @@ func (h *Harness) turnConfig(config []byte) ([]string, []mcpServer, error) {
 // into a map[string]json.RawMessage but with no depth limit: the last value of a repeated name,
 // and none when raw is not a single JSON object. object reports whether raw is a single JSON
 // object. json.Unmarshal refuses a value nested more than 10000 levels deep, which RFC 8259
-// allows, but that does not show raw has no such member.
+// allows, but that does not show raw has no such member. name must be ASCII (jsonNameIs).
 //
 // It checks raw with jsonWalker, which allocates a byte per open array or object and nothing per
-// value; only a name with an escape is decoded. A Config json.Unmarshal refuses so costs fewer
-// allocations than one it accepts, which gets a map entry per member. The value returned is a
-// slice of raw.
+// value, and compares each member name with name without decoding it, so it allocates nothing per
+// member either. The value returned is a slice of raw.
 func jsonMemberDeep(raw []byte, name string) (value json.RawMessage, found, object bool) {
 	w := jsonWalker{raw: raw}
 	w.space()
@@ -198,13 +191,42 @@ func jsonMemberDeep(raw []byte, name string) (value json.RawMessage, found, obje
 	return value, found, true
 }
 
-// jsonNameIs reports whether key, a valid JSON string, decodes to name.
+// jsonNameIs reports whether key, a valid JSON string, decodes to name, which must be ASCII. It
+// decodes nothing and allocates nothing. Every byte of key from 0x80 up, and every \u escape of a
+// code point from 0x80 up, decodes to a non-ASCII character, an invalid byte or unpaired surrogate
+// to U+FFFD as encoding/json does, so none matches a byte of name.
 func jsonNameIs(key []byte, name string) bool {
-	if !bytes.ContainsRune(key, '\\') {
-		return string(key[1:len(key)-1]) == name
+	s, n := key[1:len(key)-1], 0
+	for i := 0; i < len(s); i, n = i+1, n+1 {
+		c := s[i]
+		if c == '\\' {
+			i++
+			switch s[i] {
+			case 'b':
+				c = '\b'
+			case 'f':
+				c = '\f'
+			case 'n':
+				c = '\n'
+			case 'r':
+				c = '\r'
+			case 't':
+				c = '\t'
+			case 'u':
+				r, _ := uEscape(s[i-1:])
+				if r >= 0x80 {
+					return false
+				}
+				c, i = byte(r), i+4
+			default: // '"', '\\' or '/'
+				c = s[i]
+			}
+		}
+		if c >= 0x80 || n == len(name) || name[n] != c {
+			return false
+		}
 	}
-	var s string
-	return json.Unmarshal(key, &s) == nil && s == name
+	return n == len(name)
 }
 
 // jsonWalker checks JSON text as json.Valid does but with no depth limit: it tracks open arrays

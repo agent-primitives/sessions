@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -740,6 +741,88 @@ func TestJSONMemberDeepAllocs(t *testing.T) {
 	}
 	if allocs > 1000 {
 		t.Fatalf("jsonMemberDeep made %.0f allocations, want at most 1000", allocs)
+	}
+}
+
+// TestJSONNameIs: jsonNameIs compares a member name, escapes included, as json.Unmarshal decodes
+// it, for ASCII names.
+func TestJSONNameIs(t *testing.T) {
+	t.Parallel()
+	keys := []string{
+		`""`, `"mcp"`, `"mc"`, `"mcpp"`, `"MCP"`, `"\u006dcp"`, `"m\u0063p"`, `"\u006D\u0063\u0070"`,
+		`"\u004dcp"`, `"mc\u0070x"`, `"\u006dc"`, `"\u00e9"`, `"\ud800"`, `"\udc00cp"`, `"\ud83d\ude00"`,
+		`"é"`, "\"\xff\"", "\"m\xffcp\"", `"a\"b"`, `"a\\b"`, `"a\/b"`, `"a/b"`, `"\b\f\n\r\t"`,
+		`"\u0000"`, `"\u007f"`, `"\u0080"`, `"\u0061\u0022b"`,
+	}
+	names := []string{"mcp", "", "mc", "a\"b", "a\\b", "a/b", "\b\f\n\r\t", "\x00", "\x7f", "MCP"}
+	for _, key := range keys {
+		var decoded string
+		if err := json.Unmarshal([]byte(key), &decoded); err != nil {
+			t.Fatalf("test key %s is not a JSON string: %v", key, err)
+		}
+		for _, name := range names {
+			if got, want := jsonNameIs([]byte(key), name), decoded == name; got != want {
+				t.Errorf("jsonNameIs(%s, %q) = %v, want %v", key, name, got, want)
+			}
+		}
+	}
+}
+
+// TestTurnConfigLargeIgnored: a 4 MiB Start.Config of members the harness ignores costs a turn a
+// few allocations when TurnEnvAllowlist is unset, not a map entry per member, whether AllowTurnMCP
+// is set or not. Not parallel: AllocsPerRun and MemStats count every goroutine's.
+func TestTurnConfigLargeIgnored(t *testing.T) {
+	const size = 4 << 20
+	repeat := func(item string) []byte {
+		b := []byte(`{`)
+		for i := 0; len(b) < size; i++ {
+			if i > 0 {
+				b = append(b, ',')
+			}
+			b = append(b, strings.ReplaceAll(item, "%d", fmt.Sprint(i))...)
+		}
+		return append(b, '}')
+	}
+	for _, test := range []struct {
+		name   string
+		config []byte
+	}{
+		{name: "members", config: repeat(`"x%d":0`)},
+		{name: "repeated member", config: repeat(`"x":0`)},
+		{name: "escaped names", config: repeat(`"\u006d\u0063x%d":0`)},
+		{name: "near mcp", config: repeat(`"m\u0063p%d":"mcp"`)},
+		{name: "nested values", config: repeat(`"x%d":{"a":[1,"s",null,{"b":true}],"mcp":{}}`)},
+	} {
+		if !json.Valid(test.config) {
+			t.Fatalf("%s: test input is not valid JSON", test.name)
+		}
+		for _, mcpOn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/mcp=%t", test.name, mcpOn), func(t *testing.T) {
+				var h *Harness
+				if mcpOn {
+					h = newMCPHarness(t, Config{})
+				} else {
+					h = newTestHarness(t, Config{})
+				}
+				var env []string
+				var servers []mcpServer
+				var err error
+				allocs := testing.AllocsPerRun(1, func() { env, servers, err = h.turnConfig(test.config) })
+				if err != nil || servers != nil || !slices.Equal(env, h.env) {
+					t.Fatalf("turnConfig = %d vars, %v, %v; want h.env, no servers", len(env), servers, err)
+				}
+				if allocs > 100 {
+					t.Fatalf("turnConfig made %.0f allocations, want at most 100", allocs)
+				}
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				_, _, _ = h.turnConfig(test.config)
+				runtime.ReadMemStats(&after)
+				if n := after.TotalAlloc - before.TotalAlloc; n > 1<<20 {
+					t.Fatalf("turnConfig allocated %d bytes, want at most 1 MiB", n)
+				}
+			})
+		}
 	}
 }
 

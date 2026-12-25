@@ -858,11 +858,9 @@ func (h *Harness) checkMCPDir() error {
 // next turn would run where its MCP config file is written. Only a turn with servers is checked:
 // one with no "mcp" member writes no config file and runs in WorkDir as configured, as before. The
 // check comes before the config file is written and claude starts, so a directory replaced between
-// the two is not caught.
+// the two is not caught. Run calls it only for a turn with servers, which needs AllowTurnMCP, so
+// New has set h.workDir.
 func (h *Harness) checkWorkDir() error {
-	if h.workDir == nil {
-		return nil
-	}
 	fi, err := os.Stat(h.mcpWorkDir)
 	if err == nil && os.SameFile(fi, h.workDir) {
 		return nil

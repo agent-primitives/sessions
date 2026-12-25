@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -628,6 +629,186 @@ func TestJSONHead(t *testing.T) {
 	arr, err := jsonArrayHead([]byte(`[1,2,3,4]`), 2)
 	if err != nil || len(arr) != 3 || string(arr[2]) != "3" {
 		t.Errorf("jsonArrayHead past the bound = %q, %v; want 1, 2, 3", arr, err)
+	}
+}
+
+// maxJSONDepth is how deep encoding/json nests: json.Unmarshal refuses a value nested deeper.
+const maxJSONDepth = 10000
+
+// TestJSONMemberDeep: jsonMemberDeep finds a member as json.Unmarshal into a
+// map[string]json.RawMessage does, on fixed and random inputs json.Unmarshal can read, and also
+// past json.Unmarshal's depth limit.
+func TestJSONMemberDeep(t *testing.T) {
+	t.Parallel()
+	// want is what json.Unmarshal finds: the member's value, compacted, whether it is there and
+	// whether raw is a JSON object.
+	want := func(raw string) (string, bool, bool) {
+		var m map[string]json.RawMessage
+		if json.Unmarshal([]byte(raw), &m) != nil || m == nil {
+			return "", false, false
+		}
+		v, ok := m["mcp"]
+		if !ok {
+			return "", false, true
+		}
+		return string(compact(t, v)), true, true
+	}
+	check := func(raw string) {
+		t.Helper()
+		wantV, wantOK, wantObject := want(raw)
+		v, ok, object := jsonMemberDeep([]byte(raw), "mcp")
+		if object != wantObject {
+			t.Errorf("jsonMemberDeep(%q) object = %v, want %v", raw, object, wantObject)
+		}
+		var gotV string
+		if ok {
+			gotV = string(compact(t, v))
+			if !bytes.Equal(v, bytes.TrimSpace(v)) {
+				t.Errorf("jsonMemberDeep(%q) = %q, with whitespace around it", raw, v)
+			}
+		}
+		if ok != wantOK || gotV != wantV {
+			t.Errorf("jsonMemberDeep(%q) = %q, %v; json.Unmarshal finds %q, %v", raw, gotV, ok, wantV, wantOK)
+		}
+	}
+	for _, raw := range []string{
+		``, ` `, `null`, `"mcp"`, `1`, `[{"mcp":1}]`, `{}`, ` { } `, `{"mcp":1}`, ` { "mcp" : [ 1 , 2 ] } `,
+		`{"a":[1,{"b":null}],"mcp":"x"}`, `{"mcp":1,"mcp":2}`, `{"m\u0063p":true}`, `{"MCP":1}`,
+		`{"mcp\u0000":1}`, `{"a":"]}\"","mcp":2}`, `{"a":{},"b":[],"mcp":{}}`, `{"mcp":[[[]]],"b":{"c":{}}}`,
+		`{"mcp":[{"a":[]}]}`, "{\t\"mcp\"\n:\r1 }\n", `{"mcp":null}`, `{"mcp":"a\"b"}`, `{"mcp":"\ud800"}`,
+		"{\"mcp\":\"\xff\"}", `{"mcp":-1.5e+3}`,
+		`{`, `}`, `{"mcp":1`, `{"mcp":1}}`, `{"mcp":1} x`, `{"mcp":1}{}`, `{"mcp":}`, `{"mcp" 1}`,
+		`{"mcp":1,}`, `{,"mcp":1}`, `{"mcp":[1,]}`, `{"mcp":[,1]}`, `{"mcp":[1 2]}`, `{"mcp":{"a" 1}}`,
+		`{"mcp":{"a":1,}}`, `{"mcp":{1:2}}`, `{"mcp":[1}`, `{"mcp":{"a":1]}`, `{"mcp":tru}`,
+		`{"mcp":truex}`, `{"mcp":01}`, `{"mcp":-}`, `{"mcp":1.}`, `{"mcp":1e}`, `{"mcp":"a\\"}`,
+		`{"mcp":"a\q"}`, `{"mcp":"\u12"}`, "{\"mcp\":\"a\x01\"}", `{"mcp":"open}`, `{"mcp":nul}`,
+		"{\f\"mcp\":1}", `{"mcp":[1]]}`, `{"mcp":{}}}`, `{"mcp":"a"` + "\x00" + `}`, "\ufeff{\"mcp\":1}",
+	} {
+		check(raw)
+	}
+	// Random strings of JSON tokens and their pieces.
+	tokens := []string{
+		`{`, `}`, `[`, `]`, `"mcp"`, `"a"`, `:`, `,`, `1`, ` `, "\n", `"`, `\`, `true`, `t`, `null`, `-`, `+`,
+		`.`, `e`, `E`, `0`, `u`, `00a`, `/`, "\x01", "\xc3\xa9", `\u0061`,
+	}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 50000 {
+		var b strings.Builder
+		b.WriteString(`{`)
+		for range rng.IntN(10) {
+			b.WriteString(tokens[rng.IntN(len(tokens))])
+		}
+		check(b.String())
+	}
+
+	// Past json.Unmarshal's depth limit, 10000.
+	deep := strings.Repeat("[", maxJSONDepth) + strings.Repeat("]", maxJSONDepth)
+	for _, test := range []struct {
+		raw, want  string
+		ok, object bool
+	}{
+		{raw: `{"meta":` + deep + `,"mcp":{"servers":[]}}`, want: `{"servers":[]}`, ok: true, object: true},
+		{raw: `{"mcp":1,"meta":{"a":` + deep + `}}`, want: `1`, ok: true, object: true},
+		{raw: `{"meta":` + deep + `}`, object: true},
+		{raw: deep},
+		{raw: `{"meta":` + deep + `,"mcp":1` + `}x`},
+		{raw: `{"meta":` + strings.Replace(deep, "]", "}", 1) + `,"mcp":1}`},
+		{raw: `{"meta":` + deep[:len(deep)-1] + `,"mcp":1}`},
+	} {
+		var m map[string]json.RawMessage
+		if json.Unmarshal([]byte(test.raw), &m) == nil {
+			t.Fatal("json.Unmarshal reads a test input; it is not past its depth limit")
+		}
+		v, ok, object := jsonMemberDeep([]byte(test.raw), "mcp")
+		if ok != test.ok || string(v) != test.want || object != test.object {
+			t.Errorf("jsonMemberDeep(%.40s...) = %q, %v, %v; want %q, %v, %v", test.raw, v, ok, object, test.want, test.ok, test.object)
+		}
+	}
+}
+
+// TestJSONMemberDeepAllocs: reading a 4 MiB Config past json.Unmarshal's depth limit allocates
+// for the nesting, not per value. Not parallel: AllocsPerRun counts every goroutine's.
+func TestJSONMemberDeepAllocs(t *testing.T) {
+	const size = 4 << 20
+	values := strings.Repeat(`1,"s",{"a":null},`, (size-2*maxJSONDepth)/17)
+	raw := []byte(`{"meta":` + strings.Repeat("[", maxJSONDepth) + values + `0` + strings.Repeat("]", maxJSONDepth) + `,"mcp":2}`)
+	var v json.RawMessage
+	var ok bool
+	allocs := testing.AllocsPerRun(1, func() { v, ok, _ = jsonMemberDeep(raw, "mcp") })
+	if !ok || string(v) != "2" {
+		t.Fatalf("jsonMemberDeep = %q, %v; want 2, true", v, ok)
+	}
+	if allocs > 1000 {
+		t.Fatalf("jsonMemberDeep made %.0f allocations, want at most 1000", allocs)
+	}
+}
+
+// TestTurnMCPDeepConfig: a Start.Config nested past json.Unmarshal's depth limit is read for its
+// "mcp" member like any other Config, and still refused by TurnEnvAllowlist, as nested too deeply
+// to read rather than as not a JSON object.
+func TestTurnMCPDeepConfig(t *testing.T) {
+	t.Parallel()
+	meta := `"meta":` + strings.Repeat("[", maxJSONDepth) + strings.Repeat("]", maxJSONDepth)
+	valid := `"mcp":{"servers":[{"id":"github","url":"https://gw.example/mcp/github"}]}`
+	for _, test := range []struct {
+		name    string
+		config  string
+		mcpOff  bool
+		turnEnv []string
+		want    error  // nil when the turn runs
+		wantMsg string // text the error ends with, if any
+		wantMCP string // the server the turn gets, if any
+	}{
+		{name: "mcp", config: `{` + meta + `,` + valid + `}`, wantMCP: "github"},
+		{name: "invalid mcp", config: `{` + meta + `,"mcp":{"servers":[]}}`, want: errTurnMCP},
+		{name: "mcp off", config: `{` + meta + `,` + valid + `}`, mcpOff: true, want: errTurnMCPOff},
+		{name: "no mcp", config: `{` + meta + `}`},
+		{name: "no mcp off", config: `{` + meta + `}`, mcpOff: true},
+		{name: "not json", config: `{` + meta + `,` + valid + `,}`},
+		{
+			name: "env on", config: `{` + meta + `}`, turnEnv: []string{"GIT_CONFIG_*"},
+			want: errTurnEnv, wantMsg: ": Config is a JSON object nested too deeply to read",
+		},
+		{
+			name: "env on not json", config: `{` + meta + `,}`, turnEnv: []string{"GIT_CONFIG_*"},
+			want: errTurnEnv, wantMsg: ": Config is not a JSON object",
+		},
+		{name: "invalid mcp before env", config: `{` + meta + `,"mcp":{}}`, turnEnv: []string{"GIT_CONFIG_*"}, want: errTurnMCP},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := Config{TurnEnvAllowlist: test.turnEnv}
+			var h *Harness
+			if test.mcpOff {
+				h = newTestHarness(t, cfg)
+			} else {
+				h = newMCPHarness(t, cfg)
+			}
+			setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+			s := startFor("uid", "e1", nil, "go")
+			s.Config = []byte(test.config)
+			err := h.Run(context.Background(), s, &recordingSink{t: t})
+			got := starts(t, h)
+			if test.want != nil {
+				if !errors.Is(err, test.want) || !strings.HasSuffix(err.Error(), test.wantMsg) {
+					t.Fatalf("Run = %v, want %v ending %q", err, test.want, test.wantMsg)
+				}
+				if len(got) != 0 {
+					t.Fatalf("spawned %d processes", len(got))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 {
+				t.Fatalf("spawned %d processes, want 1", len(got))
+			}
+			hasTool := slices.Contains(got[0].Args, "mcp__"+test.wantMCP)
+			if (test.wantMCP != "") != hasTool || (test.wantMCP != "") != (mcpFlag(got[0].Args) != "") {
+				t.Fatalf("args = %q, want MCP server %q", got[0].Args, test.wantMCP)
+			}
+		})
 	}
 }
 

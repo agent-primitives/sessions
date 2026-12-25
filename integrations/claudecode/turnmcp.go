@@ -103,6 +103,11 @@ type mcpServer struct {
 // JSON object with an "mcp" member refuses the turn without AllowTurnMCP (errTurnMCPOff), rather
 // than run it without the servers it asks for, and is validated with it. The "mcp" refusals come
 // before any "env" refusal, so the same Config always gets the same error.
+//
+// json.Unmarshal also refuses a JSON object nested more than 10000 levels deep, which does not
+// show it has no "mcp" member, so a Config it refuses is read again with no depth limit
+// (jsonMemberDeep) for its "mcp" member alone. Its "env" member is not read: TurnEnvAllowlist
+// refuses such a Config, as before, with an error that says it is nested too deeply to read.
 func (h *Harness) turnConfig(config []byte) ([]string, []mcpServer, error) {
 	if len(config) == 0 {
 		return h.env, nil, nil
@@ -111,30 +116,259 @@ func (h *Harness) turnConfig(config []byte) ([]string, []mcpServer, error) {
 	// "env" and "mcp" exactly are this harness's members. With a duplicate member, the last one
 	// is used.
 	var members map[string]json.RawMessage
-	if err := json.Unmarshal(config, &members); err != nil || members == nil {
-		if h.turnEnv != nil {
-			return nil, nil, fmt.Errorf("%w: Config is not a JSON object", errTurnEnv)
-		}
-		return h.env, nil, nil // not read: it has no "mcp" member
+	err := json.Unmarshal(config, &members)
+	isObject := err == nil && members != nil
+	var rawMCP json.RawMessage
+	var hasMCP, deepObject bool
+	switch {
+	case isObject:
+		rawMCP, hasMCP = members["mcp"]
+	case err != nil:
+		rawMCP, hasMCP, deepObject = jsonMemberDeep(config, "mcp")
 	}
 	var servers []mcpServer
-	if raw, ok := members["mcp"]; ok {
+	if hasMCP {
 		if !h.cfg.AllowTurnMCP {
 			return nil, nil, errTurnMCPOff
 		}
 		var err error
-		if servers, err = turnMCPFrom(raw); err != nil {
+		if servers, err = turnMCPFrom(rawMCP); err != nil {
 			return nil, nil, err
 		}
 	}
-	if h.turnEnv == nil {
+	switch {
+	case h.turnEnv == nil:
 		return h.env, servers, nil
+	case deepObject:
+		return nil, nil, fmt.Errorf("%w: Config is a JSON object nested too deeply to read", errTurnEnv)
+	case !isObject:
+		return nil, nil, fmt.Errorf("%w: Config is not a JSON object", errTurnEnv)
 	}
 	env, err := h.turnEnvFrom(members)
 	if err != nil {
 		return nil, nil, err
 	}
 	return env, servers, nil
+}
+
+// jsonMemberDeep returns the value of the member named name of raw, as json.Unmarshal decodes raw
+// into a map[string]json.RawMessage but with no depth limit: the last value of a repeated name,
+// and none when raw is not a single JSON object. object reports whether raw is a single JSON
+// object. json.Unmarshal refuses a value nested more than 10000 levels deep, which RFC 8259
+// allows, but that does not show raw has no such member.
+//
+// It checks raw with jsonWalker, which allocates a byte per open array or object and nothing per
+// value; only a name with an escape is decoded. A Config json.Unmarshal refuses so costs fewer
+// allocations than one it accepts, which gets a map entry per member. The value returned is a
+// slice of raw.
+func jsonMemberDeep(raw []byte, name string) (value json.RawMessage, found, object bool) {
+	w := jsonWalker{raw: raw}
+	w.space()
+	if !w.next('{') {
+		return nil, false, false
+	}
+	w.space()
+	if !w.next('}') {
+		for {
+			key, ok := w.key()
+			if !ok {
+				return nil, false, false
+			}
+			w.space()
+			start := w.i
+			if !w.value() {
+				return nil, false, false
+			}
+			if jsonNameIs(key, name) {
+				value, found = raw[start:w.i], true
+			}
+			w.space()
+			if w.next('}') {
+				break
+			}
+			if !w.next(',') {
+				return nil, false, false
+			}
+		}
+	}
+	w.space()
+	if w.i != len(raw) {
+		return nil, false, false
+	}
+	return value, found, true
+}
+
+// jsonNameIs reports whether key, a valid JSON string, decodes to name.
+func jsonNameIs(key []byte, name string) bool {
+	if !bytes.ContainsRune(key, '\\') {
+		return string(key[1:len(key)-1]) == name
+	}
+	var s string
+	return json.Unmarshal(key, &s) == nil && s == name
+}
+
+// jsonWalker checks JSON text as json.Valid does but with no depth limit: it tracks open arrays
+// and objects in stack, a byte each, and allocates nothing else.
+type jsonWalker struct {
+	raw   []byte
+	i     int
+	stack []byte // '{' or '[' for each open object or array
+}
+
+// space moves past whitespace.
+func (w *jsonWalker) space() {
+	for w.i < len(w.raw) && strings.IndexByte(" \t\r\n", w.raw[w.i]) >= 0 {
+		w.i++
+	}
+}
+
+// next moves past c if it is the next byte.
+func (w *jsonWalker) next(c byte) bool {
+	if w.i < len(w.raw) && w.raw[w.i] == c {
+		w.i++
+		return true
+	}
+	return false
+}
+
+// key checks a member name, then whitespace and a ':', and returns the name as it is in raw.
+func (w *jsonWalker) key() ([]byte, bool) {
+	w.space()
+	start := w.i
+	if w.i == len(w.raw) || w.raw[w.i] != '"' || !w.scalar() {
+		return nil, false
+	}
+	key := w.raw[start:w.i]
+	w.space()
+	return key, w.next(':')
+}
+
+// scalar checks the string, number or literal at w.i, by RFC 8259's grammar, and moves past it.
+// What follows it is the caller's to check, so "01" and "truex" fail there.
+func (w *jsonWalker) scalar() bool {
+	r, i := w.raw, w.i
+	switch {
+	case i == len(r):
+		return false
+	case r[i] == '"':
+		for i++; ; i++ {
+			if i == len(r) || r[i] < ' ' {
+				return false
+			}
+			if r[i] == '"' {
+				break
+			}
+			if r[i] != '\\' {
+				continue
+			}
+			if i++; i == len(r) {
+				return false
+			}
+			switch r[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			case 'u':
+				if len(r)-i <= 4 || !isHex(r[i+1]) || !isHex(r[i+2]) || !isHex(r[i+3]) || !isHex(r[i+4]) {
+					return false
+				}
+				i += 4
+			default:
+				return false
+			}
+		}
+		i++
+	case r[i] == '-' || '0' <= r[i] && r[i] <= '9':
+		if r[i] == '-' {
+			i++
+		}
+		switch {
+		case i < len(r) && r[i] == '0':
+			i++
+		case i < len(r) && '1' <= r[i] && r[i] <= '9':
+			i = digits(r, i)
+		default:
+			return false
+		}
+		if i < len(r) && r[i] == '.' {
+			if i = digits(r, i+1); r[i-1] == '.' {
+				return false
+			}
+		}
+		if i < len(r) && (r[i] == 'e' || r[i] == 'E') {
+			if i++; i < len(r) && (r[i] == '+' || r[i] == '-') {
+				i++
+			}
+			j := digits(r, i)
+			if j == i {
+				return false
+			}
+			i = j
+		}
+	case len(r)-i >= 4 && (string(r[i:i+4]) == "true" || string(r[i:i+4]) == "null"):
+		i += 4
+	case len(r)-i >= 5 && string(r[i:i+5]) == "false":
+		i += 5
+	default:
+		return false
+	}
+	w.i = i
+	return true
+}
+
+// digits returns the index of the first byte of r from i that is not an ASCII digit.
+func digits(r []byte, i int) int {
+	for i < len(r) && '0' <= r[i] && r[i] <= '9' {
+		i++
+	}
+	return i
+}
+
+// value checks the value at w.i, of any depth, and moves past it.
+func (w *jsonWalker) value() bool {
+	base := len(w.stack)
+	for {
+		// A value starts here.
+		w.space()
+		switch {
+		case w.next('{'):
+			w.space()
+			if !w.next('}') {
+				w.stack = append(w.stack, '{')
+				if _, ok := w.key(); !ok {
+					return false
+				}
+				continue
+			}
+		case w.next('['):
+			w.space()
+			if !w.next(']') {
+				w.stack = append(w.stack, '[')
+				continue
+			}
+		case !w.scalar():
+			return false
+		}
+		// A value ended: close each array or object that ends here; a ',' starts the next value.
+		for len(w.stack) > base {
+			w.space()
+			open := w.stack[len(w.stack)-1]
+			if open == '{' && w.next('}') || open == '[' && w.next(']') {
+				w.stack = w.stack[:len(w.stack)-1]
+				continue
+			}
+			if !w.next(',') {
+				return false
+			}
+			if open == '{' {
+				if _, ok := w.key(); !ok {
+					return false
+				}
+			}
+			break
+		}
+		if len(w.stack) == base {
+			return true
+		}
+	}
 }
 
 // turnMCPFrom validates a turn's "mcp" member (spec WIRE-17): an object whose only member is

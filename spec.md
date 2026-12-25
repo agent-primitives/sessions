@@ -1875,9 +1875,13 @@ harness's capability.
 
 - `WIRE-16`: A harness that reports `Capabilities.turn_mcp` MUST apply a `Start.config` `mcp`
   member, every server in it, or fail the `Start` before the turn runs; it MUST NOT ignore the
-  member. A harness that does not report `turn_mcp` may ignore it, as every harness built before
-  the capability does, so a producer sends `mcp` only to a harness whose `Describe` reports
-  `turn_mcp`. The reference host neither reads `config` nor checks this rule.
+  member. Applying it means writing each server into the configuration of the turn's agent; it
+  does not promise a connection. A server the agent then does not connect to, including one that
+  a managed MCP policy on the node filters out, does not fail the `Start`: the harness logs it and
+  the turn runs without that server's tools. A harness that does not report `turn_mcp` may ignore
+  the member, as every harness built before the capability does, so a producer sends `mcp` only to
+  a harness whose `Describe` reports `turn_mcp`. The reference host neither reads `config` nor
+  checks this rule.
 - `WIRE-17`: A `config` has an `mcp` member when it is a JSON object with a member named `mcp`,
   matched case-sensitively. That member is an object whose only member is `servers`: an array of 1
   to 32 objects, each with exactly the string members `id` and `url`, for example:

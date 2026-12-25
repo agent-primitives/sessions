@@ -581,7 +581,9 @@ func dnsLabel(s string) bool {
 }
 
 // mcpURL reports whether s is an https URL, in printable ASCII, with a host, on port 443 (explicit
-// or default), and with no userinfo, query or fragment, so it can carry no credential.
+// or default), and with no userinfo, query or fragment. That refuses a credential in userinfo or a
+// query, but not one in the path (https://gateway.example/mcp/<token>), which looks like any
+// other path: the url is journaled, so the producer keeps credentials out of all of it.
 func mcpURL(s string) bool {
 	rest, ok := strings.CutPrefix(s, "https://")
 	if !ok {

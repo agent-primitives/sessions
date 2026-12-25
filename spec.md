@@ -1899,9 +1899,12 @@ harness's capability.
   `mcp` member, one that is not a JSON object included, is outside this rule: the harness treats it
   as it would without the capability.
 - Credentials. `config` is durable and returned by `Replay` (`OPS-15`), so an entry carries no
-  credential, which is why it has no headers, userinfo or query. The harness authenticates to each
-  server with a credential of its own; an unmediated harness holds only a placeholder that the
-  runtime's egress replaces, as for its provider credential (`EXE-40`).
+  credential, which is why it has no headers, userinfo or query. That covers the whole `url`: a
+  harness refuses userinfo, a query and a fragment, but cannot tell a token in the path
+  (`https://gateway.example/mcp/<token>`) from any other path, so keeping it out is the producer's
+  job. The harness authenticates to each server with a credential of its own; an unmediated harness
+  holds only a placeholder that the runtime's egress replaces, as for its provider credential
+  (`EXE-40`).
 - Reference harness (informative). [`integrations/claudecode`](integrations/claudecode/) reports
   `turn_mcp` only when its operator sets `AllowTurnMCP`, which also needs a placeholder token
   (`MCPAuthToken`). Without it, a `Start` whose `config` has an `mcp` member is refused before
@@ -1912,8 +1915,8 @@ harness's capability.
   which Claude Code expands from its environment. For each turn with servers the harness:
   - writes them to a new file in its temp directory, which must be outside the work dir, with mode
     0600, and removes the file when the turn ends, a failed or cancelled turn included;
-  - adds `Authorization: Bearer <placeholder>` to each server, so the journaled `config` holds no
-    credential and Claude Code does no OAuth discovery;
+  - adds `Authorization: Bearer <placeholder>` to each server, so no credential needs to be in the
+    journaled `config`, and Claude Code does no OAuth discovery;
   - passes `--mcp-config <file>`, then `--allowedTools mcp__<id>` for each server, then
     `--strict-mcp-config`, so the work dir still adds no server and each list ends at a flag;
   - leaves Claude Code's tool search at its default (it does not set `ENABLE_TOOL_SEARCH`);

@@ -163,7 +163,9 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
 - Each server gets `Authorization: Bearer <HARNESS_CLAUDE_MCP_AUTH_TOKEN>`, as `claude` gets
   `ANTHROPIC_AUTH_TOKEN`: it must be a placeholder the runtime's egress replaces with the session's
   credential, since a tool in the turn can read the file. With the header set, Claude Code does no
-  OAuth discovery. `Start.Config` is journaled, so it holds no credential.
+  OAuth discovery. `Start.Config` is journaled, so keep credentials out of it, the whole `url`
+  included: the node refuses userinfo, a query and a fragment, but cannot tell a token in the path
+  (`https://gateway.example/mcp/<token>`) from any other path.
 - The harness logs a warning for each server that Claude Code's `system/init` does not report as
   `connected`, with the status it gives (`failed`, `pending`) or `not_reported`. Claude Code gives
   no reason, and the turn goes on without that server's tools. `not_reported` can mean a later

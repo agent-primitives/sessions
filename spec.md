@@ -1914,7 +1914,8 @@ harness's capability.
   Claude Code reserves as a server name, which it would skip at startup, and a `url` with a `$`,
   which Claude Code expands from its environment. For each turn with servers the harness:
   - writes them to a new file in its temp directory, which must be outside the work dir, with mode
-    0600, and removes the file when the turn ends, a failed or cancelled turn included;
+    0600, and removes the file when the turn ends, a failed or cancelled turn included, even when
+    the directory was renamed while the turn ran;
   - adds `Authorization: Bearer <placeholder>` to each server, so no credential needs to be in the
     journaled `config`, and Claude Code does no OAuth discovery;
   - passes `--mcp-config <file>`, then `--allowedTools mcp__<id>` for each server, then
@@ -1926,8 +1927,9 @@ harness's capability.
     logs as `not_reported`.
 
   Its refusals name no id, URL or token, and come before any `env` refusal. A file it cannot write
-  refuses the turn with a fixed error. With a duplicate `mcp` member the last one is used. Retry
-  and rerun follow §12.4.
+  refuses the turn with a fixed error, as does a temp directory replaced or removed since the
+  harness started, since `claude` reads the file by its path. With a duplicate `mcp` member the last
+  one is used. Retry and rerun follow §12.4.
 
 ## 13. Placement and runtime contract
 

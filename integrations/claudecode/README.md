@@ -159,12 +159,18 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
   itself). It cannot tell when `TMPDIR` is a separate mount of a directory inside the work dir, so
   do not set it to one. The node resolves the symlinks in `TMPDIR` once, at startup, and writes
   every file to the directory it checked, so retargeting a symlink later does not move them. It
-  resolves the symlinks in `HARNESS_CLAUDE_WORKDIR` the same way and runs each turn with an `mcp`
-  member in the directory it checked, so retargeting a symlink on the way to the work dir does not
-  move those turns; that takes a restart. Once that directory is replaced or removed (renamed, a
-  symlink put in its place), the node refuses every turn with an `mcp` member, before `claude`
-  starts, until the directory is put back or the node restarts. A turn with no `mcp` member runs as
-  before, in `HARNESS_CLAUDE_WORKDIR` as given, so it follows a retargeted symlink.
+  keeps that directory open and creates and removes each file through it, so a file is removed even
+  when the directory was renamed while the turn ran. `claude` reads the file by its path, so once
+  `TMPDIR` no longer names that directory (renamed with another put in its place, or removed), the
+  node refuses every turn with an `mcp` member, before `claude` starts and with the error for a file
+  it cannot write, until the directory is put back or the node restarts. A directory replaced after
+  that check, while `claude` starts, is not caught; the file is still removed. It resolves the
+  symlinks in `HARNESS_CLAUDE_WORKDIR` the same way and runs each turn with an `mcp` member in the
+  directory it checked, so retargeting a symlink on the way to the work dir does not move those
+  turns; that takes a restart. Once that directory is replaced or removed (renamed, a symlink put in
+  its place), the node refuses every turn with an `mcp` member, before `claude` starts, until the
+  directory is put back or the node restarts. A turn with no `mcp` member runs as before, in
+  `HARNESS_CLAUDE_WORKDIR` as given, so it follows a retargeted symlink.
   A file a crashed node leaves behind is not cleaned up later.
 - Each server gets `Authorization: Bearer <HARNESS_CLAUDE_MCP_AUTH_TOKEN>`, as `claude` gets
   `ANTHROPIC_AUTH_TOKEN`: it must be a placeholder the runtime's egress replaces with the session's

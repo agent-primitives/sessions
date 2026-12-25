@@ -150,8 +150,10 @@
 // resolves through its symlinks and refuses if it or a directory above it is WorkDir, or is not a
 // directory), mode 0600, passes it as --mcp-config followed by --allowedTools mcp__<id> for each
 // server (without it, acceptEdits denies every MCP call), and removes the file when the turn ends,
-// a failed or cancelled turn included; Claude Code reads it once, at startup. A file a crashed
-// harness leaves behind is not removed later. Each server gets the header "Authorization: Bearer
+// a failed or cancelled turn included; Claude Code reads it once, at startup. New keeps the temp
+// directory open and the harness creates and removes each file through it, so a file is removed
+// even when its directory was renamed while the turn ran. A file a crashed harness leaves behind
+// is not removed later. Each server gets the header "Authorization: Bearer
 // <Config.MCPAuthToken>", a placeholder that the runtime's egress replaces, as for
 // ANTHROPIC_AUTH_TOKEN (EXE-40), so no credential needs to be in Config, which is journaled, and
 // with the header set Claude Code does no OAuth discovery. The url checks refuse userinfo and a
@@ -165,8 +167,12 @@
 // included, runs the turn as before whether AllowTurnMCP is set or not: only TurnEnvAllowlist
 // refuses a Config that is not a JSON object. The "mcp" refusals come before any "env" refusal, and
 // their text never holds an id or a url. A file that cannot be written refuses the turn with a
-// fixed error, and the cause is logged. With a duplicate "mcp" member, the last one is used. Retry
-// and rerun rules are those of the per-turn environment above.
+// fixed error, and the cause is logged. So does a temp directory replaced or removed after New
+// (TMPDIR renamed and another directory put at its path), since claude reads the file by that
+// path: every turn with servers is refused until the directory is put back or the harness
+// restarts. A directory replaced between that check and claude's start is not caught; the file is
+// still removed. With a duplicate "mcp" member, the last one is used. Retry and rerun rules are
+// those of the per-turn environment above.
 //
 // Credentials: the harness configures no model key. It passes ANTHROPIC_API_KEY or
 // ANTHROPIC_AUTH_TOKEN through from its own environment, where it must be a placeholder that the
@@ -263,12 +269,13 @@ type Config struct {
 	TurnEnvAllowlist []string
 	// AllowTurnMCP lets a turn's Start.Config give that turn remote MCP servers (see the package
 	// doc), and makes Describe report Capabilities.TurnMCP. It needs MCPAuthToken, and a temp
-	// directory (TMPDIR) outside WorkDir. With it, New resolves WorkDir's symlinks once, and a turn
-	// with MCP servers runs in that resolved directory, so retargeting a symlink on the way to the
-	// work dir later does not move such a turn (that takes a restart). It is refused once that
-	// directory was replaced or removed (renamed, a symlink put in its place). A turn with no
-	// servers runs in WorkDir as given, as before, so it follows a retargeted symlink. Off, the
-	// default, a turn whose Start.Config has an "mcp" member is refused.
+	// directory (TMPDIR) outside WorkDir, which New opens and the harness keeps open; a turn with
+	// MCP servers is refused once TMPDIR no longer names it. New also resolves WorkDir's symlinks
+	// once, and a turn with MCP servers runs in that resolved directory, so retargeting a symlink
+	// on the way to the work dir later does not move such a turn (that takes a restart). It is
+	// refused once that directory was replaced or removed (renamed, a symlink put in its place). A
+	// turn with no servers runs in WorkDir as given, as before, so it follows a retargeted symlink.
+	// Off, the default, a turn whose Start.Config has an "mcp" member is refused.
 	AllowTurnMCP bool
 	// MCPAuthToken is the placeholder the harness sends to every per-turn MCP server as
 	// "Authorization: Bearer <MCPAuthToken>", for the runtime's egress to replace with the
@@ -294,8 +301,15 @@ type Harness struct {
 	cfg     Config
 	env     []string      // the claude process's base environment; never nil, read-only after New
 	turnEnv *envAllowlist // Config.TurnEnvAllowlist, validated; nil when the feature is off
-	mcpDir  string        // where per-turn MCP config files are written; set with AllowTurnMCP
 	logger  *slog.Logger
+
+	// Set with AllowTurnMCP: the temp directory per-turn MCP config files are written to, with its
+	// symlinks resolved, as New checked it (mcpConfigDir); the directory it named then, opened,
+	// which files are created and removed through (openMCPDir); and that directory's identity, to
+	// tell whether mcpDir still names it (checkMCPDir).
+	mcpDir     string
+	mcpRoot    *os.Root
+	mcpDirInfo os.FileInfo
 
 	// Set with AllowTurnMCP: WorkDir with its symlinks resolved, where a turn with MCP servers
 	// runs, and the directory it named in New, which mcpDir was checked against.
@@ -394,6 +408,8 @@ func New(cfg Config) (*Harness, error) {
 	}
 	var (
 		mcpDir     string
+		mcpRoot    *os.Root
+		mcpDirInfo os.FileInfo
 		mcpWorkDir string
 		workDir    os.FileInfo
 	)
@@ -416,7 +432,7 @@ func New(cfg Config) (*Harness, error) {
 		if workDir, err = os.Stat(mcpWorkDir); err != nil {
 			return nil, fmt.Errorf("claudecode: AllowTurnMCP: WorkDir: %w", err)
 		}
-		if mcpDir, err = mcpConfigDir(workDir); err != nil {
+		if mcpDir, mcpDirInfo, err = mcpConfigDir(workDir); err != nil {
 			return nil, err
 		}
 	}
@@ -441,11 +457,19 @@ func New(cfg Config) (*Harness, error) {
 	case cfg.StartLimit == 0:
 		cfg.StartLimit = defaultStartLimit
 	}
+	if cfg.AllowTurnMCP {
+		// Opened last, so no later refusal leaves it open.
+		if mcpRoot, err = openMCPDir(mcpDir, mcpDirInfo); err != nil {
+			return nil, err
+		}
+	}
 	return &Harness{
 		cfg:             cfg,
 		env:             env,
 		turnEnv:         turnEnv,
 		mcpDir:          mcpDir,
+		mcpRoot:         mcpRoot,
+		mcpDirInfo:      mcpDirInfo,
 		mcpWorkDir:      mcpWorkDir,
 		workDir:         workDir,
 		logger:          slog.Default(),

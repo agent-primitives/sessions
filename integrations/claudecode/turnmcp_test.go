@@ -27,8 +27,24 @@ func newMCPHarness(t *testing.T, cfg Config) *Harness {
 	t.Helper()
 	cfg.AllowTurnMCP, cfg.MCPAuthToken = true, mcpToken
 	h := newTestHarness(t, cfg)
-	h.mcpDir = t.TempDir()
+	setMCPDir(t, h, t.TempDir())
 	return h
+}
+
+// setMCPDir points h's MCP config files at dir, as New would have had TMPDIR been dir.
+func setMCPDir(t *testing.T, h *Harness, dir string) {
+	t.Helper()
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := openMCPDir(dir, fi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	h.mcpRoot.Close()
+	h.mcpDir, h.mcpRoot, h.mcpDirInfo = dir, root, fi
 }
 
 // mcpConfigJSON builds a Start.Config whose "mcp" member lists servers as id, url pairs.
@@ -427,6 +443,136 @@ func TestTurnMCPWorkDirReplaced(t *testing.T) {
 	}
 }
 
+// TestTurnMCPTempDirReplaced: with AllowTurnMCP, a turn with MCP servers is refused, with the fixed
+// write error and before claude starts, once the temp directory New checked was renamed and another
+// directory put at its path, or removed: claude reads the config file by that path, so it would not
+// read the file the harness wrote. Nothing is written to either directory. A turn with no "mcp"
+// member runs as before. Put back, turns with servers run again.
+func TestTurnMCPTempDirReplaced(t *testing.T) {
+	t.Parallel()
+	h := newMCPHarness(t, Config{})
+	withMCP := mcpConfigJSON(t, "github", "https://gw.example/mcp/github")
+	n := 0
+	run := func(config []byte) error {
+		t.Helper()
+		n++
+		setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
+		s := startFor("uid", fmt.Sprintf("e%d", n), nil, "go")
+		s.Config = config
+		return h.Run(context.Background(), s, &recordingSink{t: t})
+	}
+	dir, moved := h.mcpDir, h.mcpDir+".old"
+	refused := func(what string) {
+		t.Helper()
+		before := len(starts(t, h))
+		err := run(withMCP)
+		// The error is fixed: the host journals it, so it names no directory.
+		if !errors.Is(err, errMCPConfigWrite) || err.Error() != errMCPConfigWrite.Error() {
+			t.Fatalf("Run with mcp, temp directory %s = %v, want %v", what, err, errMCPConfigWrite)
+		}
+		if got := starts(t, h); len(got) != before {
+			t.Fatalf("temp directory %s: spawned %d processes, want %d", what, len(got), before)
+		}
+		if left := dirEntries(t, moved); len(left) != 0 {
+			t.Fatalf("temp directory %s: files in the directory New checked: %q", what, left)
+		}
+	}
+
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	refused("replaced")
+	if left := dirEntries(t, dir); len(left) != 0 {
+		t.Fatalf("files in the directory now at the temp directory's path: %q", left)
+	}
+	if err := run([]byte(`{}`)); err != nil {
+		t.Fatalf("Run without mcp, temp directory replaced: %v", err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	refused("removed")
+
+	if err := os.Rename(moved, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(withMCP); err != nil {
+		t.Fatalf("Run with mcp, temp directory put back: %v", err)
+	}
+	got := starts(t, h)
+	if f := mcpFlag(got[len(got)-1].Args); filepath.Dir(f) != dir {
+		t.Fatalf("config file %q is not in %q", f, dir)
+	}
+	if left := dirEntries(t, dir); len(left) != 0 {
+		t.Fatalf("config files left after the turn: %q", left)
+	}
+}
+
+// TestTurnMCPFileRemovedAfterTempDirRenamed: a config file is removed from the directory it was
+// written to when the turn ends, even when that directory was renamed, and another put at its
+// path, while the turn ran.
+func TestTurnMCPFileRemovedAfterTempDirRenamed(t *testing.T) {
+	t.Parallel()
+	h := newMCPHarness(t, Config{})
+	setScenario(t, h, scenario{Fixture: "init_only.jsonl", Block: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := startFor("uid", "e1", nil, "go")
+	s.Config = mcpConfigJSON(t, "github", "https://gw.example/mcp/github")
+	done := make(chan error, 1)
+	go func() { done <- h.Run(ctx, s, &recordingSink{t: t}) }()
+	waitRecord(t, h, "blocking")
+
+	dir, moved := h.mcpDir, h.mcpDir+".old"
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if left := dirEntries(t, moved); len(left) != 1 {
+		t.Fatalf("config files in the renamed directory while the turn runs: %q, want one", left)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want %v", err, context.Canceled)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	if left := dirEntries(t, moved); len(left) != 0 {
+		t.Fatalf("config files left in the renamed directory: %q", left)
+	}
+	if left := dirEntries(t, dir); len(left) != 0 {
+		t.Fatalf("files in the directory now at the temp directory's path: %q", left)
+	}
+}
+
+// TestOpenMCPDirReplaced: New refuses a temp directory whose path names another directory by the
+// time it opens it than the one it checked.
+func TestOpenMCPDirReplaced(t *testing.T) {
+	t.Parallel()
+	checked, other := t.TempDir(), t.TempDir()
+	fi, err := os.Stat(checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "another directory took its path"
+	if _, err := openMCPDir(other, fi); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("openMCPDir = %v, want an error containing %q", err, want)
+	}
+	root, err := openMCPDir(checked, fi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root.Close()
+}
+
 // TestWorkDirSymlinkWithoutTurnMCP: without AllowTurnMCP, New keeps the symlinks in WorkDir, so
 // retargeting one still moves later turns, as before the feature.
 func TestWorkDirSymlinkWithoutTurnMCP(t *testing.T) {
@@ -648,7 +794,10 @@ func TestTurnMCPFileRemoved(t *testing.T) {
 		t.Parallel()
 		h := newMCPHarness(t, Config{})
 		setScenario(t, h, scenario{Fixture: "text_turn.jsonl"})
-		h.mcpDir = filepath.Join(h.mcpDir, "missing")
+		// The directory is still there, but nothing can be created through a closed Root.
+		if err := h.mcpRoot.Close(); err != nil {
+			t.Fatal(err)
+		}
 		s := startFor("uid", "e1", nil, "go")
 		s.Config = mcpConfigJSON(t, "github", "https://gw.example/mcp/github")
 		err := h.Run(context.Background(), s, &recordingSink{t: t})

@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -27,8 +29,9 @@ var (
 	errTurnMCP    = errors.New("claudecode: invalid per-turn MCP servers in Start.Config")
 )
 
-// errMCPConfigWrite refuses a turn whose MCP config file cannot be written. Its text is fixed; the
-// cause, which names the temp directory and file, is logged instead.
+// errMCPConfigWrite refuses a turn whose MCP config file cannot be written, the temp directory New
+// checked no longer having its path included (checkMCPDir). Its text is fixed; the cause, which
+// names the temp directory and file, is logged instead.
 var errMCPConfigWrite = errors.New("claudecode: cannot write the turn's MCP config file")
 
 // errWorkDirReplaced refuses a turn with MCP servers whose work dir was replaced or removed, so it
@@ -692,37 +695,80 @@ func validMCPAuthToken(t string) bool {
 // file system, a bind mount of the work dir itself) is caught too. A separate mount of a directory
 // inside the work dir is not: none of the directories on its path is the work dir, and telling
 // would take reading the mount table.
-// It returns the resolved path, the one it checked: a symlink on the way to TMPDIR, even one inside
-// the work dir that a turn can retarget, does not move later files.
-func mcpConfigDir(work os.FileInfo) (string, error) {
+// It returns the resolved path, the one it checked, and the directory it named then: a symlink on
+// the way to TMPDIR, even one inside the work dir that a turn can retarget, does not move later
+// files (openMCPDir).
+func mcpConfigDir(work os.FileInfo) (string, os.FileInfo, error) {
 	dir, err := filepath.Abs(os.TempDir())
 	if err != nil {
-		return "", fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
+		return "", nil, fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
 	}
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return "", fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
+		return "", nil, fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
 	}
-	fi, err := os.Stat(realDir)
+	dirInfo, err := os.Stat(realDir)
 	if err != nil {
-		return "", fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
+		return "", nil, fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
 	}
-	if !fi.IsDir() {
-		return "", fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is not a directory; set TMPDIR to one", dir)
+	if !dirInfo.IsDir() {
+		return "", nil, fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is not a directory; set TMPDIR to one", dir)
 	}
 	// realDir has no symlinks, so each lexical parent is the directory it is in.
 	for d := realDir; ; d = filepath.Dir(d) {
 		fi, err := os.Stat(d)
 		if err != nil {
-			return "", fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
+			return "", nil, fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
 		}
 		if os.SameFile(fi, work) {
-			return "", fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is inside WorkDir; set TMPDIR outside it", dir)
+			return "", nil, fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is inside WorkDir; set TMPDIR outside it", dir)
 		}
 		if filepath.Dir(d) == d {
-			return realDir, nil
+			return realDir, dirInfo, nil
 		}
 	}
+}
+
+// openMCPDir opens dir, the temp directory mcpConfigDir checked, as an os.Root, and refuses it
+// unless it is still the directory mcpConfigDir found there (want), compared by identity
+// (os.SameFile). The harness keeps the Root for its lifetime and creates and removes every MCP
+// config file through it (writeMCPConfig, removeMCPConfig), so a file is removed from the
+// directory it was written to even after that directory is renamed. Its descriptor is
+// close-on-exec, so claude does not inherit it.
+func openMCPDir(dir string, want os.FileInfo) (*os.Root, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("claudecode: AllowTurnMCP: temp directory: %w", err)
+	}
+	fi, err := root.Stat(".")
+	if err == nil && !os.SameFile(fi, want) {
+		err = errors.New("another directory took its path while the harness started")
+	}
+	if err != nil {
+		root.Close()
+		return nil, fmt.Errorf("claudecode: AllowTurnMCP: temp directory %q: %w", dir, err)
+	}
+	return root, nil
+}
+
+// checkMCPDir reports whether the temp directory's path New checked (h.mcpDir) still names the
+// directory it opened there (h.mcpRoot, whose identity is h.mcpDirInfo), compared by identity
+// (os.SameFile). claude reads a turn's MCP config file by that path, but the harness writes it
+// through h.mcpRoot: a turn that can write above the temp directory could rename it and put another
+// directory in its place, and claude would then read whatever that directory holds under the
+// file's name. writeMCPConfig refuses the turn instead. Like checkWorkDir, the check comes before
+// the file is written and claude starts, so a directory replaced between the two is not caught;
+// the file is still removed (removeMCPConfig).
+func (h *Harness) checkMCPDir() error {
+	fi, err := os.Stat(h.mcpDir)
+	if err == nil && !os.SameFile(fi, h.mcpDirInfo) {
+		err = errors.New("another directory has its path")
+	}
+	if err != nil {
+		return fmt.Errorf(
+			"the temp directory was replaced or removed after the harness started: %w", err)
+	}
+	return nil
 }
 
 // checkWorkDir, with AllowTurnMCP, refuses a turn with MCP servers when the path New resolved
@@ -762,11 +808,18 @@ type mcpConfigServer struct {
 	Headers map[string]string `json:"headers"`
 }
 
-// writeMCPConfig writes the turn's servers to a new file in h.mcpDir, mode 0600, and returns its
-// path. Each server gets an Authorization header with the placeholder token: Claude Code then
-// sends it on every request to the server and does no OAuth discovery. The caller removes the
-// file when the turn ends (removeMCPConfig); on error nothing is left behind.
+// writeMCPConfig writes the turn's servers to a new file in the temp directory, through h.mcpRoot,
+// mode 0600, and returns its path under h.mcpDir. Each server gets an Authorization header with
+// the placeholder token: Claude Code then sends it on every request to the server and does no
+// OAuth discovery. It refuses the turn when h.mcpDir no longer names that directory (checkMCPDir).
+// The caller removes the file when the turn ends (removeMCPConfig); on error nothing is left
+// behind.
 func (h *Harness) writeMCPConfig(servers []mcpServer) (string, error) {
+	if err := h.checkMCPDir(); err != nil {
+		h.logger.Warn("claudecode: create the turn's MCP config file; refusing the turn",
+			"temp_dir", h.mcpDir, "error", err)
+		return "", errMCPConfigWrite
+	}
 	file := mcpConfigFile{MCPServers: make(map[string]mcpConfigServer, len(servers))}
 	auth := map[string]string{"Authorization": "Bearer " + h.cfg.MCPAuthToken}
 	for _, s := range servers {
@@ -777,27 +830,48 @@ func (h *Harness) writeMCPConfig(servers []mcpServer) (string, error) {
 		h.logger.Warn("claudecode: encode the turn's MCP config file", "error", err)
 		return "", errMCPConfigWrite
 	}
-	// CreateTemp opens the file O_EXCL with mode 0600.
-	f, err := os.CreateTemp(h.mcpDir, "claudecode-mcp-*.json")
+	f, name, err := createMCPConfig(h.mcpRoot)
 	if err != nil {
-		h.logger.Warn("claudecode: create the turn's MCP config file", "error", err)
+		h.logger.Warn("claudecode: create the turn's MCP config file",
+			"temp_dir", h.mcpDir, "error", err)
 		return "", errMCPConfigWrite
 	}
+	path := filepath.Join(h.mcpDir, name)
 	_, err = f.Write(b)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		h.logger.Warn("claudecode: write the turn's MCP config file", "error", err)
-		h.removeMCPConfig(f.Name())
+		h.logger.Warn("claudecode: write the turn's MCP config file", "path", path, "error", err)
+		h.removeMCPConfig(path)
 		return "", errMCPConfigWrite
 	}
-	return f.Name(), nil
+	return path, nil
 }
 
-// removeMCPConfig removes a turn's MCP config file. Claude Code reads it once, at startup.
+// maxMCPConfigTries bounds how many names createMCPConfig tries. Each has 64 random bits, so a
+// second try is already rare.
+const maxMCPConfigTries = 100
+
+// createMCPConfig creates a new file in root named claudecode-mcp-<random>.json, opened O_EXCL with
+// mode 0600 as os.CreateTemp would (os.Root has no CreateTemp), and returns it with its name.
+func createMCPConfig(root *os.Root) (*os.File, string, error) {
+	for range maxMCPConfigTries {
+		name := "claudecode-mcp-" + strconv.FormatUint(rand.Uint64(), 36) + ".json"
+		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		return f, name, err
+	}
+	return nil, "", fmt.Errorf("no unused name after %d tries", maxMCPConfigTries)
+}
+
+// removeMCPConfig removes a turn's MCP config file, path as writeMCPConfig returned it, through
+// h.mcpRoot: from the directory it was written to, even if that directory was renamed since. Claude
+// Code reads it once, at startup.
 func (h *Harness) removeMCPConfig(path string) {
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := h.mcpRoot.Remove(filepath.Base(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		h.logger.Warn("claudecode: remove the turn's MCP config file", "path", path, "error", err)
 	}
 }

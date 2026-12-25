@@ -746,7 +746,7 @@ func openMCPDir(dir string, want os.FileInfo) (*os.Root, error) {
 		err = errors.New("another directory took its path while the harness started")
 	}
 	if err != nil {
-		root.Close()
+		_ = root.Close()
 		return nil, fmt.Errorf("claudecode: AllowTurnMCP: temp directory %q: %w", dir, err)
 	}
 	return root, nil

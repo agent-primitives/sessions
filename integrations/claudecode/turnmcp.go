@@ -238,12 +238,18 @@ func jsonNameIs(key []byte, name string) bool {
 	return n == len(name)
 }
 
-// jsonWalker checks JSON text as json.Valid does but with no depth limit: it tracks open arrays
-// and objects in stack, a byte each, and allocates nothing else.
+// maxJSONDepth is how deep encoding/json nests: it refuses a value nested deeper.
+const maxJSONDepth = 10000
+
+// jsonWalker checks JSON text as json.Valid does: it tracks open arrays and objects in stack, a
+// byte each, and allocates nothing else. With maxDepth 0, value has no depth limit; otherwise it
+// refuses a value with an array or object nested more than maxDepth levels deep, counting the
+// value itself, as encoding/json refuses one past maxJSONDepth.
 type jsonWalker struct {
-	raw   []byte
-	i     int
-	stack []byte // '{' or '[' for each open object or array
+	raw      []byte
+	i        int
+	stack    []byte // '{' or '[' for each open object or array
+	maxDepth int    // 0: no limit
 }
 
 // space moves past whitespace.
@@ -353,12 +359,16 @@ func digits(r []byte, i int) int {
 	return i
 }
 
-// value checks the value at w.i, of any depth, and moves past it.
+// value checks the value at w.i, of any depth up to w.maxDepth, and moves past it.
 func (w *jsonWalker) value() bool {
 	base := len(w.stack)
 	for {
 		// A value starts here.
 		w.space()
+		if w.i < len(w.raw) && (w.raw[w.i] == '{' || w.raw[w.i] == '[') &&
+			w.maxDepth > 0 && len(w.stack)-base >= w.maxDepth {
+			return false // an array or object, even an empty one, one level too deep
+		}
 		switch {
 		case w.next('{'):
 			w.space()
@@ -411,10 +421,12 @@ func (w *jsonWalker) value() bool {
 // requests is the one validated and journaled, and no variable of the node goes to a host the
 // producer picks.
 //
-// It decodes no more than it needs to refuse a member (jsonObjectHead, jsonArrayHead): it reads at
-// most 2 member names of "mcp", 33 entries and 3 member names of an entry, decodes the value of at
-// most 1, 33 and 2 of them, and stops at a repeated name. Refusing a large member costs about what
-// a valid one does, not a map per entry or a map entry per member.
+// It reads no more than it needs to refuse a member (jsonObjectHead, jsonArrayHead): it reads at
+// most 2 member names of "mcp", 33 entries and 3 member names of an entry, the value of at most 1,
+// 33 and 2 of them, and stops at a repeated name. Each value is a slice of raw, not a copy, and an
+// id or url whose JSON text is too long for a valid one is refused before it is decoded
+// (jsonString). Refusing a large member costs about what a valid one does, not a map per entry, a
+// map entry per member or a copy of a long value at each level.
 func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
 	mcp, err := jsonObjectHead(raw, 1)
 	switch {
@@ -465,11 +477,11 @@ func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
 				return nil, fmt.Errorf("%w: an mcp server has a member other than id and url", errTurnMCP)
 			}
 		}
-		id, ok := jsonString(e["id"])
+		id, ok, long := jsonString(e["id"], maxTurnMCPID)
 		switch {
 		case !ok:
 			return nil, fmt.Errorf("%w: an mcp server id is missing or not a string", errTurnMCP)
-		case len(id) > maxTurnMCPID:
+		case long:
 			return nil, fmt.Errorf("%w: an mcp server id is longer than %d bytes", errTurnMCP, maxTurnMCPID)
 		case !dnsLabel(id):
 			return nil, fmt.Errorf("%w: an mcp server id is not a DNS-1123 label", errTurnMCP)
@@ -479,11 +491,11 @@ func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
 			return nil, fmt.Errorf("%w: two mcp servers have the same id", errTurnMCP)
 		}
 		seen[id] = true
-		u, ok := jsonString(e["url"])
+		u, ok, long := jsonString(e["url"], maxTurnMCPURL)
 		switch {
 		case !ok:
 			return nil, fmt.Errorf("%w: an mcp server url is missing or not a string", errTurnMCP)
-		case len(u) > maxTurnMCPURL:
+		case long:
 			return nil, fmt.Errorf("%w: an mcp server url is longer than %d bytes", errTurnMCP, maxTurnMCPURL)
 		case strings.Contains(u, "$"):
 			return nil, fmt.Errorf("%w: an mcp server url has a '$', which Claude Code would expand", errTurnMCP)
@@ -498,30 +510,40 @@ func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
 // errJSONRepeatedName is jsonObjectHead's error for an object with a repeated member name.
 var errJSONRepeatedName = errors.New("a JSON object member name is repeated")
 
-// jsonObjectHead decodes raw, a JSON value json.Unmarshal produced, as json.Unmarshal decodes it
-// into a map[string]json.RawMessage: a nil map for null and an error for any value but an object
-// or null. Unlike json.Unmarshal, it refuses a repeated name with errJSONRepeatedName, before
-// decoding the repeated value. It stops at the first name past limit names and returns the
+// errJSONInvalid is jsonObjectHead's and jsonArrayHead's error for text that is not valid JSON or
+// a value that nests deeper than maxJSONDepth.
+var errJSONInvalid = errors.New("invalid JSON text or a value nested too deeply")
+
+// jsonObjectHead reads raw, valid JSON text, as json.Unmarshal decodes it into a
+// map[string]json.RawMessage: a nil map for null and an error for any value but an object or null.
+// Each value is a slice of raw, not a copy, and may nest maxJSONDepth levels deep, counting
+// itself, as when a json.Decoder decodes the members one by one. Unlike json.Unmarshal, it refuses
+// a repeated name with errJSONRepeatedName, before reading the repeated value. It stops at the first name past limit names and returns the
 // limit+1 names it read, the last one with no value: a caller that allows at most limit names,
-// which it checks itself, refuses that map, and the rest of the object is not decoded.
+// which it checks itself, refuses that map, and the rest of the object is not read.
 func jsonObjectHead(raw []byte, limit int) (map[string]json.RawMessage, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	tok, err := dec.Token()
+	w := jsonWalker{raw: raw, maxDepth: maxJSONDepth}
+	w.space()
 	switch {
-	case err != nil:
-		return nil, err
-	case tok == nil:
+	case bytes.HasPrefix(raw[w.i:], []byte("null")):
 		return nil, nil
-	case tok != json.Delim('{'):
+	case !w.next('{'):
 		return nil, errors.New("not a JSON object")
 	}
 	members := make(map[string]json.RawMessage)
-	for dec.More() {
-		tok, err := dec.Token()
-		if err != nil {
+	w.space()
+	if w.next('}') {
+		return members, nil
+	}
+	for {
+		key, ok := w.key()
+		if !ok {
+			return nil, errJSONInvalid
+		}
+		var name string
+		if err := json.Unmarshal(key, &name); err != nil {
 			return nil, err
 		}
-		name, _ := tok.(string) // an object's member name is always a string
 		if _, seen := members[name]; seen {
 			return nil, errJSONRepeatedName
 		}
@@ -529,48 +551,77 @@ func jsonObjectHead(raw []byte, limit int) (map[string]json.RawMessage, error) {
 			members[name] = nil
 			return members, nil
 		}
-		var v json.RawMessage
-		if err := dec.Decode(&v); err != nil {
-			return nil, err
+		w.space()
+		start := w.i
+		if !w.value() {
+			return nil, errJSONInvalid
 		}
-		members[name] = v
+		members[name] = raw[start:w.i:w.i]
+		w.space()
+		if w.next('}') {
+			return members, nil
+		}
+		if !w.next(',') {
+			return nil, errJSONInvalid
+		}
 	}
-	return members, nil
 }
 
-// jsonArrayHead decodes raw, a JSON value json.Unmarshal produced, as json.Unmarshal decodes it
-// into a []json.RawMessage: a nil slice for null, an error for any value but an array or null. It
-// stops at element limit+1 and returns the limit+1 elements it read: a caller that allows at most
-// limit, which it checks itself, refuses them, and the rest of the array is not decoded.
+// jsonArrayHead reads raw, valid JSON text, as json.Unmarshal decodes it into a []json.RawMessage:
+// a nil slice for null and an error for any value but an array or null. Each element is a slice of
+// raw, not a copy, and may nest maxJSONDepth levels deep, counting itself, as when a json.Decoder
+// decodes the elements one by one. It stops at element limit+1 and returns the limit+1 elements it read:
+// a caller that allows at most limit, which it checks itself, refuses them, and the rest of the
+// array is not read.
 func jsonArrayHead(raw []byte, limit int) ([]json.RawMessage, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	tok, err := dec.Token()
+	w := jsonWalker{raw: raw, maxDepth: maxJSONDepth}
+	w.space()
 	switch {
-	case err != nil:
-		return nil, err
-	case tok == nil:
+	case bytes.HasPrefix(raw[w.i:], []byte("null")):
 		return nil, nil
-	case tok != json.Delim('['):
+	case !w.next('['):
 		return nil, errors.New("not a JSON array")
 	}
 	elems := []json.RawMessage{}
-	for dec.More() && len(elems) <= limit {
-		var v json.RawMessage
-		if err := dec.Decode(&v); err != nil {
-			return nil, err
+	w.space()
+	if w.next(']') {
+		return elems, nil
+	}
+	for len(elems) <= limit {
+		w.space()
+		start := w.i
+		if !w.value() {
+			return nil, errJSONInvalid
 		}
-		elems = append(elems, v)
+		elems = append(elems, raw[start:w.i:w.i])
+		w.space()
+		if w.next(']') {
+			return elems, nil
+		}
+		if !w.next(',') {
+			return nil, errJSONInvalid
+		}
 	}
 	return elems, nil
 }
 
-// jsonString decodes raw as a JSON string. A missing member, null or any other value is not one.
-func jsonString(raw json.RawMessage) (string, bool) {
-	var s *string
-	if raw == nil || json.Unmarshal(raw, &s) != nil || s == nil {
-		return "", false
+// jsonString decodes raw as a JSON string of at most max bytes. ok is false for a missing member,
+// null or any other value. long reports a string of more than max bytes, which is not returned.
+// JSON text takes at most 6 bytes (\u00XX) for each byte of the string it decodes to, so a string
+// whose text is longer than 2+6*max bytes is long, and is not decoded.
+func jsonString(raw json.RawMessage, max int) (s string, ok, long bool) {
+	raw = bytes.TrimLeft(raw, " \t\r\n")
+	switch {
+	case len(raw) == 0 || raw[0] != '"':
+		return "", false, false
+	case len(raw)-2 > 6*max:
+		return "", true, true
+	case json.Unmarshal(raw, &s) != nil:
+		return "", false, false
+	case len(s) > max:
+		return "", true, true
 	}
-	return *s, true
+	return s, true, false
 }
 
 // dnsLabel reports whether s is a DNS-1123 label: lowercase letters, digits and '-', starting and

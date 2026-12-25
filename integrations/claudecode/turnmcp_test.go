@@ -1041,10 +1041,142 @@ func TestJSONHead(t *testing.T) {
 	if err != nil || len(arr) != 3 || string(arr[2]) != "3" {
 		t.Errorf("jsonArrayHead past the bound = %q, %v; want 1, 2, 3", arr, err)
 	}
+
+	// A value or element nests as deep as a json.Decoder reading it alone allows, counting the
+	// value itself, an empty array or object included, and no deeper.
+	nest := func(n int, inner string) string {
+		return strings.Repeat("[", n-1) + inner + strings.Repeat("]", n-1)
+	}
+	for _, inner := range []string{"[]", "{}", "[1]", `{"a":1}`} {
+		for _, depth := range []int{maxJSONDepth, maxJSONDepth + 1} {
+			v := nest(depth, inner)
+			wantErr := json.Unmarshal([]byte(v), new(json.RawMessage)) != nil
+			if wantErr != (depth > maxJSONDepth) {
+				t.Fatalf("json.Unmarshal of %s nested %d deep: error %v", inner, depth, wantErr)
+			}
+			if _, err := jsonObjectHead([]byte(`{"a":`+v+`}`), 2); (err != nil) != wantErr {
+				t.Errorf("jsonObjectHead of a member %s nested %d deep: %v, want error %v",
+					inner, depth, err, wantErr)
+			}
+			if _, err := jsonArrayHead([]byte(`[`+v+`]`), 2); (err != nil) != wantErr {
+				t.Errorf("jsonArrayHead of an element %s nested %d deep: %v, want error %v",
+					inner, depth, err, wantErr)
+			}
+		}
+	}
+
+	// Values are slices of raw, not copies.
+	raw := []byte(`{"a" : "xyz" , "b":[1]}`)
+	obj, err = jsonObjectHead(raw, 2)
+	if err != nil || string(obj["a"]) != `"xyz"` || &obj["a"][0] != &raw[7] || cap(obj["a"]) != 5 {
+		t.Errorf("jsonObjectHead(%s)[a] = %q, %v; want raw[7:12]", raw, obj["a"], err)
+	}
+	raw = []byte(`[ "xyz" , 1]`)
+	arr, err = jsonArrayHead(raw, 2)
+	if err != nil || len(arr) != 2 || &arr[0][0] != &raw[2] || cap(arr[0]) != 5 {
+		t.Errorf("jsonArrayHead(%s)[0] = %q, %v; want raw[2:7]", raw, arr, err)
+	}
 }
 
-// maxJSONDepth is how deep encoding/json nests: json.Unmarshal refuses a value nested deeper.
-const maxJSONDepth = 10000
+// TestJSONString: jsonString decodes a string as json.Unmarshal does and reports one longer than
+// max as long, without decoding it when its text is longer than any string of max bytes takes.
+func TestJSONString(t *testing.T) {
+	t.Parallel()
+	const max = 4
+	for _, raw := range []string{
+		``, `null`, `1`, `true`, `[]`, `{}`, `["a"]`, `""`, `"abcd"`, ` "abcd"`, `"abcde"`,
+		`"\u0061\u0062\u0063\u0064"`, `"\u0061\u0062\u0063\u0064\u0065"`, `"\u0061\u0062\u0063\u0064e"`,
+		`"\n\n\n\n"`, `"é"`, `"éé"`, `"ééa"`, `"\ud800"`, `"\ud800a"`, `"\ud83d\ude00"`, "\"\xff\"",
+		"\"\xff\xffa\"", `"\u00e9\u00e9"`, `"\u00e9\u00e9a"`,
+	} {
+		wantS, wantOK, wantLong := "", false, false
+		var p *string
+		if raw != "" && json.Unmarshal([]byte(raw), &p) == nil && p != nil {
+			wantOK = true
+			if wantLong = len(*p) > max; !wantLong {
+				wantS = *p
+			}
+		}
+		var in json.RawMessage
+		if raw != "" {
+			in = json.RawMessage(raw)
+		}
+		s, ok, long := jsonString(in, max)
+		if s != wantS || ok != wantOK || long != wantLong {
+			t.Errorf("jsonString(%s, %d) = %q, %v, %v; want %q, %v, %v",
+				raw, max, s, ok, long, wantS, wantOK, wantLong)
+		}
+	}
+	// Past 2+6*max bytes, a string is long however it is escaped, and is not decoded: text with no
+	// closing quote, which would not decode, is reported long all the same.
+	for _, raw := range []string{
+		`"` + strings.Repeat("a", 6*max+2), `"` + strings.Repeat(`\u0061`, max) + `aa`,
+	} {
+		if s, ok, long := jsonString(json.RawMessage(raw), max); s != "" || !ok || !long {
+			t.Errorf("jsonString(%s, %d) = %q, %v, %v; want long, not decoded", raw, max, s, ok, long)
+		}
+	}
+}
+
+// TestTurnMCPLongValue: a long id, url or member name in a turn's "mcp" member is refused with no
+// copy of it per level: each level slices its value out of Config, and an id or url too long to
+// be valid is not decoded at all. Not parallel: MemStats counts every goroutine's.
+func TestTurnMCPLongValue(t *testing.T) {
+	const size = 3 << 20
+	long := strings.Repeat("a", size)
+	server := func(entry string) string { return `{"mcp":{"servers":[{` + entry + `}]}}` }
+	for _, test := range []struct {
+		name     string
+		config   string
+		want     string
+		maxBytes uint64
+	}{
+		{
+			name:   "url",
+			config: server(`"id":"ok","url":"https://gw.example/` + long + `"`),
+			want:   "url is longer than", maxBytes: 64 << 10,
+		},
+		{
+			name:   "id",
+			config: server(`"id":"` + long + `","url":"https://gw.example/ok"`),
+			want:   "id is longer than", maxBytes: 64 << 10,
+		},
+		{
+			name:   "escaped url",
+			config: server(`"id":"ok","url":"` + strings.Repeat(`\u0061`, size/6) + `"`),
+			want:   "url is longer than", maxBytes: 64 << 10,
+		},
+		// A name is decoded once, at its own level, to compare with the others.
+		{
+			name:   "entry member name",
+			config: server(`"id":"ok","` + long + `":0`),
+			want:   "a member other than id and url", maxBytes: size + 1<<20,
+		},
+		{
+			name:   "mcp member name",
+			config: `{"mcp":{"` + long + `":0}}`,
+			want:   "mcp has a member other than servers", maxBytes: size + 1<<20,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if !json.Valid([]byte(test.config)) {
+				t.Fatal("test input is not valid JSON")
+			}
+			h := newMCPHarness(t, Config{})
+			config := []byte(test.config)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, _, err := h.turnConfig(config)
+			runtime.ReadMemStats(&after)
+			if !errors.Is(err, errTurnMCP) || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("turnConfig = %v, want %v containing %q", err, errTurnMCP, test.want)
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; n > test.maxBytes {
+				t.Fatalf("turnConfig allocated %d bytes, want at most %d", n, test.maxBytes)
+			}
+		})
+	}
+}
 
 // TestJSONMemberDeep: jsonMemberDeep finds a member as json.Unmarshal into a
 // map[string]json.RawMessage does, on fixed and random inputs json.Unmarshal can read, and also

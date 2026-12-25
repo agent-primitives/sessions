@@ -424,7 +424,16 @@ func TestTurnMCPRefused(t *testing.T) {
 		{name: "server string", config: servers(`"` + sentinel + `"`), want: "mcp servers is not an array of objects"},
 		{name: "no server", config: servers(), want: "mcp servers is empty"},
 		{name: "too many servers", config: servers(many...), want: "mcp has more than 32 servers"},
+		// Entries past the 33rd are not decoded.
+		{name: "too many servers then a string", config: servers(append(many, `"`+sentinel+`"`)...), want: "mcp has more than 32 servers"},
+		{name: "server string before too many", config: servers(append([]string{`"` + sentinel + `"`}, many...)...), want: "mcp servers is not an array of objects"},
 		{name: "server null", config: servers(ok, `null`), want: "an mcp server is not an object"},
+		// WIRE-17 gives an entry exactly id and url, and mcp only servers: a repeated name is not
+		// read last-wins, as the top-level mcp member is.
+		{name: "mcp repeated servers", config: `{"mcp":{"servers":[` + ok + `],"servers":[` + server(sentinel, "https://gw.example/ok") + `]}}`, want: "mcp has a repeated member"},
+		{name: "repeated id", config: servers(`{"id":"ok","id":"` + sentinel + `","url":"https://gw.example/ok"}`), want: "an mcp server has a repeated member"},
+		{name: "repeated url", config: servers(ok, `{"id":"b","url":"https://gw.example/ok","url":"https://gw.example/`+sentinel+`"}`), want: "an mcp server has a repeated member"},
+		{name: "repeated escaped id", config: servers(`{"id":"ok","\u0069d":"` + sentinel + `","url":"https://gw.example/ok"}`), want: "an mcp server has a repeated member"},
 		{name: "stdio command", config: servers(`{"id":"ok","command":"` + sentinel + `"}`), want: "a member other than id and url"},
 		{name: "headers", config: servers(`{"id":"ok","url":"https://gw.example/ok","headers":{"Authorization":"` + sentinel + `"}}`), want: "a member other than id and url"},
 		{name: "type", config: servers(`{"id":"ok","url":"https://gw.example/ok","type":"stdio"}`), want: "a member other than id and url"},
@@ -490,6 +499,122 @@ func TestTurnMCPRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTurnMCPLargeMember: an "mcp" member with too many servers, entry members or mcp members is
+// refused after decoding at most one more than allowed, and one with a repeated name at the
+// repeat, so a 4 MiB one costs a few hundred allocations, not one per entry or member. Not
+// parallel: AllocsPerRun counts every goroutine's.
+func TestTurnMCPLargeMember(t *testing.T) {
+	const size = 4 << 20
+	repeat := func(prefix, item, suffix string) []byte {
+		b := []byte(prefix)
+		for i := 0; len(b) < size; i++ {
+			if i > 0 {
+				b = append(b, ',')
+			}
+			b = append(b, strings.ReplaceAll(item, "%d", fmt.Sprint(i))...)
+		}
+		return append(b, suffix...)
+	}
+	ok := `{"id":"ok","url":"https://gw.example/ok"}`
+	for _, test := range []struct {
+		name string
+		raw  []byte
+		want string
+	}{
+		{name: "servers", raw: repeat(`{"servers":[`, `{}`, `]}`), want: "mcp has more than 32 servers"},
+		{name: "entry members", raw: repeat(`{"servers":[{"id":"ok","url":"https://gw.example/ok",`, `"x%d":0`, `}]}`), want: "a member other than id and url"},
+		{name: "mcp members", raw: repeat(`{"servers":[`+ok+`],`, `"x%d":0`, `}`), want: "mcp has a member other than servers"},
+		// A repeated name is refused, not decoded again.
+		{name: "repeated entry member", raw: repeat(`{"servers":[{"url":"https://gw.example/ok",`, `"id":"ok"`, `}]}`), want: "an mcp server has a repeated member"},
+		{name: "repeated mcp member", raw: repeat(`{`, `"servers":[`+ok+`]`, `}`), want: "mcp has a repeated member"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if !json.Valid(test.raw) {
+				t.Fatal("test input is not valid JSON")
+			}
+			var err error
+			allocs := testing.AllocsPerRun(1, func() { _, err = turnMCPFrom(test.raw) })
+			if !errors.Is(err, errTurnMCP) || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("turnMCPFrom = %v, want %v containing %q", err, errTurnMCP, test.want)
+			}
+			if allocs > 1000 {
+				t.Fatalf("turnMCPFrom made %.0f allocations, want at most 1000", allocs)
+			}
+		})
+	}
+}
+
+// TestJSONHead: under its bound, jsonObjectHead and jsonArrayHead decode as json.Unmarshal does,
+// except that jsonObjectHead refuses a repeated name; past it, they return one more name or
+// element than the bound.
+func TestJSONHead(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{
+		`null`, ` null `, `{}`, `[]`, `{"a":1}`, ` { "a" : [1, {"b":2}] , "b" : null } `,
+		`{"\u0061":"x"}`, `{"a":"\u00e9"}`, `{"a":{"b":1,"b":2}}`,
+		`[1]`, `[null, {}, "s", [1,2], {"a":{"b":[]}}]`, `"s"`, `1`, `true`,
+	} {
+		var wantObj map[string]json.RawMessage
+		objErr := json.Unmarshal([]byte(raw), &wantObj)
+		gotObj, err := jsonObjectHead([]byte(raw), 2)
+		if (err != nil) != (objErr != nil) ||
+			!reflect.DeepEqual(compactRaw(t, gotObj), compactRaw(t, wantObj)) {
+			t.Errorf("jsonObjectHead(%s) = %q, %v; want %q, %v", raw, gotObj, err, wantObj, objErr)
+		}
+		var wantArr []json.RawMessage
+		arrErr := json.Unmarshal([]byte(raw), &wantArr)
+		gotArr, err := jsonArrayHead([]byte(raw), 5)
+		if (err != nil) != (arrErr != nil) || (gotArr == nil) != (wantArr == nil) ||
+			len(gotArr) != len(wantArr) {
+			t.Errorf("jsonArrayHead(%s) = %q, %v; want %q, %v", raw, gotArr, err, wantArr, arrErr)
+		}
+		for i := range min(len(gotArr), len(wantArr)) {
+			if !bytes.Equal(compact(t, gotArr[i]), compact(t, wantArr[i])) {
+				t.Errorf("jsonArrayHead(%s)[%d] = %s, want %s", raw, i, gotArr[i], wantArr[i])
+			}
+		}
+	}
+	for _, raw := range []string{
+		`{"a":1,"a":2}`, `{"a":1,"b":2,"a":3}`, `{"a":1,"\u0061":2}`, `{"a":1,"a":{"b":`,
+	} {
+		if obj, err := jsonObjectHead([]byte(raw), 2); !errors.Is(err, errJSONRepeatedName) {
+			t.Errorf("jsonObjectHead(%s) = %q, %v; want %v", raw, obj, err, errJSONRepeatedName)
+		}
+	}
+	obj, err := jsonObjectHead([]byte(`{"a":1,"b":3,"c":4,"d":5}`), 2)
+	if err != nil || len(obj) != 3 || string(obj["a"]) != "1" || string(obj["b"]) != "3" ||
+		obj["c"] != nil {
+		t.Errorf("jsonObjectHead past the bound = %q, %v; want a, b and c with no value", obj, err)
+	}
+	arr, err := jsonArrayHead([]byte(`[1,2,3,4]`), 2)
+	if err != nil || len(arr) != 3 || string(arr[2]) != "3" {
+		t.Errorf("jsonArrayHead past the bound = %q, %v; want 1, 2, 3", arr, err)
+	}
+}
+
+// compact returns raw with its insignificant whitespace removed.
+func compact(t *testing.T, raw json.RawMessage) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := json.Compact(&b, raw); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// compactRaw returns m with every value compacted, nil for a nil m.
+func compactRaw(t *testing.T, m map[string]json.RawMessage) map[string]string {
+	t.Helper()
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = string(compact(t, v))
+	}
+	return out
 }
 
 // TestTurnMCPReservedIDs: every id Claude Code 2.1.306 reserves as a server name is refused before

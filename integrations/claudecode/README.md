@@ -135,11 +135,12 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
 {"mcp": {"servers": [{"id": "github", "url": "https://gateway.example/mcp/github"}]}}
 ```
 
-- `servers` holds 1 to 32 entries, each with exactly `id` and `url`. `id` is a DNS-1123 label
-  (lowercase letters, digits and `-`) of at most 32 bytes, unique in the list. It becomes the
-  Claude Code server name, so the server's tools show as `mcp__<id>__<tool>`. `url` starts with
-  `https://`, is on port 443, is at most 1024 bytes, and has no userinfo, query or fragment.
-  Servers are remote streamable HTTP; an entry names no command and no headers.
+- `servers` holds 1 to 32 entries, each with exactly `id` and `url`, and no name is repeated in an
+  entry or in `mcp`. `id` is a DNS-1123 label (lowercase letters, digits and `-`) of at most 32
+  bytes, unique in the list. It becomes the Claude Code server name, so the server's tools show as
+  `mcp__<id>__<tool>`. `url` starts with `https://`, is on port 443, is at most 1024 bytes, and has
+  no userinfo, query or fragment. Servers are remote streamable HTTP; an entry names no command and
+  no headers.
 - The node refuses the turn, without starting `claude`, for an `mcp` member of any other shape. It
   also refuses an `id` that Claude Code reserves as a server name, such as `webagent` or
   `workspace`, since Claude Code would start without that server, and a `url` with a `$`, since

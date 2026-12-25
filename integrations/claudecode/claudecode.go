@@ -139,31 +139,32 @@
 // Capabilities.TurnMCP and a turn's Start.Config can give that turn remote MCP servers in its
 // member "mcp", matched case-sensitively: {"mcp": {"servers": [{"id": "github", "url":
 // "https://gateway.example/mcp/github"}]}}. "servers" holds 1 to 32 entries with exactly the string
-// members "id" and "url"; "mcp" has no other member. An id is a DNS-1123 label of at most 32 bytes,
-// unique in the list, and becomes the Claude Code server name, so the server's tools show as
-// mcp__<id>__<tool>. A url is https on port 443, at most 1024 bytes, with a host and no userinfo,
-// query or fragment. Servers are remote streamable HTTP; an entry names no command and no headers.
-// The harness also refuses an id Claude Code 2.1.306 reserves as a server name (webagent,
-// workspace, claude-pages and others: claudeReserved), since claude would start without that
-// server, and a url with a '$', since Claude Code expands ${NAME} in it from its own environment.
-// The harness writes them to a new file in the temp directory (TMPDIR, which New resolves through
-// its symlinks and refuses inside WorkDir), mode 0600, passes it as --mcp-config followed by
-// --allowedTools mcp__<id> for each server (without it, acceptEdits denies every MCP call), and
-// removes the file when the turn ends, a failed or cancelled turn included; Claude Code reads it
-// once, at startup. A file a crashed harness leaves behind is not removed later. Each server gets
-// the header "Authorization: Bearer <Config.MCPAuthToken>", a placeholder that the runtime's egress
-// replaces, as for ANTHROPIC_AUTH_TOKEN (EXE-40): Config holds no credential, and with the header
-// set Claude Code does no OAuth discovery. A tool can read the file, and so the placeholder. The
-// harness leaves Claude Code's tool search at its default (it does not set ENABLE_TOOL_SEARCH). It
-// logs a warning for each server system/init does not report as connected, with the status Claude
-// Code gives (failed, pending) or not_reported; Claude Code gives no reason, and the turn goes on
-// without that server's tools. Without AllowTurnMCP, a turn whose Start.Config has an "mcp" member
-// is refused before claude starts with a fixed error. A Start.Config with no "mcp" member, one that
-// is not a JSON object included, runs the turn as before whether AllowTurnMCP is set or not: only
-// TurnEnvAllowlist refuses a Config that is not a JSON object. The "mcp" refusals come before any
-// "env" refusal, and their text never holds an id or a url. A file that cannot be written refuses
-// the turn with a fixed error, and the cause is logged. With a duplicate "mcp" member, the last one
-// is used. Retry and rerun rules are those of the per-turn environment above.
+// members "id" and "url"; "mcp" has no other member, and neither repeats a name. An id is a
+// DNS-1123 label of at most 32 bytes, unique in the list, and becomes the Claude Code server name,
+// so the server's tools show as mcp__<id>__<tool>. A url is https on port 443, at most 1024 bytes,
+// with a host and no userinfo, query or fragment. Servers are remote streamable HTTP; an entry
+// names no command and no headers. The harness also refuses an id Claude Code 2.1.306 reserves as a
+// server name (webagent, workspace, claude-pages and others: claudeReserved), since claude would
+// start without that server, and a url with a '$', since Claude Code expands ${NAME} in it from its
+// own environment. The harness writes them to a new file in the temp directory (TMPDIR, which New
+// resolves through its symlinks and refuses inside WorkDir), mode 0600, passes it as --mcp-config
+// followed by --allowedTools mcp__<id> for each server (without it, acceptEdits denies every MCP
+// call), and removes the file when the turn ends, a failed or cancelled turn included; Claude Code
+// reads it once, at startup. A file a crashed harness leaves behind is not removed later. Each
+// server gets the header "Authorization: Bearer <Config.MCPAuthToken>", a placeholder that the
+// runtime's egress replaces, as for ANTHROPIC_AUTH_TOKEN (EXE-40): Config holds no credential, and
+// with the header set Claude Code does no OAuth discovery. A tool can read the file, and so the
+// placeholder. The harness leaves Claude Code's tool search at its default (it does not set
+// ENABLE_TOOL_SEARCH). It logs a warning for each server system/init does not report as connected,
+// with the status Claude Code gives (failed, pending) or not_reported; Claude Code gives no reason,
+// and the turn goes on without that server's tools. Without AllowTurnMCP, a turn whose Start.Config
+// has an "mcp" member is refused before claude starts with a fixed error. A Start.Config with no
+// "mcp" member, one that is not a JSON object included, runs the turn as before whether
+// AllowTurnMCP is set or not: only TurnEnvAllowlist refuses a Config that is not a JSON object. The
+// "mcp" refusals come before any "env" refusal, and their text never holds an id or a url. A file
+// that cannot be written refuses the turn with a fixed error, and the cause is logged. With a
+// duplicate "mcp" member, the last one is used. Retry and rerun rules are those of the per-turn
+// environment above.
 //
 // Credentials: the harness configures no model key. It passes ANTHROPIC_API_KEY or
 // ANTHROPIC_AUTH_TOKEN through from its own environment, where it must be a placeholder that the

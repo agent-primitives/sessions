@@ -1,6 +1,7 @@
 package claudecode
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -136,15 +137,24 @@ func (h *Harness) turnConfig(config []byte) ([]string, []mcpServer, error) {
 }
 
 // turnMCPFrom validates a turn's "mcp" member (spec WIRE-17): an object whose only member is
-// "servers", an array of 1 to 32 objects with exactly the string members "id" and "url". Members
-// are matched case-sensitively. Entries are checked in order, so the same member always gets the
-// same error; no error names an id or a URL. On top of WIRE-17, it refuses an id Claude Code
-// reserves (claudeReserved), which claude would skip, and a url with a '$', which Claude Code
-// expands from its environment (${NAME}): the url claude requests is the one validated and
-// journaled, and no variable of the node goes to a host the producer picks.
+// "servers", an array of 1 to 32 objects with exactly the string members "id" and "url", with no
+// name repeated in "mcp" or in an entry. Members are matched case-sensitively. Entries are checked
+// in order, so the same member always gets the same error; no error names an id or a URL. On top
+// of WIRE-17, it refuses an id Claude Code reserves (claudeReserved), which claude would skip, and
+// a url with a '$', which Claude Code expands from its environment (${NAME}): the url claude
+// requests is the one validated and journaled, and no variable of the node goes to a host the
+// producer picks.
+//
+// It decodes no more than it needs to refuse a member (jsonObjectHead, jsonArrayHead): it reads at
+// most 2 member names of "mcp", 33 entries and 3 member names of an entry, decodes the value of at
+// most 1, 33 and 2 of them, and stops at a repeated name. Refusing a large member costs about what
+// a valid one does, not a map per entry or a map entry per member.
 func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
-	var mcp map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &mcp); err != nil || mcp == nil {
+	mcp, err := jsonObjectHead(raw, 1)
+	switch {
+	case errors.Is(err, errJSONRepeatedName):
+		return nil, fmt.Errorf("%w: mcp has a repeated member", errTurnMCP)
+	case err != nil || mcp == nil:
 		return nil, fmt.Errorf("%w: mcp is not an object", errTurnMCP)
 	}
 	for name := range mcp {
@@ -156,10 +166,21 @@ func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: mcp has no servers member", errTurnMCP)
 	}
-	// A null entry decodes to a nil map and is refused below; any other non-object fails here.
-	var entries []map[string]json.RawMessage
-	if err := json.Unmarshal(rawServers, &entries); err != nil || entries == nil {
+	elems, err := jsonArrayHead(rawServers, maxTurnMCPServers)
+	if err != nil || elems == nil {
 		return nil, fmt.Errorf("%w: mcp servers is not an array of objects", errTurnMCP)
+	}
+	// A null entry decodes to a nil map and is refused below; any other non-object fails here.
+	entries := make([]map[string]json.RawMessage, 0, len(elems))
+	for _, elem := range elems {
+		e, err := jsonObjectHead(elem, 2)
+		switch {
+		case errors.Is(err, errJSONRepeatedName):
+			return nil, fmt.Errorf("%w: an mcp server has a repeated member", errTurnMCP)
+		case err != nil:
+			return nil, fmt.Errorf("%w: mcp servers is not an array of objects", errTurnMCP)
+		}
+		entries = append(entries, e)
 	}
 	switch {
 	case len(entries) == 0:
@@ -206,6 +227,75 @@ func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
 		servers = append(servers, mcpServer{id: id, url: u})
 	}
 	return servers, nil
+}
+
+// errJSONRepeatedName is jsonObjectHead's error for an object with a repeated member name.
+var errJSONRepeatedName = errors.New("a JSON object member name is repeated")
+
+// jsonObjectHead decodes raw, a JSON value json.Unmarshal produced, as json.Unmarshal decodes it
+// into a map[string]json.RawMessage: a nil map for null and an error for any value but an object
+// or null. Unlike json.Unmarshal, it refuses a repeated name with errJSONRepeatedName, before
+// decoding the repeated value. It stops at the first name past limit names and returns the
+// limit+1 names it read, the last one with no value: a caller that allows at most limit names,
+// which it checks itself, refuses that map, and the rest of the object is not decoded.
+func jsonObjectHead(raw []byte, limit int) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	switch {
+	case err != nil:
+		return nil, err
+	case tok == nil:
+		return nil, nil
+	case tok != json.Delim('{'):
+		return nil, errors.New("not a JSON object")
+	}
+	members := make(map[string]json.RawMessage)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		name, _ := tok.(string) // an object's member name is always a string
+		if _, seen := members[name]; seen {
+			return nil, errJSONRepeatedName
+		}
+		if len(members) == limit {
+			members[name] = nil
+			return members, nil
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, err
+		}
+		members[name] = v
+	}
+	return members, nil
+}
+
+// jsonArrayHead decodes raw, a JSON value json.Unmarshal produced, as json.Unmarshal decodes it
+// into a []json.RawMessage: a nil slice for null, an error for any value but an array or null. It
+// stops at element limit+1 and returns the limit+1 elements it read: a caller that allows at most
+// limit, which it checks itself, refuses them, and the rest of the array is not decoded.
+func jsonArrayHead(raw []byte, limit int) ([]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	switch {
+	case err != nil:
+		return nil, err
+	case tok == nil:
+		return nil, nil
+	case tok != json.Delim('['):
+		return nil, errors.New("not a JSON array")
+	}
+	elems := []json.RawMessage{}
+	for dec.More() && len(elems) <= limit {
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, err
+		}
+		elems = append(elems, v)
+	}
+	return elems, nil
 }
 
 // jsonString decodes raw as a JSON string. A missing member, null or any other value is not one.

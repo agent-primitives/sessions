@@ -1886,14 +1886,14 @@ harness's capability.
   {"mcp": {"servers": [{"id": "github", "url": "https://gateway.example/mcp/github"}]}}
   ```
 
-  `id` is a DNS-1123 label (lowercase letters, digits and `-`, starting and ending with a letter
-  or digit) of at most 32 bytes, unique in the list. `url` is at most 1024 bytes of printable
-  ASCII, starts with `https://`, has a host, is on port 443 (explicit or default), and has no
-  userinfo, query or fragment. Each server is a remote MCP server reached over streamable HTTP;
-  an entry names no other transport, no command and no headers. A harness that reports `turn_mcp`
-  refuses an `mcp` member of any other shape. A `config` with no `mcp` member, one that is not a
-  JSON object included, is outside this rule: the harness treats it as it would without the
-  capability.
+  `id` is a DNS-1123 label (lowercase letters, digits and `-`, starting and ending with a letter or
+  digit) of at most 32 bytes, unique in the list. `url` is at most 1024 bytes of printable ASCII,
+  starts with `https://`, has a host, is on port 443 (explicit or default), and has no userinfo,
+  query or fragment. Each server is a remote MCP server reached over streamable HTTP; an entry names
+  no other transport, no command and no headers. No member name is repeated in `mcp` or in an entry.
+  A harness that reports `turn_mcp` refuses an `mcp` member of any other shape. A `config` with no
+  `mcp` member, one that is not a JSON object included, is outside this rule: the harness treats it
+  as it would without the capability.
 - Credentials. `config` is durable and returned by `Replay` (`OPS-15`), so an entry carries no
   credential, which is why it has no headers, userinfo or query. The harness authenticates to each
   server with a credential of its own; an unmediated harness holds only a placeholder that the

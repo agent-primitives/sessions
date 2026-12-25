@@ -1914,7 +1914,9 @@ harness's capability.
     `--strict-mcp-config`, so the work dir still adds no server and each list ends at a flag;
   - leaves Claude Code's tool search at its default (it does not set `ENABLE_TOOL_SEARCH`);
   - logs each server that Claude Code's `system/init` does not report as `connected`. Claude Code
-    gives no reason, and the turn goes on without that server's tools.
+    gives no reason, and the turn goes on without that server's tools. A managed MCP policy on the
+    node (`allowedMcpServers`, `deniedMcpServers`) can drop a requested server, which the harness
+    logs as `not_reported`.
 
   Its refusals name no id, URL or token, and come before any `env` refusal. A file it cannot write
   refuses the turn with a fixed error. With a duplicate `mcp` member the last one is used. Retry

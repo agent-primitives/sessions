@@ -162,7 +162,8 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
 - The harness logs a warning for each server that Claude Code's `system/init` does not report as
   `connected`, with the status it gives (`failed`, `pending`) or `not_reported`. Claude Code gives
   no reason, and the turn goes on without that server's tools. `not_reported` can mean a later
-  Claude Code reserves the name.
+  Claude Code reserves the name. A managed MCP policy on the node (`allowedMcpServers`,
+  `deniedMcpServers`) can also drop a requested server, which the harness logs as `not_reported`.
 - The harness does not set `ENABLE_TOOL_SEARCH`, so Claude Code's default applies. To change it,
   add the variable to `HARNESS_CLAUDE_ENV_ALLOWLIST`.
 - A release before this one, or a node without `HARNESS_CLAUDE_ALLOW_TURN_MCP`, does not report

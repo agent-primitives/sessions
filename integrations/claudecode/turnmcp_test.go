@@ -431,6 +431,7 @@ func TestTurnMCPRefused(t *testing.T) {
 		{name: "url variable in host", config: servers(server("ok", "https://${HOST}.example/"+sentinel)), want: "url has a '$'"},
 		{name: "url dollar", config: servers(server("ok", "https://gw.example/mcp/$"+sentinel)), want: "url has a '$'"},
 		{name: "id reserved", config: servers(ok, server("webagent", "https://gw.example/"+sentinel)), want: "id is a name Claude Code reserves"},
+		{name: "id reserved loosely", config: servers(ok, server("claude-pages", "https://gw.example/"+sentinel)), want: "id is a name Claude Code reserves"},
 		// The mcp refusal comes before an env one.
 		{name: "mcp before env", config: `{"env":{"PATH":"/x"},"mcp":{"servers":[]}}`, want: "mcp servers is empty", turnEnv: []string{"GIT_CONFIG_*"}},
 	} {
@@ -457,11 +458,27 @@ func TestTurnMCPRefused(t *testing.T) {
 	}
 }
 
-// TestTurnMCPReservedIDs: every id Claude Code reserves as a server name is refused before claude
-// starts, and the error does not name it.
+// TestTurnMCPReservedIDs: every id Claude Code 2.1.306 reserves as a server name is refused before
+// claude starts, and the error does not name it. The ids are written out, not taken from
+// claudeReservedIDs, so a name the check misses fails here.
 func TestTurnMCPReservedIDs(t *testing.T) {
 	t.Parallel()
+	reserved := []string{
+		// Compared as is.
+		"ccr-email", "claude-code-remote", "claude-device", "claude-in-chrome", "computer-use",
+		"constructor", "hearthbot", "prototype", "remote-browser", "remote-devices", "webagent",
+		"widgets", "workspace",
+		// Compared with Claude_Pages and Claude_Docs after lowercasing and dropping all but letters
+		// and digits.
+		"claude-pages", "claudepages", "claude-docs", "claudedocs", "c-l-a-u-d-e-p-a-g-e-s",
+		"claude--docs",
+	}
 	for id := range claudeReservedIDs {
+		if !slices.Contains(reserved, id) {
+			t.Errorf("claudeReservedIDs has %q, which this test does not cover", id)
+		}
+	}
+	for _, id := range reserved {
 		t.Run(id, func(t *testing.T) {
 			t.Parallel()
 			if !dnsLabel(id) {
@@ -482,6 +499,26 @@ func TestTurnMCPReservedIDs(t *testing.T) {
 				t.Fatalf("spawned %d processes", len(got))
 			}
 		})
+	}
+}
+
+// TestLooseName: looseName lowercases and drops everything but a-z and 0-9, as Claude Code 2.1.306
+// does before comparing a name with Claude_Pages and Claude_Docs, whose forms are the loose names.
+func TestLooseName(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{
+		"Claude_Pages":    "claudepages",
+		"Claude_Docs":     "claudedocs",
+		"claude-pages":    "claudepages",
+		"C.l a-u_D!e9":    "claude9",
+		"":                "",
+		"---":             "",
+		"web-agent-01":    "webagent01",
+		"ZZ-top_0-9-a-z.": "zztop09az",
+	} {
+		if got := looseName(in); got != want {
+			t.Errorf("looseName(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -509,6 +546,9 @@ func TestTurnMCPAccepted(t *testing.T) {
 		{name: "digits and hyphens", config: mcpConfigJSON(t, "0-a-1", "https://gw.example/mcp"), ids: []string{"0-a-1"}},
 		// Only the exact reserved names are refused.
 		{name: "near reserved ids", config: mcpConfigJSON(t, "webagent-1", "https://gw.example/mcp", "my-workspace", "https://gw.example/mcp"), ids: []string{"webagent-1", "my-workspace"}},
+		// The names compared as is are not compared loosely, and a loose name matches only whole.
+		{name: "loose forms of exact reserved ids", config: mcpConfigJSON(t, "web-agent", "https://gw.example/mcp", "work-space", "https://gw.example/mcp", "claudeinchrome", "https://gw.example/mcp"), ids: []string{"web-agent", "work-space", "claudeinchrome"}},
+		{name: "near loose reserved ids", config: mcpConfigJSON(t, "claude-page", "https://gw.example/mcp", "claude-pages-1", "https://gw.example/mcp", "my-claude-docs", "https://gw.example/mcp", "claude", "https://gw.example/mcp"), ids: []string{"claude-page", "claude-pages-1", "my-claude-docs", "claude"}},
 		{name: "braces without dollar", config: mcpConfigJSON(t, "a", "https://gw.example/mcp/{x}"), ids: []string{"a"}},
 		{name: "1024-byte url", config: mcpConfigJSON(t, "a", long), ids: []string{"a"}},
 		{name: "explicit port and empty port", config: mcpConfigJSON(t, "a", "https://gw.example:443/mcp", "b", "https://gw.example:/mcp", "c", "https://[::1]/mcp"), ids: []string{"a", "b", "c"}},

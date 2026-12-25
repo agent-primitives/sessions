@@ -29,11 +29,17 @@ var (
 // cause, which names the temp directory and file, is logged instead.
 var errMCPConfigWrite = errors.New("claudecode: cannot write the turn's MCP config file")
 
-// claudeReservedIDs are the DNS-1123 labels Claude Code 2.1.306 reserves as MCP server names. Its
-// --mcp-config loader skips such a server with only a warning, so claude would start without it,
-// or refuses the name outright. Some are reserved only for hosted Claude Code; every one is
-// refused, so no environment the operator passes to claude drops a server. A later Claude Code can
-// reserve more names: the harness then logs the server as not_reported (logMCP).
+// claudeReservedIDs are the DNS-1123 labels Claude Code 2.1.306 reserves as MCP server names when
+// a name is compared as is, and claudeReservedLoose the names it reserves after lowercasing the
+// name and dropping everything but letters and digits (looseName): it compares Claude_Pages and
+// Claude_Docs that way, so claude-pages, claudepages and claude-docs are reserved too. Every other
+// reserved name in 2.1.306 is compared as is. Its --mcp-config loader skips a server with a
+// reserved name with only a warning, so claude would start without it, or refuses the name
+// outright. The loose names, widgets and remote-browser are reserved only when claude runs hosted
+// (CLAUDE_CODE_REMOTE in its environment). claudeReserved refuses every name in both sets whatever
+// the environment, so no environment the operator passes to claude makes it skip a server for its
+// name. A later Claude Code can reserve more names: the harness then logs the server as
+// not_reported (logMCP).
 var claudeReservedIDs = map[string]bool{
 	"ccr-email":          true,
 	"claude-code-remote": true,
@@ -50,9 +56,38 @@ var claudeReservedIDs = map[string]bool{
 	"workspace":          true,
 }
 
+// claudeReservedLoose holds the looseName form of each name Claude Code 2.1.306 reserves by a
+// loose match (see claudeReservedIDs).
+var claudeReservedLoose = map[string]bool{
+	"claudedocs":  true, // Claude_Docs
+	"claudepages": true, // Claude_Pages
+}
+
+// claudeReserved reports whether Claude Code 2.1.306 reserves id as a server name, compared as is
+// (claudeReservedIDs) or in its looseName form (claudeReservedLoose).
+func claudeReserved(id string) bool {
+	return claudeReservedIDs[id] || claudeReservedLoose[looseName(id)]
+}
+
+// looseName returns s lowercased with every byte but an ASCII letter or digit dropped, the form in
+// which Claude Code compares a server name with Claude_Pages and Claude_Docs. It differs from
+// Claude Code's only for non-ASCII input, which no DNS-1123 label holds.
+func looseName(s string) string {
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case 'a' <= c && c <= 'z', '0' <= c && c <= '9':
+			b = append(b, c)
+		case 'A' <= c && c <= 'Z':
+			b = append(b, c+('a'-'A'))
+		}
+	}
+	return string(b)
+}
+
 // mcpServer is one validated entry of a turn's "mcp" member.
 type mcpServer struct {
-	id  string // a DNS-1123 label of at most 32 bytes, unique in the turn, not claudeReservedIDs
+	id  string // a DNS-1123 label of at most 32 bytes, unique in the turn, not claudeReserved
 	url string // https on port 443, no userinfo, query, fragment or '$'
 }
 
@@ -104,7 +139,7 @@ func (h *Harness) turnConfig(config []byte) ([]string, []mcpServer, error) {
 // "servers", an array of 1 to 32 objects with exactly the string members "id" and "url". Members
 // are matched case-sensitively. Entries are checked in order, so the same member always gets the
 // same error; no error names an id or a URL. On top of WIRE-17, it refuses an id Claude Code
-// reserves (claudeReservedIDs), which claude would skip, and a url with a '$', which Claude Code
+// reserves (claudeReserved), which claude would skip, and a url with a '$', which Claude Code
 // expands from its environment (${NAME}): the url claude requests is the one validated and
 // journaled, and no variable of the node goes to a host the producer picks.
 func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
@@ -151,7 +186,7 @@ func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
 			return nil, fmt.Errorf("%w: an mcp server id is longer than %d bytes", errTurnMCP, maxTurnMCPID)
 		case !dnsLabel(id):
 			return nil, fmt.Errorf("%w: an mcp server id is not a DNS-1123 label", errTurnMCP)
-		case claudeReservedIDs[id]:
+		case claudeReserved(id):
 			return nil, fmt.Errorf("%w: an mcp server id is a name Claude Code reserves", errTurnMCP)
 		case seen[id]:
 			return nil, fmt.Errorf("%w: two mcp servers have the same id", errTurnMCP)

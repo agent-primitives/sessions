@@ -144,8 +144,8 @@
 // mcp__<id>__<tool>. A url is https on port 443, at most 1024 bytes, with a host and no userinfo,
 // query or fragment. Servers are remote streamable HTTP; an entry names no command and no headers.
 // The harness also refuses an id Claude Code 2.1.306 reserves as a server name (webagent,
-// workspace and others: claudeReservedIDs), since claude would start without that server, and a url
-// with a '$', since Claude Code expands ${NAME} in it from its own environment.
+// workspace, claude-pages and others: claudeReserved), since claude would start without that
+// server, and a url with a '$', since Claude Code expands ${NAME} in it from its own environment.
 // The harness writes them to a new file in the temp directory (TMPDIR, which New refuses inside
 // WorkDir), mode 0600, passes it as --mcp-config followed by --allowedTools mcp__<id> for each
 // server (without it, acceptEdits denies every MCP call), and removes the file when the turn ends,

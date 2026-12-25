@@ -144,9 +144,11 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
   also refuses an `id` that Claude Code reserves as a server name, such as `webagent` or
   `workspace`, since Claude Code would start without that server, and a `url` with a `$`, since
   Claude Code expands `${NAME}` in it from its own environment. The list of reserved names is Claude
-  Code 2.1.306's. The error names no id, URL or token. Without `HARNESS_CLAUDE_ALLOW_TURN_MCP`, a
-  turn with an `mcp` member is refused. A `Start.Config` with no `mcp` member, one that is not a
-  JSON object included, runs the turn as before with the setting on or off.
+  Code 2.1.306's, including those it reserves only when it runs hosted and those it matches
+  ignoring case and punctuation (`claude-pages`, `claude-docs`). The error names no id, URL or
+  token. Without `HARNESS_CLAUDE_ALLOW_TURN_MCP`, a turn with an `mcp` member is refused. A
+  `Start.Config` with no `mcp` member, one that is not a JSON object included, runs the turn as
+  before with the setting on or off.
 - For each such turn the harness writes the servers to a new file in `TMPDIR`, mode 0600, and
   passes it as `--mcp-config`, with `--allowedTools mcp__<id>` for each server, since
   `acceptEdits` denies every MCP call without it. `--strict-mcp-config` stays, so the work dir

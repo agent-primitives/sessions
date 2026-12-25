@@ -29,9 +29,9 @@ var (
 	errTurnMCP    = errors.New("claudecode: invalid per-turn MCP servers in Start.Config")
 )
 
-// errMCPConfigWrite refuses a turn whose MCP config file cannot be written, the temp directory New
-// checked no longer having its path included (checkMCPDir). Its text is fixed; the cause, which
-// names the temp directory and file, is logged instead.
+// errMCPConfigWrite refuses a turn whose MCP config file cannot be written, including when the
+// temp directory New checked no longer has its path (checkMCPDir). Its text is fixed; the cause,
+// which names the temp directory and file, is logged instead.
 var errMCPConfigWrite = errors.New("claudecode: cannot write the turn's MCP config file")
 
 // errWorkDirReplaced refuses a turn with MCP servers whose work dir was replaced or removed, so it

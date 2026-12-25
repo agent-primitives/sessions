@@ -270,8 +270,10 @@ func validMCPAuthToken(t string) bool {
 }
 
 // mcpConfigDir returns the directory per-turn MCP config files are written to: the temp directory
-// (TMPDIR), which must exist and must not be, or be inside, workDir, after symlinks on both. The
-// work dir is where the turn's tools write and Claude Code looks for project settings.
+// (TMPDIR) with its symlinks resolved, which must exist and must not be, or be inside, workDir,
+// after symlinks on both. The work dir is where the turn's tools write and Claude Code looks for
+// project settings. It returns the resolved path, the one it checked: a symlink on the way to
+// TMPDIR, even one inside workDir that a turn can retarget, does not move later files.
 func mcpConfigDir(workDir string) (string, error) {
 	dir, err := filepath.Abs(os.TempDir())
 	if err != nil {
@@ -288,7 +290,7 @@ func mcpConfigDir(workDir string) (string, error) {
 	if rel, err := filepath.Rel(realWork, realDir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("claudecode: AllowTurnMCP: the temp directory %q is inside WorkDir; set TMPDIR outside it", dir)
 	}
-	return dir, nil
+	return realDir, nil
 }
 
 // mcpConfigFile is Claude Code's --mcp-config file shape.

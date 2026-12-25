@@ -116,8 +116,8 @@ func TestTurnMCPNewValidation(t *testing.T) {
 	}
 }
 
-// TestTurnMCPConfigDir: config files go to the temp directory, which New refuses inside WorkDir,
-// symlinks resolved. Not parallel: it sets TMPDIR.
+// TestTurnMCPConfigDir: config files go to the temp directory with its symlinks resolved, which
+// New refuses inside WorkDir. Not parallel: it sets TMPDIR.
 func TestTurnMCPConfigDir(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -126,10 +126,18 @@ func TestTurnMCPConfigDir(t *testing.T) {
 	work, outside := t.TempDir(), t.TempDir()
 	inside := filepath.Join(work, "tmp")
 	link := filepath.Join(outside, "link")
+	workLink := filepath.Join(work, "out") // in the work dir, so a turn can retarget it
 	if err := os.Mkdir(inside, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(inside, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, workLink); err != nil {
+		t.Fatal(err)
+	}
+	realOutside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := Config{Binary: exe, WorkDir: work, PermissionMode: "dontAsk", AllowTurnMCP: true, MCPAuthToken: mcpToken}
@@ -137,6 +145,7 @@ func TestTurnMCPConfigDir(t *testing.T) {
 		name, tmpdir, want string
 	}{
 		{name: "outside", tmpdir: outside},
+		{name: "symlink in work dir to outside", tmpdir: workLink},
 		{name: "work dir", tmpdir: work, want: "is inside WorkDir"},
 		{name: "inside", tmpdir: inside, want: "is inside WorkDir"},
 		{name: "symlink to inside", tmpdir: link, want: "is inside WorkDir"},
@@ -154,10 +163,35 @@ func TestTurnMCPConfigDir(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if h.mcpDir != test.tmpdir {
-				t.Fatalf("mcpDir = %q, want %q", h.mcpDir, test.tmpdir)
+			if h.mcpDir != realOutside {
+				t.Fatalf("mcpDir = %q, want %q", h.mcpDir, realOutside)
 			}
 		})
+	}
+
+	// Retargeting the work dir's symlink after New does not move the files: they go to the
+	// directory New checked.
+	t.Setenv("TMPDIR", workLink)
+	h, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(workLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inside, workLink); err != nil {
+		t.Fatal(err)
+	}
+	path, err := h.writeMCPConfig([]mcpServer{{id: "github", url: "https://gw.example/github"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.removeMCPConfig(path)
+	if filepath.Dir(path) != realOutside {
+		t.Fatalf("config file %q is not in %q", path, realOutside)
+	}
+	if left := dirEntries(t, inside); len(left) != 0 {
+		t.Fatalf("config files in the work dir: %q", left)
 	}
 }
 

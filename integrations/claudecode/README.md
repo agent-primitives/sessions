@@ -153,8 +153,10 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
   passes it as `--mcp-config`, with `--allowedTools mcp__<id>` for each server, since
   `acceptEdits` denies every MCP call without it. `--strict-mcp-config` stays, so the work dir
   adds no server. The file is removed when the turn ends, a failed or cancelled turn included.
-  `TMPDIR` must be outside `HARNESS_CLAUDE_WORKDIR`; the node refuses to start otherwise. A file a
-  crashed node leaves behind is not cleaned up later.
+  `TMPDIR` must be outside `HARNESS_CLAUDE_WORKDIR`; the node refuses to start otherwise. The node
+  resolves the symlinks in `TMPDIR` once, at startup, and writes every file to the directory it
+  checked, so retargeting a symlink later does not move them. A file a crashed node leaves behind
+  is not cleaned up later.
 - Each server gets `Authorization: Bearer <HARNESS_CLAUDE_MCP_AUTH_TOKEN>`, as `claude` gets
   `ANTHROPIC_AUTH_TOKEN`: it must be a placeholder the runtime's egress replaces with the session's
   credential, since a tool in the turn can read the file. With the header set, Claude Code does no

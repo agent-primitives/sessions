@@ -122,6 +122,10 @@ type Capabilities struct {
 	// This keeps a reasoning harness on STATELESS_REPLAY — it adds NO snapshot edge. Verified
 	// across Anthropic/OpenAI/Gemini in the Track A reasoning-continuity spike.
 	ReasoningReplay bool
+	// TurnMCP: the harness applies a Start.Config "mcp" member, remote MCP servers for one turn,
+	// or fails the Start; it never ignores the member (spec WIRE-16). A harness that does not
+	// report it may ignore the member, so a producer sends "mcp" only to one that reports it.
+	TurnMCP bool
 }
 
 // Start is the per-execution invocation the host sends to the harness.

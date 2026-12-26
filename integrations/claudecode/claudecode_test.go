@@ -25,16 +25,23 @@ import (
 func TestDescribe(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name  string
-		model string
-		want  []string
+		name    string
+		model   string
+		want    []string
+		turnMCP bool
 	}{
 		{name: "no model"},
 		{name: "configured model", model: "claude-test-model-1", want: []string{"claude-test-model-1"}},
+		// turn_mcp is reported only when AllowTurnMCP is set.
+		{name: "turn MCP", turnMCP: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			h := newTestHarness(t, Config{Model: test.model})
+			cfg := Config{Model: test.model}
+			if test.turnMCP {
+				cfg.AllowTurnMCP, cfg.MCPAuthToken = true, "placeholder"
+			}
+			h := newTestHarness(t, cfg)
 			got, err := h.Describe(context.Background())
 			if err != nil {
 				t.Fatal(err)
@@ -43,13 +50,14 @@ func TestDescribe(t *testing.T) {
 			// behavior changes.
 			want := api.Descriptor{
 				ID:           "claudecode",
-				Version:      "2",
+				Version:      "3",
 				Models:       test.want,
 				HarnessClass: api.HarnessClassUnmediated,
 				Capabilities: api.Capabilities{
 					Resumability: api.ResumabilityRequiresMemorySnapshot,
 					ForkSafe:     false,
 					Streaming:    true,
+					TurnMCP:      test.turnMCP,
 				},
 			}
 			if !reflect.DeepEqual(got, want) {
@@ -934,8 +942,8 @@ func TestCancelledBeforeStart(t *testing.T) {
 		t.Fatalf("retry = %v", err)
 	}
 	// A ctx cancelled after begin, while the inputs are checked, still launches nothing.
-	tr := &turn{h: h, sink: &recordingSink{t: t}, sessionUID: "uid", flag: "--resume", sessionID: sessionID("uid", 0)}
-	if err := tr.run(ctx, h.args(tr.flag, tr.sessionID, "", ""), "go"); !errors.Is(err, context.Canceled) {
+	tr := &turn{h: h, sink: &recordingSink{t: t}, sessionUID: "uid", flag: "--resume", sessionID: sessionID("uid", 0), dir: h.cfg.WorkDir}
+	if err := tr.run(ctx, h.args(tr.flag, tr.sessionID, "", "", "", nil), "go"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("run = %v", err)
 	}
 	if got := starts(t, h); len(got) != 1 {

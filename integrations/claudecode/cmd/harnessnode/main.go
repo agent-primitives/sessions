@@ -15,9 +15,22 @@
 //     CLAUDE_CONFIG_DIR by default; add proxy or CA variables here when the deployment needs them.
 //   - HARNESS_CLAUDE_TURN_ENV_ALLOWLIST: optional comma-separated entries, each a variable name or a
 //     name prefix followed by '*' (GIT_CONFIG_*), that a turn's Start.Config may set for that turn
-//     (claudecode.Config.TurnEnvAllowlist). Unset, Start.Config is not read. An entry that names or
-//     could match a reserved variable (PATH, HOME, the model credential, CLAUDE_CONFIG_DIR, loader
-//     variables) is refused.
+//     (claudecode.Config.TurnEnvAllowlist). Unset, the "env" member of Start.Config is not read.
+//     An entry that names or could match a reserved variable (PATH, HOME, the model credential,
+//     CLAUDE_CONFIG_DIR, loader variables) is refused.
+//   - HARNESS_CLAUDE_ALLOW_TURN_MCP: a boolean, default false. When true, a turn's Start.Config may
+//     give that turn remote MCP servers in an "mcp" member (claudecode.Config.AllowTurnMCP), and
+//     Describe reports the turn_mcp capability. When false, a turn with an "mcp" member is refused.
+//     Either way, a Start.Config with no "mcp" member runs as before.
+//     TMPDIR, where each turn's MCP config file is written, must be outside the work dir, and the
+//     node must be able to read it as well as write and search it. When true, the node also
+//     resolves the symlinks in HARNESS_CLAUDE_WORKDIR and TMPDIR once, at startup, so retargeting a
+//     link later does not move the files or a turn with an "mcp" member. A turn without one runs in
+//     HARNESS_CLAUDE_WORKDIR as given.
+//   - HARNESS_CLAUDE_MCP_AUTH_TOKEN: the placeholder sent to every per-turn MCP server as
+//     "Authorization: Bearer <value>" (claudecode.Config.MCPAuthToken), for the runtime's egress to
+//     replace. Required when HARNESS_CLAUDE_ALLOW_TURN_MCP is true, refused otherwise. It must not
+//     be a credential: a tool in the turn can read it.
 //   - HARNESS_MODEL: optional; pins --model and the harness's declared model.
 //   - HARNESS_CLAUDE_MAX_TURNS, HARNESS_CLAUDE_MAX_BUDGET_USD: optional per-turn limits.
 //
@@ -59,6 +72,14 @@ func newHarness(s harnessnode.Settings) (api.Harness, error) {
 	}
 	cfg.EnvAllowlist = list(os.Getenv("HARNESS_CLAUDE_ENV_ALLOWLIST"))
 	cfg.TurnEnvAllowlist = list(os.Getenv("HARNESS_CLAUDE_TURN_ENV_ALLOWLIST"))
+	if v := os.Getenv("HARNESS_CLAUDE_ALLOW_TURN_MCP"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("HARNESS_CLAUDE_ALLOW_TURN_MCP=%q: want a boolean", v)
+		}
+		cfg.AllowTurnMCP = b
+	}
+	cfg.MCPAuthToken = os.Getenv("HARNESS_CLAUDE_MCP_AUTH_TOKEN")
 	if v := os.Getenv("HARNESS_CLAUDE_MAX_TURNS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 {

@@ -1527,11 +1527,22 @@ records only.
 - `OPS-19`: `Resume` MUST, in order: admit the harness (§13.2), restore from this session's own
   latest `SUSPEND` snapshot reference (one inherited from a parent is skipped; with none, it uses
   `{local: uid}`), open the harness client, mint a fence, run recovery (§8.6), and append
-  `LIFECYCLE_RESUME` at the current head. A cursor-checked `Resume` (`OPS-29`) also mints an
-  early fence after admission and before restore.
+  `LIFECYCLE_RESUME`. When Resume restored this session's own checkpoint, the append is bound to the
+  verified source plus records that recovery itself committed: peer movement after Restore is
+  `ABORTED` even without `expected_last_seq`, and the caller must retry from a fresh read. Other
+  successful Resume paths append at the current head. A cursor-checked `Resume` (`OPS-29`) also mints an
+  early fence after admission and before restore. If `Restore` of this session's own durable or
+  memory-capable checkpoint succeeds and a later step fails, the reference host closes the harness
+  connection and best-effort snapshots the exact restored compute again on a bounded context,
+  detached from caller cancellation. It does so only while the journal is byte-for-byte unchanged,
+  still verifies, still records that checkpoint as its current `COLD` state, and remains safe for a
+  memory checkpoint (`OPS-3`). A committed reconciliation appends a fresh `LIFECYCLE_SUSPEND`, is
+  reported to a streaming observer, and advances the cursor, but does not replace or wrap the
+  original `Resume` error. A caller retrying with `expected_last_seq` MUST read the new head.
 - `OPS-20`: `ResumeRequest.boot` is deprecated and ignored.
 - `OPS-29`: `ResumeRequest.expected_last_seq` has explicit presence. When unset, `Resume` performs
-  no cursor check. When set (0 asserts an empty journal), the host MUST compare it with the journal
+  no caller-supplied cursor check; the source-binding check in `OPS-19` still applies after restoring
+  an owned checkpoint. When set (0 asserts an empty journal), the host MUST compare it with the journal
   head and fail with `ABORTED` on a mismatch; the reference host's message names both values. The
   comparison runs at each of these points that the call reaches:
   - under the session guard, before approval inspection, harness resolution, and invocation
@@ -1545,7 +1556,8 @@ records only.
 - A refusal at the first check mints no fence and performs no runtime IO. A refusal after a fence
   leaves that fence minted, so older writers are superseded (`LOG-12`) even though `Resume` refused.
   A refusal at the last check may already have restored compute, but the harness does not run and
-  nothing is appended.
+  the bounded reconciliation above may append `LIFECYCLE_SUSPEND` when its prerequisites still
+  hold. A cursor conflict itself is evidence of another writer and is not reconciled.
 - `expected_last_seq` is not an execution lease and does not make tool execution exactly-once: it
   cannot cancel effects already in flight, and a later writer can still supersede the `Resume`.
 - Approval cases are in §10.4.
@@ -2095,8 +2107,14 @@ The reference host takes it as `placement.Backend` in
   not call `Stop` when a later step of `Exec` or `Resume` fails after `Create` or `Restore`
   succeeded (the allocation confirm, the dial, the `RT-3` check, the fence, the run, an approval
   park's handoff before its `LIFECYCLE_SUSPEND` commits, or the `LIFECYCLE_RESUME` append).
-  Instead it reads the journal and verifies its hash chain (`CHAIN-12`) to decide who owns the
-  compute:
+  A failed `Resume` that restored its own current durable or memory-capable checkpoint first tries
+  the bounded `OPS-19` reconciliation. It disarms the handling below only after the compensating
+  `LIFECYCLE_SUSPEND` commits, or after `Snapshot` returned success and therefore made the compute
+  cold but publication failed. For a memory-tier harness the latter is an unrecorded checkpoint
+  quarantined by `RT-4b`; a stateless backend may later attach and reconstruct from the journal.
+  The host logs fixed operational metadata and returns the original `Resume` error. If
+  reconciliation is skipped or fails before capture, the host reads the journal and verifies its
+  hash chain (`CHAIN-12`) to decide who owns the compute:
   - The journal owns it: the journal as the host reads it after the failure leaves the compute
     `LIVE`, what left it `LIVE` ran on the harness the call runs on, and the runtime returned no
     replacement. `LIVE` here is the host's own fold of the records: it follows `SES-8`, except that

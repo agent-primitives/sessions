@@ -211,6 +211,7 @@ func TestMemoryResumeMovedHeadPrecedesUnsafeTurn(t *testing.T) {
 type resumeRestoreProbe struct {
 	placement.Backend
 	beforeRestore func()
+	afterRestore  func()
 	restores      int
 }
 
@@ -219,7 +220,11 @@ func (b *resumeRestoreProbe) Restore(ctx context.Context, ref api.SnapshotRef) (
 	if b.beforeRestore != nil {
 		b.beforeRestore()
 	}
-	return b.Backend.Restore(ctx, ref)
+	inc, err := b.Backend.Restore(ctx, ref)
+	if b.afterRestore != nil {
+		b.afterRestore()
+	}
+	return inc, err
 }
 
 func TestCheckedResumeRestoreRefusesConcurrentMemoryFork(t *testing.T) {

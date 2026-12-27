@@ -33,6 +33,8 @@ type suspendControl struct {
 	calls            []string
 	snapshotErr      error
 	snapshotFidelity substrate.SnapshotFidelity
+	snapshotCtxErr   error
+	snapshotDeadline bool
 	afterSuspend     func()
 	afterResume      func()
 	// beforeSuspend, when set, runs once as SuspendActor starts: after the backend's check and
@@ -136,8 +138,14 @@ func (c *suspendControl) ResumeActor(_ context.Context, ref substrate.ActorRef) 
 	return c.info(ref, a), nil
 }
 
-func (c *suspendControl) SuspendActor(_ context.Context, ref substrate.ActorRef) (substrate.ActorInfo, error) {
+func (c *suspendControl) SuspendActor(ctx context.Context, ref substrate.ActorRef) (substrate.ActorInfo, error) {
+	return c.suspendActor(ctx, ref)
+}
+
+func (c *suspendControl) suspendActor(ctx context.Context, ref substrate.ActorRef) (substrate.ActorInfo, error) {
 	c.calls = append(c.calls, "suspend:"+ref.Name)
+	c.snapshotCtxErr = ctx.Err()
+	_, c.snapshotDeadline = ctx.Deadline()
 	if c.beforeSuspend != nil {
 		hook := c.beforeSuspend
 		c.beforeSuspend = nil
@@ -682,6 +690,324 @@ func TestPeerSuspendDuringAllocationReportsTheWokenActor(t *testing.T) {
 	}
 }
 
+func TestFailedResumeResnapshotsRestoredActor(t *testing.T) {
+	for _, memory := range []bool{false, true} {
+		t.Run(map[bool]string{false: "stateless", true: "memory"}[memory], func(t *testing.T) {
+			ctx := t.Context()
+			ctl := newSuspendControl()
+			owner, _ := newSuspendPlacer(t, ctl, memory)
+			log := newSuspendStore(t).Session("session")
+			execSuspendTurn(t, owner, log, "session", "first")
+			first, err := owner.Suspend(ctx, log, "session")
+			if err != nil {
+				t.Fatal(err)
+			}
+			errDial := errors.New("injected dial failure")
+			desc, err := (echoagent.Harness{}).Describe(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if memory {
+				desc.Capabilities.Resumability = api.ResumabilityRequiresMemorySnapshot
+			}
+			backend := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
+			host := placement.New(backend, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				return nil, nil, errDial
+			}))
+			var observed []eventlog.Record
+			ctl.calls = nil
+			err = host.Resume(ctx, log, "session", placement.WithResumeObserver(controller.Observer{OnRecord: func(record eventlog.Record) {
+				observed = append(observed, record)
+			}}))
+			if !errors.Is(err, errDial) || errors.Is(err, placement.ErrComputeLeftRunning) {
+				t.Fatalf("Resume = %v, want the original dial failure after reconciliation", err)
+			}
+			if want := []string{"resume:session", "suspend:session"}; !reflect.DeepEqual(ctl.calls, want) {
+				t.Fatalf("runtime calls = %v, want %v", ctl.calls, want)
+			}
+			actor := ctl.actors[substrate.ActorRef{Atespace: "space", Name: "session"}]
+			if actor == nil || actor.status != substrate.StatusSuspended || actor.worker {
+				t.Fatalf("actor = %+v, want reconciled cold compute", actor)
+			}
+			records := suspendRecords(t, log)
+			last := records[len(records)-1]
+			if last.Event.Lifecycle == nil || last.Event.Lifecycle.Kind != api.LifecycleSuspend ||
+				last.Event.Lifecycle.Snapshot == nil || *last.Event.Lifecycle.Snapshot == first {
+				t.Fatalf("last record = %+v, want a fresh SUSPEND", last.Event)
+			}
+			if len(observed) != 1 || observed[0].Seq != last.Seq {
+				t.Fatalf("observed = %+v, want the compensating SUSPEND at seq %d", observed, last.Seq)
+			}
+			if ctl.snapshotCtxErr != nil || !ctl.snapshotDeadline {
+				t.Fatalf("snapshot context = err %v deadline %t, want bounded context", ctl.snapshotCtxErr, ctl.snapshotDeadline)
+			}
+			if err := owner.Resume(t.Context(), log, "session"); err != nil {
+				t.Fatalf("Resume after reconciliation: %v", err)
+			}
+		})
+	}
+}
+
+func TestFailedResumeReconciliationClosesHarnessAndDetachesCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	ctl := newSuspendControl()
+	owner, _ := newSuspendPlacer(t, ctl, false)
+	log := newSuspendStore(t).Session("session")
+	execSuspendTurn(t, owner, log, "session", "first")
+	if _, err := owner.Suspend(ctx, log, "session"); err != nil {
+		t.Fatal(err)
+	}
+	desc, err := (echoagent.Harness{}).Describe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
+	closed := false
+	ctl.afterResume = cancel
+	ctl.beforeSuspend = func() {
+		if !closed {
+			t.Error("reconciliation started before the harness closed")
+		}
+	}
+	host := placement.New(backend, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return echoagent.Harness{}, func() error { closed = true; return nil }, nil
+	}))
+	err = host.Resume(ctx, log, "session")
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, placement.ErrAdmissionInterrupted) ||
+		errors.Is(err, placement.ErrComputeLeftRunning) {
+		t.Fatalf("Resume = %v, want original caller cancellation after reconciliation", err)
+	}
+	if !closed || ctl.snapshotCtxErr != nil || !ctl.snapshotDeadline {
+		t.Fatalf("closed=%t snapshot context err=%v deadline=%t", closed, ctl.snapshotCtxErr, ctl.snapshotDeadline)
+	}
+	actor := ctl.actors[substrate.ActorRef{Atespace: "space", Name: "session"}]
+	if actor == nil || actor.worker || actor.status != substrate.StatusSuspended {
+		t.Fatalf("actor = %+v, want cold after canceled Resume", actor)
+	}
+}
+
+func TestFailedResumeSkipsReconciliationWhenHarnessCloseFails(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	ctl := newSuspendControl()
+	owner, _ := newSuspendPlacer(t, ctl, false)
+	log := newSuspendStore(t).Session("session")
+	execSuspendTurn(t, owner, log, "session", "first")
+	if _, err := owner.Suspend(ctx, log, "session"); err != nil {
+		t.Fatal(err)
+	}
+	desc, err := (echoagent.Harness{}).Describe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
+	closeErr := errors.New("injected close failure")
+	ctl.afterResume = cancel
+	host := placement.New(backend, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return echoagent.Harness{}, func() error { return closeErr }, nil
+	}))
+	ctl.calls = nil
+	err = host.Resume(ctx, log, "session")
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, placement.ErrComputeLeftRunning) {
+		t.Fatalf("Resume = %v, want cancellation with running-compute report", err)
+	}
+	if want := []string{"resume:session"}; !reflect.DeepEqual(ctl.calls, want) {
+		t.Fatalf("runtime calls = %v, want no checkpoint after uncertain close", ctl.calls)
+	}
+	actor := ctl.actors[substrate.ActorRef{Atespace: "space", Name: "session"}]
+	if actor == nil || !actor.worker || actor.status != substrate.StatusRunning {
+		t.Fatalf("actor = %+v, want running after skipped reconciliation", actor)
+	}
+}
+
+func TestFailedResumeKeepsGuardFallbackWhenResnapshotFails(t *testing.T) {
+	for _, failure := range []string{"snapshot", "append"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := t.Context()
+			ctl := newSuspendControl()
+			owner, _ := newSuspendPlacer(t, ctl, false)
+			store := newSuspendStore(t)
+			base := store.Session("session")
+			execSuspendTurn(t, owner, base, "session", "first")
+			if _, err := owner.Suspend(ctx, base, "session"); err != nil {
+				t.Fatal(err)
+			}
+			errDial := errors.New("injected dial failure")
+			errReconcile := errors.New("injected reconciliation failure")
+			desc, err := (echoagent.Harness{}).Describe(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
+			host := placement.New(backend, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				return nil, nil, errDial
+			}))
+			var log eventlog.Store = base
+			if failure == "snapshot" {
+				ctl.snapshotErr = errReconcile
+			} else {
+				log = suspendFailStore{Store: base, operation: "append", err: errReconcile}
+			}
+			before := suspendRecords(t, base)
+			err = host.Resume(ctx, log, "session")
+			if !errors.Is(err, errDial) || errors.Is(err, errReconcile) {
+				t.Fatalf("Resume = %v, want only the original dial failure in its cause chain", err)
+			}
+			actor := ctl.actors[substrate.ActorRef{Atespace: "space", Name: "session"}]
+			if failure == "snapshot" {
+				if !errors.Is(err, placement.ErrComputeLeftRunning) || actor == nil || !actor.worker || actor.status != substrate.StatusRunning {
+					t.Fatalf("snapshot failure = %v actor %+v, want guard report for running compute", err, actor)
+				}
+			} else {
+				if errors.Is(err, placement.ErrComputeLeftRunning) || actor == nil || actor.worker || actor.status != substrate.StatusSuspended {
+					t.Fatalf("append failure = %v actor %+v, want original error with cold unrecorded capture", err, actor)
+				}
+			}
+			if after := suspendRecords(t, base); !reflect.DeepEqual(after, before) {
+				t.Fatal("failed reconciliation changed the journal")
+			}
+		})
+	}
+}
+
+func TestFailedResumeMarkerAppendResnapshotsRestoredActor(t *testing.T) {
+	ctx := t.Context()
+	ctl := newSuspendControl()
+	owner, _ := newSuspendPlacer(t, ctl, false)
+	base := newSuspendStore(t).Session("session")
+	execSuspendTurn(t, owner, base, "session", "first")
+	if _, err := owner.Suspend(ctx, base, "session"); err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("injected RESUME append failure")
+	log := suspendFailStore{Store: base, operation: "append-resume", err: cause}
+	desc, err := (echoagent.Harness{}).Describe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
+	host := placement.New(backend, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return echoagent.Harness{}, func() error { return nil }, nil
+	}))
+	ctl.calls = nil
+	err = host.Resume(ctx, log, "session")
+	if !errors.Is(err, cause) || errors.Is(err, placement.ErrComputeLeftRunning) {
+		t.Fatalf("Resume = %v, want the original append failure after reconciliation", err)
+	}
+	if want := []string{"resume:session", "suspend:session"}; !reflect.DeepEqual(ctl.calls, want) {
+		t.Fatalf("runtime calls = %v, want %v", ctl.calls, want)
+	}
+	actor := ctl.actors[substrate.ActorRef{Atespace: "space", Name: "session"}]
+	if actor == nil || actor.worker || actor.status != substrate.StatusSuspended {
+		t.Fatalf("actor = %+v, want cold after failed RESUME append", actor)
+	}
+	records := suspendRecords(t, base)
+	last := records[len(records)-1].Event
+	if last.Lifecycle == nil || last.Lifecycle.Kind != api.LifecycleSuspend {
+		t.Fatalf("last event = %+v, want compensating SUSPEND", last)
+	}
+	if err := host.Resume(ctx, base, "session"); err != nil {
+		t.Fatalf("Resume after failed marker reconciliation: %v", err)
+	}
+}
+
+func TestFailedResumeSkipsResnapshotAfterPeerMovement(t *testing.T) {
+	ctx := t.Context()
+	ctl := newSuspendControl()
+	owner, _ := newSuspendPlacer(t, ctl, false)
+	store := newSuspendStore(t)
+	base := store.Session("session")
+	execSuspendTurn(t, owner, base, "session", "first")
+	if _, err := owner.Suspend(ctx, base, "session"); err != nil {
+		t.Fatal(err)
+	}
+	errDial := errors.New("injected dial failure")
+	desc, err := (echoagent.Harness{}).Describe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
+	host := placement.New(backend, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return nil, nil, errDial
+	}))
+	log := suspendFailStore{Store: base}
+	appended := false
+	log.operation = ""
+	ctl.afterResume = func() {
+		fence, ferr := base.NewFence()
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		head, herr := base.Head()
+		if herr != nil {
+			t.Fatal(herr)
+		}
+		_, ferr = base.Append(head, fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}})
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		appended = true
+	}
+	ctl.calls = nil
+	err = host.Resume(ctx, log, "session")
+	if !appended || !errors.Is(err, errDial) {
+		t.Fatalf("Resume = %v appended=%t, want movement to skip reconciliation and preserve the dial failure", err, appended)
+	}
+	if want := []string{"resume:session"}; !reflect.DeepEqual(ctl.calls, want) {
+		t.Fatalf("runtime calls = %v, want no compensating snapshot", ctl.calls)
+	}
+}
+
+func TestStaleResumeCannotAppendAfterPeerReconciliation(t *testing.T) {
+	ctx := t.Context()
+	ctl := newSuspendControl()
+	owner, _ := newSuspendPlacer(t, ctl, false)
+	base := newSuspendStore(t).Session("session")
+	execSuspendTurn(t, owner, base, "session", "first")
+	if _, err := owner.Suspend(ctx, base, "session"); err != nil {
+		t.Fatal(err)
+	}
+	desc, err := (echoagent.Harness{}).Describe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backendA := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
+	backendB := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
+	restored := make(chan struct{})
+	continueB := make(chan struct{})
+	probeB := &resumeRestoreProbe{Backend: backendB, afterRestore: func() {
+		close(restored)
+		<-continueB
+	}}
+	hostB := placement.New(probeB, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return echoagent.Harness{}, func() error { return nil }, nil
+	}))
+	errDial := errors.New("injected dial failure")
+	hostA := placement.New(backendA, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return nil, nil, errDial
+	}))
+	errB := make(chan error, 1)
+	go func() { errB <- hostB.Resume(ctx, base, "session") }()
+	<-restored
+	if err := hostA.Resume(ctx, base, "session"); !errors.Is(err, errDial) {
+		t.Fatalf("reconciling Resume = %v, want dial failure", err)
+	}
+	headAfterA, err := base.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(continueB)
+	if err := <-errB; !errors.Is(err, eventlog.ErrConflict) {
+		t.Fatalf("stale Resume = %v, want source conflict", err)
+	}
+	if got, err := base.Head(); err != nil || got != headAfterA {
+		t.Fatalf("stale Resume changed head to %d, err=%v; want %d", got, err, headAfterA)
+	}
+	last := suspendRecords(t, base)[headAfterA-1].Event
+	if last.Lifecycle == nil || last.Lifecycle.Kind != api.LifecycleSuspend {
+		t.Fatalf("last event = %+v, want peer's compensating SUSPEND", last)
+	}
+}
+
 func TestSuspendRetainsForkPinUntilExplicitStop(t *testing.T) {
 	ctx := context.Background()
 	ctl := newSuspendControl()
@@ -796,7 +1122,8 @@ func (s suspendFailStore) Read(from int64) ([]eventlog.Record, error) {
 }
 
 func (s suspendFailStore) Append(seq, fence int64, ev api.Event) (eventlog.Record, error) {
-	if s.operation == "append" {
+	if s.operation == "append" || s.operation == "append-resume" && ev.Kind == api.EventLifecycle &&
+		ev.Lifecycle != nil && ev.Lifecycle.Kind == api.LifecycleResume {
 		return eventlog.Record{}, s.err
 	}
 	return s.Store.Append(seq, fence, ev)

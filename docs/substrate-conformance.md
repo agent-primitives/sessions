@@ -1221,10 +1221,18 @@ the actor's captured state but does not append a RESUME lifecycle marker.
 
 `Placer.Resume` restores compute before dialing the harness, minting a fence, recovering any interrupted
 turn, and appending RESUME. If a step after `Restore` fails, the actor may already be RUNNING while the
-journal's last lifecycle marker is still SUSPEND. There is no automatic re-snapshot on this failure.
-A later successful `Suspend` checkpoints the running actor and records a new SUSPEND; a later successful
-`Exec` attaches to it and records a new execution without a RESUME marker. Either reconciles the
-recorded compute state with the actor; neither rolls back effects from a failed interrupted turn.
+journal's last lifecycle marker is still SUSPEND. When Resume began from this session's own current
+checkpoint, the host closes the harness and best-effort suspends the exact restored actor again on a
+detached, bounded context. It publishes a fresh SUSPEND only while the verified journal is unchanged
+and memory checkpoint admission remains safe, and returns the original Resume error either way. The
+new SUSPEND advances the cursor, so a checked retry must read the new head. A peer write, an unsafe
+incomplete memory turn, a replacement actor, a close failure, or a failed checkpoint leaves the
+existing compute-guard release/report behavior in place. If capture succeeds but publication fails,
+the actor is cold on an unrecorded checkpoint. Memory-tier operations fail closed rather than
+adopting it; a stateless `Exec` can attach and reconstruct from the journal. This reconciliation
+does not roll back effects from a failed interrupted turn. It is not a cross-host lease: a peer can
+still race the non-atomic runtime capture and journal append, in which case fencing and CAS refuse
+the stale publication but cannot undo the physical capture.
 
 ## The transport: harnesswire through atenet-router
 

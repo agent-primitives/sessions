@@ -522,6 +522,50 @@ func TestResumeApprovalHandoffSnapshotFailureKeepsOperationalCause(t *testing.T)
 	}
 }
 
+func TestFailedMemoryApprovalContinuationDoesNotResnapshot(t *testing.T) {
+	log := newSuspendStore(t).Session("s")
+	seedPlacementApproval(t, log, "gate", api.EventApprovalResult)
+	ref := api.SnapshotRef{Local: "s", ExternalURI: "snap-s-1", Memory: true}
+	fence, err := log.NewFence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := log.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(head, fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleSuspend, Snapshot: &ref}}); err != nil {
+		t.Fatal(err)
+	}
+	before := suspendRecords(t, log)
+	cause := errors.New("injected continuation failure")
+	fault := &approvalFaultLog{Store: log, failKind: api.EventError, err: errors.New("injected ERROR append failure")}
+	ctl := newSuspendControl()
+	ctl.actors[substrate.ActorRef{Atespace: "space", Name: "s"}] = &suspendActor{
+		status: substrate.StatusSuspended, snapshot: substrate.SnapshotID{Atespace: "space", Name: "snap-s-1"},
+		uid: ctl.newUID(),
+	}
+	ctl.snapshots[substrate.SnapshotID{Atespace: "space", Name: "snap-s-1"}] = suspendSnapshot{template: substrate.ObjectRef{Name: "gate"}}
+	desc := api.Descriptor{ID: "gate", Version: "v1", Capabilities: api.Capabilities{Resumability: api.ResumabilityRequiresMemorySnapshot}}
+	b := &approvalBackend{Backend: substrate.New(ctl, "space", substrate.ObjectRef{Name: "gate"}, desc)}
+	har := memoryGateHarness{placementGateHarness: placementGateHarness{run: func(context.Context, *api.Start, api.EventSink) error { return cause }}}
+	p := placement.New(b, nil, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return har, func() error { return nil }, nil
+	}))
+
+	err = p.Resume(t.Context(), fault, "s")
+	if !errors.Is(err, cause) || !errors.Is(err, placement.ErrComputeLeftRunning) ||
+		errors.Is(err, controller.ErrCheckpointIncompleteTurn) {
+		t.Fatalf("Resume = %v, want the continuation failure with normal guard reporting", err)
+	}
+	if b.restores != 1 || b.snapshots != 0 {
+		t.Fatalf("restore=%d snapshots=%d, want 1/0", b.restores, b.snapshots)
+	}
+	if after := suspendRecords(t, log); !reflect.DeepEqual(before, after) {
+		t.Fatal("unsafe continuation failure changed the journal")
+	}
+}
+
 // An inherited override call does not own the child's cloned memory-tier actor.
 func TestInheritedApprovalSuspendUsesSessionHarness(t *testing.T) {
 	for _, decided := range []bool{false, true} {

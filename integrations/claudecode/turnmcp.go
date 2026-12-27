@@ -929,7 +929,11 @@ func (h *Harness) writeMCPConfig(servers []mcpServer) (string, error) {
 		return "", errMCPConfigWrite
 	}
 	path := filepath.Join(h.mcpDir, name)
-	_, err = f.Write(b)
+	// The umask filters the creation mode: set 0600 on the open file, or a umask such as 0777
+	// leaves a file claude, which runs as this user, cannot read.
+	if err = f.Chmod(0o600); err == nil {
+		_, err = f.Write(b)
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -946,7 +950,8 @@ func (h *Harness) writeMCPConfig(servers []mcpServer) (string, error) {
 const maxMCPConfigTries = 100
 
 // createMCPConfig creates a new file in root named claudecode-mcp-<random>.json, opened O_EXCL with
-// mode 0600 as os.CreateTemp would (os.Root has no CreateTemp), and returns it with its name.
+// mode 0600 as os.CreateTemp would (os.Root has no CreateTemp), less the umask, and returns it with
+// its name.
 func createMCPConfig(root *os.Root) (*os.File, string, error) {
 	for range maxMCPConfigTries {
 		name := "claudecode-mcp-" + strconv.FormatUint(rand.Uint64(), 36) + ".json"

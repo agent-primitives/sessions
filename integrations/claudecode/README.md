@@ -143,9 +143,12 @@ session can give one turn remote MCP servers in an `mcp` member of `Start.Config
   no headers.
 - The node refuses the turn, without starting `claude`, for an `mcp` member of any other shape. It
   also refuses an `id` that Claude Code reserves as a server name, such as `webagent` or
-  `workspace`, since Claude Code would start without that server, and a `url` with a `$`, since
-  Claude Code expands `${NAME}` in it from its own environment. The list of reserved names is Claude
-  Code 2.1.306's, including those it reserves only when it runs hosted and those it matches
+  `workspace`, since Claude Code would start without that server, a `url` with a `$`, since Claude
+  Code expands `${NAME}` in it from its own environment, and a `url` whose host has a
+  percent-encoded octet (`https://%65xample.com`). Claude Code decodes the host, and some escapes,
+  such as `%25`, `%2F` and `%FF`, give it an invalid URL; the node refuses every escape in a host,
+  one rule rather than a list of those that decode to a valid host. The list of reserved names is
+  Claude Code 2.1.306's, including those it reserves only when it runs hosted and those it matches
   ignoring case and punctuation (`claude-pages`, `claude-docs`). The error names no id, URL or
   token. Without `HARNESS_CLAUDE_ALLOW_TURN_MCP`, a turn with an `mcp` member is refused. A
   `Start.Config` with no `mcp` member, one that is not a JSON object included, runs the turn as

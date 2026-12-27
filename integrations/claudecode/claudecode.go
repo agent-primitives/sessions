@@ -145,15 +145,17 @@
 // with a host and no userinfo, query or fragment. Servers are remote streamable HTTP; an entry
 // names no command and no headers. The harness also refuses an id Claude Code 2.1.306 reserves as a
 // server name (webagent, workspace, claude-pages and others: claudeReserved), since claude would
-// start without that server, and a url with a '$', since Claude Code expands ${NAME} in it from its
-// own environment. The harness writes them to a new file in the temp directory (TMPDIR, which New
-// resolves through its symlinks and refuses if it or a directory above it is WorkDir, or is not a
-// directory), mode 0600, passes it as --mcp-config followed by --allowedTools mcp__<id> for each
-// server (without it, acceptEdits denies every MCP call), and removes the file when the turn ends,
-// a failed or cancelled turn included; Claude Code reads it once, at startup. New keeps the temp
-// directory open and the harness creates and removes each file through it, so a file is removed
-// even when its directory was renamed while the turn ran. A file a crashed harness leaves behind
-// is not removed later. Each server gets the header "Authorization: Bearer
+// start without that server, a url with a '$', since Claude Code expands ${NAME} in it from its own
+// environment, and a url whose host has a percent-encoded octet: Claude Code decodes the host, and
+// some escapes (%25, %2F, %FF) give it an invalid URL, so the harness refuses every escape in a
+// host, as one rule. The harness writes the servers to a new file in the temporary directory
+// (TMPDIR, which New resolves through its symlinks and refuses if it or a directory above it is
+// WorkDir, or is not a directory), mode 0600, passes it as --mcp-config followed by --allowedTools
+// mcp__<id> for each server (without it, acceptEdits denies every MCP call), and removes the file
+// when the turn ends, a failed or cancelled turn included; Claude Code reads it once, at startup.
+// New keeps the temp directory open and the harness creates and removes each file through it, so a
+// file is removed even when its directory was renamed while the turn ran. A file a crashed harness
+// leaves behind is not removed later. Each server gets the header "Authorization: Bearer
 // <Config.MCPAuthToken>", a placeholder that the runtime's egress replaces, as for
 // ANTHROPIC_AUTH_TOKEN (EXE-40), so no credential needs to be in Config, which is journaled, and
 // with the header set Claude Code does no OAuth discovery. The url checks refuse userinfo and a

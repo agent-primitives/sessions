@@ -416,10 +416,12 @@ func (w *jsonWalker) value() bool {
 // "servers", an array of 1 to 32 objects with exactly the string members "id" and "url", with no
 // name repeated in "mcp" or in an entry. Members are matched case-sensitively. Entries are checked
 // in order, so the same member always gets the same error; no error names an id or a URL. On top
-// of WIRE-17, it refuses an id Claude Code reserves (claudeReserved), which claude would skip, and
-// a url with a '$', which Claude Code expands from its environment (${NAME}): the url claude
-// requests is the one validated and journaled, and no variable of the node goes to a host the
-// producer picks.
+// of WIRE-17, it refuses an id Claude Code reserves (claudeReserved), which claude would skip, a
+// url with a '$', which Claude Code expands from its environment (${NAME}), and a url whose host
+// has a percent-encoded octet, which Claude Code decodes (mcpHostEscaped): no host escape or
+// environment expansion changes the url claude requests from the one validated and journaled, and
+// no variable of the node goes to a host the producer picks. Claude Code still normalizes the url
+// as a WHATWG URL (an upper-case host is requested lower-case).
 //
 // It reads no more than it needs to refuse a member (jsonObjectHead, jsonArrayHead): it reads at
 // most 2 member names of "mcp", 33 entries and 3 member names of an entry, the value of at most 1,
@@ -501,6 +503,8 @@ func turnMCPFrom(raw json.RawMessage) ([]mcpServer, error) {
 			return nil, fmt.Errorf("%w: an mcp server url has a '$', which Claude Code would expand", errTurnMCP)
 		case !mcpURL(u):
 			return nil, fmt.Errorf("%w: an mcp server url is not an https URL on port 443 with a host and no userinfo, query or fragment", errTurnMCP)
+		case mcpHostEscaped(u):
+			return nil, fmt.Errorf("%w: an mcp server url host has a percent-encoded octet, which Claude Code would decode", errTurnMCP)
 		}
 		servers = append(servers, mcpServer{id: id, url: u})
 	}
@@ -657,12 +661,23 @@ func mcpURL(s string) bool {
 	if strings.ContainsAny(s, "?#") {
 		return false // a query or fragment, even an empty one
 	}
-	authority, _, _ := strings.Cut(rest, "/")
+	authority, path, _ := strings.Cut(rest, "/")
 	if !mcpAuthority(authority) {
 		return false
 	}
-	u, err := url.Parse(s) // checks the path's escapes
-	return err == nil && u.User == nil && u.Hostname() != ""
+	// net/url refuses most escapes in a host, so only the path goes to it.
+	_, err := url.PathUnescape(path)
+	return err == nil
+}
+
+// mcpHostEscaped reports whether s, a url mcpURL accepted, has a percent-encoded octet in its
+// host. Claude Code parses a url as a WHATWG URL, which decodes the host, and some escapes (%25,
+// %2F, %FF: a byte a host cannot hold) give it an invalid URL. The harness refuses every escape in
+// a host: one rule is simpler than telling those apart from the ones that decode to a valid host
+// (https://%65xample.com is example.com).
+func mcpHostEscaped(s string) bool {
+	authority, _, _ := strings.Cut(strings.TrimPrefix(s, "https://"), "/")
+	return strings.Contains(authority, "%")
 }
 
 // mcpAuthority reports whether a is an RFC 3986 authority with no userinfo, on port 443: a host,
@@ -914,7 +929,11 @@ func (h *Harness) writeMCPConfig(servers []mcpServer) (string, error) {
 		return "", errMCPConfigWrite
 	}
 	path := filepath.Join(h.mcpDir, name)
-	_, err = f.Write(b)
+	// The umask filters the creation mode: set 0600 on the open file, or a umask such as 0777
+	// leaves a file claude, which runs as this user, cannot read.
+	if err = f.Chmod(0o600); err == nil {
+		_, err = f.Write(b)
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -931,7 +950,8 @@ func (h *Harness) writeMCPConfig(servers []mcpServer) (string, error) {
 const maxMCPConfigTries = 100
 
 // createMCPConfig creates a new file in root named claudecode-mcp-<random>.json, opened O_EXCL with
-// mode 0600 as os.CreateTemp would (os.Root has no CreateTemp), and returns it with its name.
+// mode 0600 as os.CreateTemp would (os.Root has no CreateTemp), less the umask, and returns it with
+// its name.
 func createMCPConfig(root *os.Root) (*os.File, string, error) {
 	for range maxMCPConfigTries {
 		name := "claudecode-mcp-" + strconv.FormatUint(rand.Uint64(), 36) + ".json"

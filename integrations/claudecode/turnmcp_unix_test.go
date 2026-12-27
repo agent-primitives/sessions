@@ -29,7 +29,9 @@ func TestTurnMCPConfigUmask(t *testing.T) {
 		if mode := fi.Mode(); mode != 0o600 {
 			t.Errorf("umask %03o: config file mode = %v, want -rw-------", umask, mode)
 		}
-		// Root reads any file; as another user this read fails on a mode the umask cleared.
+		// The read runs as the user that wrote the file. As a non-root user it fails if the umask
+		// cleared the owner read bit; root reads the file regardless, so on privileged runners the
+		// mode assertion above catches the same mistake.
 		b, err := os.ReadFile(path)
 		if err != nil {
 			t.Errorf("umask %03o: read config file: %v", umask, err)

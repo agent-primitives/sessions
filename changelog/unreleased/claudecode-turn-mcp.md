@@ -10,6 +10,7 @@ category: Added
   server and removed when the turn ends. Each server gets `Authorization: Bearer <placeholder>` for
   the runtime's egress to replace, so no credential needs to be in `Start.Config`, which is
   journaled. The harness refuses userinfo and a query in a `url` but cannot spot a token in the
-  path, so keep credentials out of the whole `url`. An `id` Claude Code reserves as a server name
-  and a `url` with a `$` are refused. A server Claude Code does not report as connected is logged.
+  path, so keep credentials out of the whole `url`. An `id` Claude Code reserves as a server name,
+  a `url` with a `$` and a `url` whose host has a percent-encoded octet are refused. A server Claude
+  Code does not report as connected is logged.
   See the [harness README](../../integrations/claudecode/README.md#per-turn-mcp-servers).

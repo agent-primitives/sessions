@@ -993,6 +993,16 @@ func TestTurnMCPRefused(t *testing.T) {
 		{name: "url host IPv6 unclosed", config: servers(server("ok", "https://[::1/"+sentinel)), want: "not an https URL"},
 		{name: "url host IPv6 then text", config: servers(server("ok", "https://[::1]x/"+sentinel)), want: "not an https URL"},
 		{name: "url host IPv6 other port", config: servers(server("ok", "https://[::1]:8443/"+sentinel)), want: "not an https URL"},
+		{name: "url bad path escape", config: servers(server("ok", "https://gw.example/mcp/%z"+sentinel)), want: "not an https URL"},
+		// WIRE-17 allows a percent-encoded reg-name, but Claude Code decodes the host, and some
+		// escapes give it an invalid URL (%25 is '%', %2F is '/', %FF is not UTF-8): every escape
+		// in a host is refused, %65 (e) included.
+		{name: "url host percent-encoded letter", config: servers(server("ok", "https://%65xample.com/"+sentinel)), want: "url host has a percent-encoded octet"},
+		{name: "url host percent-encoded UTF-8", config: servers(server("ok", "https://%C3%A9"+sentinel+".example/mcp")), want: "url host has a percent-encoded octet"},
+		{name: "url host percent-encoded percent", config: servers(server("ok", "https://%25"+sentinel+".example/mcp")), want: "url host has a percent-encoded octet"},
+		{name: "url host percent-encoded slash", config: servers(server("ok", "https://a%2F"+sentinel+".example/mcp")), want: "url host has a percent-encoded octet"},
+		{name: "url host percent-encoded invalid UTF-8", config: servers(server("ok", "https://%FF"+sentinel+".example:443/mcp")), want: "url host has a percent-encoded octet"},
+		{name: "url host bad escape", config: servers(server("ok", "https://%6"+sentinel+".example/mcp")), want: "not an https URL"},
 		{name: "url userinfo", config: servers(server("ok", "https://user:"+sentinel+"@gw.example/mcp")), want: "not an https URL"},
 		{name: "url query", config: servers(server("ok", "https://gw.example/mcp?token="+sentinel)), want: "not an https URL"},
 		{name: "url empty query", config: servers(server("ok", "https://gw.example/"+sentinel+"?")), want: "not an https URL"},
@@ -1640,6 +1650,8 @@ func TestTurnMCPAccepted(t *testing.T) {
 		{name: "explicit port and empty port", config: mcpConfigJSON(t, "a", "https://gw.example:443/mcp", "b", "https://gw.example:/mcp", "c", "https://[::1]/mcp"), ids: []string{"a", "b", "c"}},
 		{name: "port with leading zero", config: mcpConfigJSON(t, "a", "https://gw.example:0443/mcp", "b", "https://[2001:db8::1]:443/mcp"), ids: []string{"a", "b"}},
 		{name: "reg-name characters", config: mcpConfigJSON(t, "a", "https://GW_x~1.example/mcp"), ids: []string{"a"}},
+		// Only the host's escapes are refused.
+		{name: "path escapes", config: mcpConfigJSON(t, "a", "https://gw.example/mcp/%41%2F%25%C3%A9%FF"), ids: []string{"a"}},
 		{name: "last duplicate mcp member", config: []byte(`{"mcp":{"servers":[]},"mcp":{"servers":[{"id":"a","url":"https://gw.example/mcp"}]}}`), ids: []string{"a"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

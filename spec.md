@@ -1919,8 +1919,10 @@ harness's capability.
   `claude` starts, with a fixed error. A `config` with no `mcp` member, one that is not a JSON
   object included, runs the turn as before with or without it; only the `env` allowlist (§12.4)
   refuses a `config` that is not a JSON object. With it, the harness also refuses an `id` that
-  Claude Code reserves as a server name, which it would skip at startup, and a `url` with a `$`,
-  which Claude Code expands from its environment. For each turn with servers the harness:
+  Claude Code reserves as a server name, which it would skip at startup, a `url` with a `$`, which
+  Claude Code expands from its environment, and a `url` whose host has a percent-encoded octet:
+  Claude Code decodes the host and some escapes (`%25`, `%2F`, `%FF`) give it an invalid URL, so
+  the harness refuses every escape in a host, as one rule. For each turn with servers the harness:
   - writes them to a new file in its temp directory, which must be outside the work dir, with mode
     0600, and removes the file when the turn ends, a failed or cancelled turn included, even when
     the directory was renamed while the turn ran;

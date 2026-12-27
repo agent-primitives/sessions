@@ -1815,9 +1815,9 @@ harness ([`integrations/claudecode`](integrations/claudecode/)) gives it one opt
 described here as an example of a harness-defined `config` shape. Nothing in this section is a
 requirement on a host or on other harnesses.
 
-- Opt-in. The harness reads `Start.config` only when its operator sets `TurnEnvAllowlist`. With
-  the allowlist empty, the default, `config` is not read, and a node that predates the feature
-  ignores it and runs the turn with its own environment.
+- Opt-in. The harness reads `env` only when its operator sets `TurnEnvAllowlist`. With the
+  allowlist empty, the default, `env` is not read, and a node that predates the feature ignores it
+  and runs the turn with its own environment. The harness reads `mcp` as §12.5 describes.
 - Shape. `config` is a JSON object whose member `env`, matched case-sensitively, maps variable
   names to string values, for example:
 
@@ -1826,8 +1826,9 @@ requirement on a host or on other harnesses.
            "GIT_CONFIG_VALUE_0": "bot"}}
   ```
 
-  Other members are ignored, so a producer can add its own. An empty `config`, a missing `env`
-  member, or an empty `env` sets nothing.
+  Other members are ignored, so a producer can add its own, except `mcp`: a harness that reports
+  `turn_mcp` applies it or fails the `Start` (§12.5, `WIRE-16`). An empty `config`, a missing
+  `env` member, or an empty `env` sets nothing.
 - Allowlist. Each name must match an allowlist entry: an exact name, or a nonempty name prefix
   followed by `*`. A name that does not match refuses the turn.
 - Reserved names. These can be neither set nor allowlisted: `PATH`, `HOME`, `USER`, `SHELL`,
@@ -1865,6 +1866,78 @@ requirement on a host or on other harnesses.
   producer building `config` needs. The reserved list covers the credentials and code-loading
   variables known when written; checking that an allowed name is not a credential is the
   operator's responsibility.
+
+### 12.5 Per-turn MCP servers in `Start.config`
+
+A producer can give one turn remote MCP servers through an `mcp` member of `Start.config`. The
+host still passes `config` without interpreting it; the producer that builds `config` checks the
+harness's capability.
+
+- `WIRE-16`: A harness that reports `Capabilities.turn_mcp` MUST apply a `Start.config` `mcp`
+  member, every server in it, or fail the `Start` before the turn runs; it MUST NOT ignore the
+  member. Applying it means writing each server into the configuration of the turn's agent; it
+  does not promise a connection. A server the agent then does not connect to, including one that
+  a managed MCP policy on the node filters out, does not fail the `Start`: the harness logs it and
+  the turn runs without that server's tools. A harness that does not report `turn_mcp` may ignore
+  the member, as every harness built before the capability does, so a producer sends `mcp` only to
+  a harness whose `Describe` reports `turn_mcp`. The reference host neither reads `config` nor
+  checks this rule.
+- `WIRE-17`: A `config` has an `mcp` member when it is a JSON object with a member named `mcp`,
+  matched case-sensitively. That member is an object whose only member is `servers`: an array of 1
+  to 32 objects, each with exactly the string members `id` and `url`, for example:
+
+  ```json
+  {"mcp": {"servers": [{"id": "github", "url": "https://gateway.example/mcp/github"}]}}
+  ```
+
+  `id` is a DNS-1123 label (lowercase letters, digits and `-`, starting and ending with a letter or
+  digit) of at most 32 bytes, unique in the list. `url` is at most 1024 bytes of printable ASCII,
+  starts with `https://`, has a host, is on port 443 (explicit or default), and has no userinfo,
+  query or fragment. Each server is a remote MCP server reached over streamable HTTP; an entry names
+  no other transport, no command and no headers. No member name is repeated in `mcp` or in an entry.
+  A harness that reports `turn_mcp` refuses an `mcp` member of any other shape. A `config` with no
+  `mcp` member, one that is not a JSON object included, is outside this rule: the harness treats it
+  as it would without the capability.
+- Server ids across turns (informative). `WIRE-17` makes an `id` unique in one turn's list and says
+  nothing about other turns of the session, and no harness or host checks how a producer reuses
+  one. An agent that keeps its context across turns can go on using what an earlier turn showed it
+  of a server's tools, so a producer treats an `id` as a stable tool contract within a session: it
+  keeps the tool names and input schemas behind a reused `id` compatible with earlier turns, and
+  uses a new `id` when a schema changes. In one report with Claude Code 2.1.345, a turn reused an
+  `id` after the server renamed a tool's required argument: Claude Code fetched the new tool list,
+  but the model was still given the earlier schema, so its call failed. A new `id` avoided it.
+- Credentials. `config` is durable and returned by `Replay` (`OPS-15`), so an entry carries no
+  credential, which is why it has no headers, userinfo or query. That covers the whole `url`: a
+  harness refuses userinfo, a query and a fragment, but cannot tell a token in the path
+  (`https://gateway.example/mcp/<token>`) from any other path, so keeping it out is the producer's
+  job. The harness authenticates to each server with a credential of its own; an unmediated harness
+  holds only a placeholder that the runtime's egress replaces, as for its provider credential
+  (`EXE-40`).
+- Reference harness (informative). [`integrations/claudecode`](integrations/claudecode/) reports
+  `turn_mcp` only when its operator sets `AllowTurnMCP`, which also needs a placeholder token
+  (`MCPAuthToken`). Without it, a `Start` whose `config` has an `mcp` member is refused before
+  `claude` starts, with a fixed error. A `config` with no `mcp` member, one that is not a JSON
+  object included, runs the turn as before with or without it; only the `env` allowlist (§12.4)
+  refuses a `config` that is not a JSON object. With it, the harness also refuses an `id` that
+  Claude Code reserves as a server name, which it would skip at startup, and a `url` with a `$`,
+  which Claude Code expands from its environment. For each turn with servers the harness:
+  - writes them to a new file in its temp directory, which must be outside the work dir, with mode
+    0600, and removes the file when the turn ends, a failed or cancelled turn included, even when
+    the directory was renamed while the turn ran;
+  - adds `Authorization: Bearer <placeholder>` to each server, so no credential needs to be in the
+    journaled `config`, and Claude Code does no OAuth discovery;
+  - passes `--mcp-config <file>`, then `--allowedTools mcp__<id>` for each server, then
+    `--strict-mcp-config`, so the work dir still adds no server and each list ends at a flag;
+  - leaves Claude Code's tool search at its default (it does not set `ENABLE_TOOL_SEARCH`);
+  - logs each server that Claude Code's `system/init` does not report as `connected`. Claude Code
+    gives no reason, and the turn goes on without that server's tools. A managed MCP policy on the
+    node (`allowedMcpServers`, `deniedMcpServers`) can drop a requested server, which the harness
+    logs as `not_reported`.
+
+  Its refusals name no id, URL or token, and come before any `env` refusal. A file it cannot write
+  refuses the turn with a fixed error, as does a temp directory replaced or removed since the
+  harness started, since `claude` reads the file by its path, or moved into the work dir since then.
+  With a duplicate `mcp` member the last one is used. Retry and rerun follow §12.4.
 
 ## 13. Placement and runtime contract
 
@@ -2599,6 +2672,17 @@ The reference implementation protects the integrity of the record, not access to
 - A server built before `ResumeRequest.expected_last_seq` (`OPS-29`) ignores the field, and the
   API has no capability query. A client cannot learn from the API that the check ran; it needs to
   know which server version is deployed.
+- A harness built before `Capabilities.turn_mcp` (`WIRE-16`), `integrations/claudecode` among
+  them, ignores a `Start.config` `mcp` member and runs the turn with no MCP servers and no error.
+  A producer sends `mcp` only to a harness whose `Describe` reports `turn_mcp`; since `Describe` is
+  not bound to `Connect` (§17), upgrade every node that serves a harness name before sending `mcp`
+  to it. The API has no per-session capability query. `GetHarness` with `observe` reports what the
+  backend's `Describe` returns (`RT-4f`), which for a backend that returns a declaration fixed when
+  it was built is the configured descriptor, not what the harness serving a given session reports.
+  A backend that restores a session's compute from a snapshot (§13.1) can bring back a harness
+  built before `turn_mcp` that the snapshot captured, even after every node was upgraded. So a
+  producer leaves `mcp` unset unless its operator guarantees that every instance serving the
+  harness name, restored ones included, runs a harness that applies it.
 - The memory-checkpoint admission and quarantine rules in `OPS-3`, `OPS-17`, and `RT-4i` have no
   journal feature bit that can stop an already-running older host. Before upgrading either
   component, drain memory checkpoint traffic, then stop every older Sessions host sharing its

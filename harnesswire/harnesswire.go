@@ -1073,7 +1073,7 @@ func capabilitiesToProto(c api.Capabilities) *v1.Capabilities {
 	if c.Resumability == api.ResumabilityRequiresMemorySnapshot {
 		r = v1.Resumability_RESUMABILITY_REQUIRES_MEMORY_SNAPSHOT
 	}
-	return &v1.Capabilities{Resumability: r, ForkSafe: c.ForkSafe, RequiresGpu: c.RequiresGPU, Streaming: c.Streaming, ReasoningReplay: c.ReasoningReplay}
+	return &v1.Capabilities{Resumability: r, ForkSafe: c.ForkSafe, RequiresGpu: c.RequiresGPU, Streaming: c.Streaming, ReasoningReplay: c.ReasoningReplay, TurnMcp: c.TurnMCP}
 }
 
 func capabilitiesFromProto(p *v1.Capabilities) api.Capabilities {
@@ -1081,7 +1081,7 @@ func capabilitiesFromProto(p *v1.Capabilities) api.Capabilities {
 	if p.GetResumability() == v1.Resumability_RESUMABILITY_REQUIRES_MEMORY_SNAPSHOT {
 		res = api.ResumabilityRequiresMemorySnapshot
 	}
-	return api.Capabilities{Resumability: res, ForkSafe: p.GetForkSafe(), RequiresGPU: p.GetRequiresGpu(), Streaming: p.GetStreaming(), ReasoningReplay: p.GetReasoningReplay()}
+	return api.Capabilities{Resumability: res, ForkSafe: p.GetForkSafe(), RequiresGPU: p.GetRequiresGpu(), Streaming: p.GetStreaming(), ReasoningReplay: p.GetReasoningReplay(), TurnMCP: p.GetTurnMcp()}
 }
 
 func newID() string {

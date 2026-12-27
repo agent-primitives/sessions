@@ -81,21 +81,13 @@ func (a *envAllowlist) allows(name string) bool {
 	return a.names[name] || slices.ContainsFunc(a.prefixes, func(p string) bool { return strings.HasPrefix(name, p) })
 }
 
-// turnEnvFor returns the claude process's environment for a turn whose Start.Config is config:
-// the base environment with the variables config's "env" member sets replaced, in name order. It
-// returns the base environment itself when the feature is off or config sets nothing; otherwise a
-// new slice, so h.env is never written. Every refusal wraps errTurnEnv, names at most the
-// variable, never a value, and is the same for the same config: names are checked in order.
-func (h *Harness) turnEnvFor(config []byte) ([]string, error) {
-	if h.turnEnv == nil || len(config) == 0 {
-		return h.env, nil
-	}
-	// A map, not a struct: encoding/json matches struct field names case-insensitively, and only
-	// "env" exactly is this harness's member.
-	var members map[string]json.RawMessage
-	if err := json.Unmarshal(config, &members); err != nil || members == nil {
-		return nil, fmt.Errorf("%w: Config is not a JSON object", errTurnEnv)
-	}
+// turnEnvFrom returns the claude process's environment for a turn whose Start.Config has members
+// (turnConfig): the base environment with the variables the "env" member sets replaced, in name
+// order. It returns the base environment itself when there is no "env" member or it sets nothing;
+// otherwise a new slice, so h.env is never written. Every refusal wraps errTurnEnv, names at most
+// the variable, never a value, and is the same for the same config: names are checked in order.
+// The caller checked that the feature is on.
+func (h *Harness) turnEnvFrom(members map[string]json.RawMessage) ([]string, error) {
 	raw, ok := members["env"]
 	if !ok {
 		return h.env, nil

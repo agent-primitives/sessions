@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -54,6 +55,12 @@ func TestNewHarness(t *testing.T) {
 		{name: "turn env allowlist covers reserved", set: map[string]string{"HARNESS_CLAUDE_TURN_ENV_ALLOWLIST": "ANTHROPIC_*"}, want: "covers a reserved variable"},
 		{name: "turn env allowlist covers OAuth credential", set: map[string]string{"HARNESS_CLAUDE_TURN_ENV_ALLOWLIST": "CLAUDE_CODE_*"}, want: `"CLAUDE_CODE_*" covers a reserved variable`},
 		{name: "turn env allowlist OAuth token", set: map[string]string{"HARNESS_CLAUDE_TURN_ENV_ALLOWLIST": "CLAUDE_CODE_OAUTH_TOKEN"}, want: `"CLAUDE_CODE_OAUTH_TOKEN" is a reserved variable`},
+		{name: "turn MCP", set: map[string]string{"HARNESS_CLAUDE_ALLOW_TURN_MCP": "true", "HARNESS_CLAUDE_MCP_AUTH_TOKEN": "placeholder"}},
+		{name: "turn MCP off", set: map[string]string{"HARNESS_CLAUDE_ALLOW_TURN_MCP": "false"}},
+		{name: "turn MCP without token", set: map[string]string{"HARNESS_CLAUDE_ALLOW_TURN_MCP": "1"}, want: "AllowTurnMCP also requires MCPAuthToken"},
+		{name: "turn MCP token alone", set: map[string]string{"HARNESS_CLAUDE_MCP_AUTH_TOKEN": "placeholder"}, want: "MCPAuthToken is set but AllowTurnMCP is not"},
+		{name: "turn MCP not a boolean", set: map[string]string{"HARNESS_CLAUDE_ALLOW_TURN_MCP": "yes"}, want: "HARNESS_CLAUDE_ALLOW_TURN_MCP"},
+		{name: "turn MCP token with space", set: map[string]string{"HARNESS_CLAUDE_ALLOW_TURN_MCP": "true", "HARNESS_CLAUDE_MCP_AUTH_TOKEN": "a b"}, want: "invalid MCPAuthToken"},
 		{name: "turn env allowlist invalid entry", set: map[string]string{"HARNESS_CLAUDE_TURN_ENV_ALLOWLIST": "*"}, want: "invalid TurnEnvAllowlist entry"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -84,8 +91,9 @@ func TestNewHarness(t *testing.T) {
 			if m := os.Getenv("HARNESS_MODEL"); m != "" {
 				models = []string{m}
 			}
+			turnMCP, _ := strconv.ParseBool(os.Getenv("HARNESS_CLAUDE_ALLOW_TURN_MCP"))
 			if desc.ID != "claudecode" || desc.Capabilities.Resumability != api.ResumabilityRequiresMemorySnapshot ||
-				desc.Capabilities.ForkSafe || !reflect.DeepEqual(desc.Models, models) {
+				desc.Capabilities.ForkSafe || desc.Capabilities.TurnMCP != turnMCP || !reflect.DeepEqual(desc.Models, models) {
 				t.Fatalf("descriptor = %+v", desc)
 			}
 		})

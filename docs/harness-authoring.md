@@ -77,6 +77,7 @@ type Capabilities struct {
     RequiresGPU     bool
     Streaming       bool
     ReasoningReplay bool         // persists opaque provider reasoning verbatim
+    TurnMCP         bool         // applies a Start.Config "mcp" member or fails the Start
 }
 ```
 

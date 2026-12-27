@@ -92,6 +92,7 @@ func TestWireDescribeRoundTrip(t *testing.T) {
 					RequiresGPU:     true,
 					Streaming:       true,
 					ReasoningReplay: true,
+					TurnMCP:         true,
 				},
 			}
 			har := wireHarnessFrom(t, descriptorHarness{descriptor: want})

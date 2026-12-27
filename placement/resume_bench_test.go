@@ -15,26 +15,35 @@ import (
 // Keep compute and transport out of the measurement. Each iteration recovers the same completed
 // journal, with a fresh operation scope; the benchmark must not measure a cross-operation cache.
 func BenchmarkMemoryResumeJournal(b *testing.B) {
-	benchmarkResumeJournal(b, api.ResumabilityRequiresMemorySnapshot, "memory")
+	benchmarkResumeJournal(b, api.ResumabilityRequiresMemorySnapshot, "memory", false)
+	benchmarkResumeJournal(b, api.ResumabilityRequiresMemorySnapshot, "memory", true)
 }
 
 func BenchmarkStatelessResumeJournal(b *testing.B) {
-	benchmarkResumeJournal(b, api.ResumabilityStatelessReplay, "memory")
+	benchmarkResumeJournal(b, api.ResumabilityStatelessReplay, "memory", false)
+	benchmarkResumeJournal(b, api.ResumabilityStatelessReplay, "memory", true)
 }
 
 func BenchmarkTypedMemoryResumeJournal(b *testing.B) {
-	benchmarkResumeJournal(b, api.ResumabilityRequiresMemorySnapshot, "typed")
+	benchmarkResumeJournal(b, api.ResumabilityRequiresMemorySnapshot, "typed", false)
 }
 
 func BenchmarkSQLiteResumeJournal(b *testing.B) {
 	for _, tier := range []api.Resumability{api.ResumabilityStatelessReplay, api.ResumabilityRequiresMemorySnapshot} {
-		b.Run(string(tier), func(b *testing.B) { benchmarkResumeJournal(b, tier, "sqlite") })
+		b.Run(string(tier), func(b *testing.B) {
+			benchmarkResumeJournal(b, tier, "sqlite", false)
+			benchmarkResumeJournal(b, tier, "sqlite", true)
+		})
 	}
 }
 
-func benchmarkResumeJournal(b *testing.B, tier api.Resumability, storage string) {
+func benchmarkResumeJournal(b *testing.B, tier api.Resumability, storage string, suspended bool) {
 	for _, turns := range []int{1000, 2000} {
-		b.Run(fmt.Sprintf("turns=%d", turns), func(b *testing.B) {
+		name := fmt.Sprintf("turns=%d", turns)
+		if suspended {
+			name += "/suspended"
+		}
+		b.Run(name, func(b *testing.B) {
 			log := eventlog.New()
 			fence := log.NewFence()
 			zero := int64(0)
@@ -55,6 +64,12 @@ func benchmarkResumeJournal(b *testing.B, tier api.Resumability, storage string)
 					if _, err := log.Append(log.Head(), fence, ev); err != nil {
 						b.Fatal(err)
 					}
+				}
+			}
+			if suspended {
+				ref := api.SnapshotRef{Local: "s", ExternalURI: "snapshot"}
+				if _, err := log.Append(log.Head(), fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleSuspend, Snapshot: &ref}}); err != nil {
+					b.Fatal(err)
 				}
 			}
 			journal := eventlog.AsStore(log)

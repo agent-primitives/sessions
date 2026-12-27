@@ -22,7 +22,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/agent-primitives/sessions/api"
 	v1 "github.com/agent-primitives/sessions/api/genpb"
@@ -1029,9 +1028,12 @@ type suspendJournal struct {
 	// records were verified before Registry.Suspend used approval evidence to choose a Placer.
 	records               []eventlog.Record
 	observer              controller.Observer
+	incarnationID         string
 	computeInstance       string
 	requireCheckpointSafe bool
 	captured              *bool
+	expectedSnapshotLocal string
+	beforePublish         func() error
 }
 
 func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID string, cursor *suspendCursor, journal *suspendJournal) (ref api.SnapshotRef, err error) {
@@ -1108,7 +1110,11 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	if journal != nil && journal.computeInstance != "" {
 		instance = journal.computeInstance
 	}
-	inc := api.Incarnation{ID: sessionUID, ComputeInstance: instance, RecordedCheckpoint: recordedCheckpoint(recs, sessionUID)}
+	incarnationID := sessionUID
+	if journal != nil && journal.incarnationID != "" {
+		incarnationID = journal.incarnationID
+	}
+	inc := api.Incarnation{ID: incarnationID, ComputeInstance: instance, RecordedCheckpoint: recordedCheckpoint(recs, sessionUID)}
 	ref, err = p.backend.Snapshot(ctx, inc, api.SnapshotExternal)
 	if err != nil {
 		// Public Suspend classifies cancellation at the runtime boundary so a later journal failure
@@ -1120,6 +1126,9 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	}
 	if journal != nil && journal.captured != nil {
 		*journal.captured = true
+	}
+	if journal != nil && journal.expectedSnapshotLocal != "" && ref.Local != journal.expectedSnapshotLocal {
+		return api.SnapshotRef{}, fmt.Errorf("%w: runtime returned snapshot for %q, want session %q", api.ErrInvalidCheckpoint, ref.Local, journal.expectedSnapshotLocal)
 	}
 	if cursor == nil && (memoryCheckpoint || journal != nil) {
 		// Fence only after capture. A peer that observes the actor transitioning can return busy
@@ -1135,6 +1144,11 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 		}
 		if currentHead != head {
 			return api.SnapshotRef{}, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend captured compute", eventlog.ErrConflict, head, currentHead)
+		}
+	}
+	if journal != nil && journal.beforePublish != nil {
+		if err := journal.beforePublish(); err != nil {
+			return api.SnapshotRef{}, err
 		}
 	}
 	_, appendFinished := observability.BeginDebug(ctx, p.logger, "placement", "append_suspend_event", "session_uid", sessionUID)
@@ -1335,12 +1349,11 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		}
 	}
 	ref := lastSuspendRef(recs, sessionUID)
-	reconcileSource, sourceBound, reconcileErr := failedResumeReconcileSource(log, recs, sessionUID, p.backend.Capabilities())
-	if reconcileErr != nil {
-		sourceFinished(reconcileErr, "error_kind", placementErrorKind(reconcileErr))
-		return reconcileErr
+	reconcileSource, sourceBound := failedResumeReconcileSource(recs, sessionUID, p.backend.Capabilities())
+	canReconcile := sourceBound && reconcileSource.canReconcile() && !cfg.override
+	if _, shared := p.backend.(api.CleanupRuntime); !shared {
+		reconcileSource.requirePhysicalID = true
 	}
-	canReconcile := sourceBound && reconcileSource.canReconcile()
 	sourceFinished(nil, "memory_snapshot", ref.Memory)
 	guard := &computeGuard{p: p, log: log, sessionUID: sessionUID, override: cfg.override}
 	if len(recs) > 0 {
@@ -1349,6 +1362,8 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if err := p.refuseDuringCheckpoint(sessionUID); err != nil {
 		return err
 	}
+	reconcileFence := int64(0)
+	var reconcileFenceErr error
 	if cfg.expectedLastSeq != nil {
 		// Refuse known movement before waking compute. This is not yet the turn's writer fence:
 		// a Fork can finish during Restore, before openHarness registers this turn.
@@ -1361,10 +1376,11 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	var harnessCloseErr error
 	checkpointAttempted := false
 	reconcileBlocked := false
-	var recoveryRecords []*v1.LogRecord
 	resumeObserver := cfg.observer
 	resumeObserver.OnRecord = func(record eventlog.Record) {
-		recoveryRecords = append(recoveryRecords, proto.Clone(eventlog.RecordToProto(record)).(*v1.LogRecord))
+		if sourceBound && !reconcileSource.observe(record) {
+			reconcileBlocked = true
+		}
 		if cfg.observer.OnRecord != nil {
 			cfg.observer.OnRecord(record)
 		}
@@ -1376,10 +1392,11 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	defer guard.settle(operationCtx, &err)
 	defer func() {
 		if err == nil || !guard.armed || !canReconcile || checkpointAttempted || reconcileBlocked ||
+			isReconcileContention(err) ||
 			!harnessClosed || harnessCloseErr != nil {
 			return
 		}
-		p.reconcileFailedResume(operationCtx, log, sessionUID, reconcileSource, cfg.observer, guard)
+		p.reconcileFailedResume(operationCtx, log, sessionUID, reconcileSource, cfg.observer, guard, reconcileFence)
 	}()
 	inc, err = p.allocate(ctx, log, sessionUID, "restore", func() (in api.Incarnation, err error) {
 		defer func() {
@@ -1398,9 +1415,17 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			})
 		}
 		return p.backend.Restore(ctx, ref)
+	}, func(_ api.Incarnation, effectErr error) {
+		if effectErr == nil && canReconcile {
+			reconcileFence, reconcileFenceErr = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
+		}
 	})
 	if err != nil {
 		return err
+	}
+	if reconcileFenceErr != nil {
+		reconcileBlocked = true
+		return reconcileFenceErr
 	}
 	_, dialFinished := observability.BeginDebug(ctx, p.logger, "placement", "dial_harness",
 		"session_uid", sessionUID,
@@ -1441,8 +1466,12 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		fenceFinished(err, "error_kind", "new_fence_failed")
 		return err
 	}
+	reconcileFence = fence
 	fenceFinished(nil)
 	inc.FenceToken = fence
+	if canReconcile {
+		reconcileFence = fence
+	}
 	if sourceBound {
 		if err := reconcileSource.requireUnchanged(log); err != nil {
 			reconcileBlocked = true
@@ -1473,9 +1502,6 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			return p.handoffPark(operationCtx, log, sessionUID, fence, park, closeInvocation, cfg.observer, guard)
 		}
 		return controllerError(ctx, markControllerJournalVerificationFailure(c, err))
-	}
-	if sourceBound {
-		reconcileSource = reconcileSource.withRecords(recoveryRecords)
 	}
 	head := int64(0)
 	if sourceBound {

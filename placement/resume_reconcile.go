@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -20,136 +19,200 @@ import (
 const failedResumeReconcileTimeout = 30 * time.Second
 
 type failedResumeSource struct {
-	records               []*v1.LogRecord
+	sourceHead            resumeSourceHead
+	expectedHead          resumeSourceHead
 	checkpoint            api.SnapshotRef
 	requireCheckpointSafe bool
-	exactWire             bool
 	currentCold           bool
+	requirePhysicalID     bool
+}
+
+type resumeSourceHead struct {
+	seq  int64
+	hash string
 }
 
 type protoRecordReader interface {
 	ReadProto(int64) ([]*v1.LogRecord, error)
 }
 
-func failedResumeReconcileSource(log eventlog.Store, records []eventlog.Record, sessionUID string,
+type failedResumeEvidence struct {
+	records   []*v1.LogRecord
+	exactWire bool
+}
+
+func failedResumeReconcileSource(records []eventlog.Record, sessionUID string,
 	capabilities api.RuntimeCapabilities,
-) (failedResumeSource, bool, error) {
+) (failedResumeSource, bool) {
 	checkpoint, ok := ownSuspendRef(records, sessionUID)
 	if !ok {
-		return failedResumeSource{}, false, nil
+		return failedResumeSource{}, false
 	}
 	current, currentCold := currentOwnedSuspend(records, sessionUID)
 	currentCold = currentCold && current == checkpoint
-	detached := make([]*v1.LogRecord, len(records))
-	for i, record := range records {
-		detached[i] = proto.Clone(eventlog.RecordToProto(record)).(*v1.LogRecord)
-	}
-	exactWire := false
-	if reader, ok := log.(protoRecordReader); ok {
-		stored, err := reader.ReadProto(1)
-		if err != nil {
-			return failedResumeSource{}, false, err
-		}
-		if len(stored) != len(records) {
-			return failedResumeSource{}, false, fmt.Errorf("%w: journal changed while Resume captured its source", eventlog.ErrConflict)
-		}
-		for i, record := range stored {
-			if !reflect.DeepEqual(eventlog.RecordFromProto(record), records[i]) {
-				return failedResumeSource{}, false, fmt.Errorf("%w: journal changed while Resume captured its source", eventlog.ErrConflict)
-			}
-			detached[i] = proto.Clone(record).(*v1.LogRecord)
-		}
-		exactWire = true
+	head := resumeSourceHead{}
+	if len(records) > 0 {
+		last := records[len(records)-1]
+		head = resumeSourceHead{seq: last.Seq, hash: last.Hash}
 	}
 	return failedResumeSource{
-		records:               detached,
+		sourceHead:            head,
+		expectedHead:          head,
 		checkpoint:            checkpoint,
 		requireCheckpointSafe: capabilities.MemorySnapshot,
-		exactWire:             exactWire,
 		currentCold:           currentCold,
-	}, true, nil
+		requirePhysicalID:     capabilities.MemorySnapshot,
+	}, true
 }
 
 func (s failedResumeSource) canReconcile() bool {
-	return s.currentCold && (s.checkpoint.ExternalURI != "" || s.requireCheckpointSafe)
+	return s.currentCold
 }
 
-func (s failedResumeSource) matches(records []eventlog.Record) bool {
-	if len(records) != len(s.records) {
-		return false
-	}
-	for i, record := range records {
-		if !proto.Equal(s.records[i], eventlog.RecordToProto(record)) {
-			return false
-		}
-	}
-	return true
+func isReconcileContention(err error) bool {
+	return errors.Is(err, eventlog.ErrConflict) || errors.Is(err, eventlog.ErrFenced) ||
+		errors.Is(err, eventlog.ErrDeleted) || errors.Is(err, ErrCheckpointing) ||
+		errors.Is(err, ErrSessionBusy)
 }
 
 func (s failedResumeSource) head() int64 {
-	if len(s.records) == 0 {
-		return 0
-	}
-	return s.records[len(s.records)-1].GetSeq()
+	return s.expectedHead.seq
 }
 
-func (s failedResumeSource) withRecords(records []*v1.LogRecord) failedResumeSource {
-	for _, record := range records {
-		s.records = append(s.records, proto.Clone(record).(*v1.LogRecord))
+func (s *failedResumeSource) observe(record eventlog.Record) bool {
+	if record.Seq != s.expectedHead.seq+1 || record.PrevHash != s.expectedHead.hash || record.Hash == "" {
+		return false
 	}
-	return s
+	s.expectedHead = resumeSourceHead{seq: record.Seq, hash: record.Hash}
+	return true
 }
 
 func (s failedResumeSource) requireUnchanged(log eventlog.Store) error {
-	records, err := s.read(log)
+	head, err := log.Head()
 	if err != nil {
 		return err
 	}
-	if records == nil {
+	if head != s.expectedHead.seq {
 		return fmt.Errorf("%w: journal changed after Restore", eventlog.ErrConflict)
+	}
+	if head == 0 {
+		return nil
+	}
+	records, err := log.Read(head)
+	if err != nil {
+		return err
+	}
+	if len(records) != 1 || records[0].Seq != head || records[0].Hash != s.expectedHead.hash {
+		return fmt.Errorf("%w: journal source changed after Restore", eventlog.ErrConflict)
 	}
 	return nil
 }
 
-func (s failedResumeSource) read(log eventlog.Store) ([]eventlog.Record, error) {
-	if s.exactWire {
-		reader, ok := log.(protoRecordReader)
-		if !ok {
-			return nil, errors.New("placement: exact recovery journal reader disappeared")
-		}
+func (s failedResumeSource) read(log eventlog.Store) ([]eventlog.Record, failedResumeEvidence, error) {
+	var records []eventlog.Record
+	evidence := failedResumeEvidence{}
+	if reader, ok := log.(protoRecordReader); ok {
 		stored, err := reader.ReadProto(1)
 		if err != nil {
-			return nil, err
+			return nil, evidence, err
 		}
 		if err := verifyProtoRecords(stored); err != nil {
-			return nil, markJournalVerificationFailure(fmt.Errorf("%w: %w", controller.ErrJournalTampered, err))
-		}
-		if len(stored) != len(s.records) {
-			return nil, nil
-		}
-		out := make([]eventlog.Record, len(stored))
-		for i, record := range stored {
-			if !proto.Equal(s.records[i], record) {
-				return nil, nil
+			if errors.Is(err, eventlog.ErrTampered) {
+				return nil, evidence, markJournalVerificationFailure(fmt.Errorf("%w: %w", controller.ErrJournalTampered, err))
 			}
-			out[i] = eventlog.RecordFromProto(record)
+			return nil, evidence, err
 		}
-		return out, nil
-	}
-	records, err := log.Read(1)
-	if err != nil {
-		return nil, err
-	}
-	if err := eventlog.VerifyChain("", records); err != nil {
-		if errors.Is(err, eventlog.ErrTampered) {
-			return nil, markJournalVerificationFailure(fmt.Errorf("%w: %w", controller.ErrJournalTampered, err))
+		evidence.records = make([]*v1.LogRecord, len(stored))
+		evidence.exactWire = true
+		records = make([]eventlog.Record, len(stored))
+		for i, record := range stored {
+			evidence.records[i] = proto.Clone(record).(*v1.LogRecord)
+			records[i] = eventlog.RecordFromProto(record)
 		}
-		return nil, err
+	} else {
+		var err error
+		records, err = log.Read(1)
+		if err != nil {
+			return nil, evidence, err
+		}
+		if err := eventlog.VerifyChain("", records); err != nil {
+			if errors.Is(err, eventlog.ErrTampered) {
+				return nil, evidence, markJournalVerificationFailure(fmt.Errorf("%w: %w", controller.ErrJournalTampered, err))
+			}
+			return nil, evidence, err
+		}
+		evidence.records = make([]*v1.LogRecord, len(records))
+		for i, record := range records {
+			evidence.records[i] = proto.Clone(eventlog.RecordToProto(record)).(*v1.LogRecord)
+		}
 	}
-	if !s.matches(records) {
-		return nil, nil
+	if !sourceHeadsMatch(records, s.sourceHead, s.expectedHead) {
+		return nil, evidence, nil
 	}
-	return records, nil
+	return records, evidence, nil
+}
+
+func (e failedResumeEvidence) requireUnchanged(log eventlog.Store) error {
+	var records []*v1.LogRecord
+	if e.exactWire {
+		reader, ok := log.(protoRecordReader)
+		if !ok {
+			return errors.New("placement: exact recovery journal reader disappeared")
+		}
+		var err error
+		records, err = reader.ReadProto(1)
+		if err != nil {
+			return err
+		}
+		if err := verifyProtoRecords(records); err != nil {
+			if errors.Is(err, eventlog.ErrTampered) {
+				return markJournalVerificationFailure(fmt.Errorf("%w: %w", controller.ErrJournalTampered, err))
+			}
+			return err
+		}
+	} else {
+		domain, err := log.Read(1)
+		if err != nil {
+			return err
+		}
+		if err := eventlog.VerifyChain("", domain); err != nil {
+			if errors.Is(err, eventlog.ErrTampered) {
+				return markJournalVerificationFailure(fmt.Errorf("%w: %w", controller.ErrJournalTampered, err))
+			}
+			return err
+		}
+		records = make([]*v1.LogRecord, len(domain))
+		for i, record := range domain {
+			records[i] = eventlog.RecordToProto(record)
+		}
+	}
+	if len(records) != len(e.records) {
+		return fmt.Errorf("%w: journal changed during reconciliation", eventlog.ErrConflict)
+	}
+	for i, record := range records {
+		if !proto.Equal(e.records[i], record) {
+			return fmt.Errorf("%w: journal changed during reconciliation", eventlog.ErrConflict)
+		}
+	}
+	return nil
+}
+
+func sourceHeadsMatch(records []eventlog.Record, source, expected resumeSourceHead) bool {
+	if expected.seq == 0 {
+		return len(records) == 0
+	}
+	if len(records) == 0 || records[len(records)-1].Seq != expected.seq || records[len(records)-1].Hash != expected.hash {
+		return false
+	}
+	if source.seq == 0 {
+		return true
+	}
+	for _, record := range records {
+		if record.Seq == source.seq {
+			return record.Hash == source.hash
+		}
+	}
+	return false
 }
 
 func verifyProtoRecords(records []*v1.LogRecord) error {
@@ -188,18 +251,18 @@ func currentOwnedSuspend(records []eventlog.Record, sessionUID string) (api.Snap
 }
 
 func (p *Placer) reconcileFailedResume(ctx context.Context, log eventlog.Store, sessionUID string,
-	source failedResumeSource, observer controller.Observer, guard *computeGuard,
+	source failedResumeSource, observer controller.Observer, guard *computeGuard, fence int64,
 ) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedResumeReconcileTimeout)
+	defer cancel()
+	ctx, finish := observability.BeginDebug(ctx, p.logger, "placement", "reconcile_failed_resume", "session_uid", sessionUID)
 	if err := p.sessions.markCheckpoint(sessionUID); err != nil {
+		finish(err, "error_kind", placementErrorKind(err), "reconciled", false, "reason", "checkpoint_busy")
 		return
 	}
 	defer p.sessions.endCheckpoint(sessionUID)
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedResumeReconcileTimeout)
-	defer cancel()
-	ctx, finish := observability.BeginDebug(ctx, p.logger, "placement", "reconcile_failed_resume", "session_uid", sessionUID)
-
-	records, err := source.read(log)
+	records, evidence, err := source.read(log)
 	if err == nil && records == nil {
 		finish(nil, "reconciled", false, "reason", "journal_changed")
 		return
@@ -215,6 +278,10 @@ func (p *Placer) reconcileFailedResume(ctx context.Context, log eventlog.Store, 
 		err = controller.ValidateCheckpointState(records)
 	}
 	recordedInstance, _ := controller.LatestComputeInstance(records, p.ranHere)
+	if err == nil && source.requirePhysicalID && guard.inc.ComputeInstance == "" {
+		finish(nil, "reconciled", false, "reason", "compute_instance_unknown")
+		return
+	}
 	if err == nil && recordedInstance != "" && guard.inc.ComputeInstance != recordedInstance {
 		finish(nil, "reconciled", false, "reason", "compute_instance_changed")
 		return
@@ -223,14 +290,24 @@ func (p *Placer) reconcileFailedResume(ctx context.Context, log eventlog.Store, 
 		finish(err, "error_kind", placementErrorKind(err), "reconciled", false)
 		return
 	}
+	if fence == 0 {
+		finish(nil, "reconciled", false, "reason", "fence_unavailable")
+		return
+	}
+	if err := source.requireUnchanged(log); err != nil {
+		finish(err, "error_kind", placementErrorKind(err), "reconciled", false)
+		return
+	}
 
 	captured := false
-	_, err = p.suspend(ctx, log, sessionUID, nil, &suspendJournal{
+	_, err = p.suspend(ctx, log, sessionUID, &suspendCursor{head: source.head(), fence: fence, observer: observer}, &suspendJournal{
 		records:               records,
-		observer:              observer,
+		incarnationID:         guard.inc.ID,
 		computeInstance:       guard.inc.ComputeInstance,
 		requireCheckpointSafe: source.requireCheckpointSafe,
 		captured:              &captured,
+		expectedSnapshotLocal: sessionUID,
+		beforePublish:         func() error { return evidence.requireUnchanged(log) },
 	})
 	finish(err, "error_kind", placementErrorKind(err), "captured", captured, "reconciled", err == nil)
 	if err == nil || captured {

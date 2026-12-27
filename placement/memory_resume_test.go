@@ -26,7 +26,15 @@ type resumeChangingJournal struct {
 	records []eventlog.Record
 }
 
-func (s *resumeChangingJournal) Read(int64) ([]eventlog.Record, error) { return s.records, nil }
+func (s *resumeChangingJournal) Read(from int64) ([]eventlog.Record, error) {
+	var records []eventlog.Record
+	for _, record := range s.records {
+		if record.Seq >= from {
+			records = append(records, record)
+		}
+	}
+	return records, nil
+}
 
 func TestMemoryResumeRevalidatesAfterRestore(t *testing.T) {
 	for _, representation := range []string{"native", "int", "big.Int"} {

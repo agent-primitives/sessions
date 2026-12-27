@@ -296,8 +296,14 @@ func (e *guardEnv) closeParkedApproval(handoffErr error, approved bool) {
 // allocates from.
 type snapshotBackend struct{ *allocationBackend }
 
-func (snapshotBackend) Snapshot(_ context.Context, inc api.Incarnation, _ api.SnapshotKind) (api.SnapshotRef, error) {
-	return api.SnapshotRef{Local: inc.ID}, nil
+func (b snapshotBackend) Snapshot(_ context.Context, inc api.Incarnation, _ api.SnapshotKind) (api.SnapshotRef, error) {
+	b.allocationBackend.snapshots++
+	b.allocationBackend.lastSnapshotID = inc.ID
+	local := b.allocationBackend.snapshotLocal
+	if local == "" {
+		local = inc.ID
+	}
+	return api.SnapshotRef{Local: local}, nil
 }
 
 func (e *guardEnv) dialErr(err error) {

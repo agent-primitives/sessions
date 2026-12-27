@@ -1534,8 +1534,9 @@ records only.
   early fence after admission and before restore. If `Restore` of this session's own durable or
   memory-capable checkpoint succeeds and a later step fails, the reference host closes the harness
   connection and best-effort snapshots the exact restored compute again on a bounded context,
-  detached from caller cancellation. It does so only while the journal is byte-for-byte unchanged,
-  still verifies, still records that checkpoint as its current `COLD` state, and remains safe for a
+  detached from caller cancellation. It does so only while the journal is unchanged (stored
+  protobuf records where the store exposes them), still verifies, still records that checkpoint as
+  its current `COLD` state, and remains safe for a
   memory checkpoint (`OPS-3`). A committed reconciliation appends a fresh `LIFECYCLE_SUSPEND`, is
   reported to a streaming observer, and advances the cursor, but does not replace or wrap the
   original `Resume` error. A caller retrying with `expected_last_seq` MUST read the new head.

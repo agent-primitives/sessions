@@ -154,7 +154,16 @@ func TestFailedResumeHiddenFencedErrorAppendDoesNotReconcile(t *testing.T) {
 func TestFailedResumeControllerReadRejectsPeerMovementBeforeEffects(t *testing.T) {
 	base := eventlog.New()
 	store := &resumeReadProbe{Store: eventlog.AsStore(base)}
-	seedGuardJournal(t, store, "pending", "echo", "")
+	seedGuardJournal(t, store, "cold", "echo", "")
+	appendGuardEvents(t, store, turnStart("pending", "echo"))
+	records, err := store.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, bound := failedResumeReconcileSource(records, "s", api.RuntimeCapabilities{})
+	if !bound || source.canReconcile() {
+		t.Fatalf("source bound=%t reconcile=%t, want bound but compensation-ineligible", bound, source.canReconcile())
+	}
 	trace := new([]string)
 	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
 	harness := &failingResumeHarness{}
@@ -166,7 +175,7 @@ func TestFailedResumeControllerReadRejectsPeerMovementBeforeEffects(t *testing.T
 		}
 		return harness, func() error { return nil }, nil
 	}))
-	err := p.Resume(t.Context(), store, "s")
+	err = p.Resume(t.Context(), store, "s")
 	if !errors.Is(err, eventlog.ErrConflict) || harness.runs != 0 || backend.snapshots != 0 {
 		t.Fatalf("Resume=%v runs=%d snapshots=%d, want pre-effect conflict", err, harness.runs, backend.snapshots)
 	}

@@ -1354,7 +1354,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if _, shared := p.backend.(api.CleanupRuntime); !shared {
 		reconcileSource.requirePhysicalID = true
 	}
-	if canReconcile {
+	if sourceBound {
 		if err := reconcileSource.capture(log); err != nil {
 			sourceFinished(err, "error_kind", placementErrorKind(err))
 			return err

@@ -76,8 +76,8 @@ func (l *guardLog) ConfirmAllocation(ctx context.Context, attempt string, in api
 
 func (l *guardLog) NewFence() (int64, error) { return l.mint(l.Log.NewFence) }
 
-func (l *guardLog) NewFenceIfCurrent(fence int64) (int64, error) {
-	return l.mint(func() (int64, error) { return l.Log.NewFenceIfCurrent(fence) })
+func (l *guardLog) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	return l.mint(func() (int64, error) { return l.Log.NewFenceIfCurrent(expectedLastSeq, fence) })
 }
 
 func (l *guardLog) mint(newFence func() (int64, error)) (int64, error) {

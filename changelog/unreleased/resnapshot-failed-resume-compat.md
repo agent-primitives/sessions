@@ -8,8 +8,8 @@ category: Compatibility
   `Snapshot` only on a non-override path when it reports `ComputeInstance`, or when it is a
   non-memory-capable `api.CleanupRuntime`. Stateless Substrate and override recovery remain on the
   compute-guard path. A custom journal must implement the new optional `CurrentFence()` and
-  `NewFenceIfCurrent(fence)` for this `Snapshot` to run, and a wrapper around `*sqlitelog.Log` must
-  forward them; without both, `Resume` keeps its previous fencing order and a failed one keeps the
-  compute-guard behavior. Resume from an owned checkpoint also returns `ABORTED` on peer journal
-  movement after Restore even when `expected_last_seq` was omitted, instead of claiming the later
-  head without restoring it.
+  `NewFenceIfCurrent(expectedLastSeq, fence)` for this `Snapshot` to run, and a wrapper around
+  `*sqlitelog.Log` must forward them; without both, `Resume` keeps its previous fencing order and a
+  failed one keeps the compute-guard behavior. Resume from an owned checkpoint also returns
+  `ABORTED` on peer journal movement after Restore even when `expected_last_seq` was omitted,
+  instead of claiming the later head without restoring it.

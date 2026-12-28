@@ -1231,7 +1231,7 @@ type suspendFailStore struct {
 
 type fenceMethods interface {
 	CurrentFence() (int64, error)
-	NewFenceIfCurrent(fence int64) (int64, error)
+	NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error)
 }
 
 // fencesOf gives a Store wrapper the optional fence methods to forward, without which a failed Resume
@@ -1240,11 +1240,11 @@ func fencesOf(log eventlog.Store) fenceMethods { return log.(fenceMethods) }
 
 func (s suspendFailStore) CurrentFence() (int64, error) { return fencesOf(s.Store).CurrentFence() }
 
-func (s suspendFailStore) NewFenceIfCurrent(fence int64) (int64, error) {
+func (s suspendFailStore) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
 	if s.operation == "fence" {
 		return 0, s.err
 	}
-	return fencesOf(s.Store).NewFenceIfCurrent(fence)
+	return fencesOf(s.Store).NewFenceIfCurrent(expectedLastSeq, fence)
 }
 
 func (s suspendFailStore) NewFence() (int64, error) {

@@ -20,12 +20,12 @@ func (l *checkpointApprovalLog) CurrentFence() (int64, error) {
 	return fencesOf(l.Store).CurrentFence()
 }
 
-func (l *checkpointApprovalLog) NewFenceIfCurrent(fence int64) (int64, error) {
+func (l *checkpointApprovalLog) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
 	l.fences++
 	if l.beforeFence != nil {
 		l.beforeFence()
 	}
-	return fencesOf(l.Store).NewFenceIfCurrent(fence)
+	return fencesOf(l.Store).NewFenceIfCurrent(expectedLastSeq, fence)
 }
 
 func (l *checkpointApprovalLog) NewFence() (int64, error) {

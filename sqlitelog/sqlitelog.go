@@ -496,9 +496,11 @@ type Log struct {
 var _ eventlog.Store = (*Log)(nil)
 
 // Head returns the seq of the last committed record (0 if empty).
-func (l *Log) Head() (int64, error) {
+func (l *Log) Head() (int64, error) { return l.head(l.store.db) }
+
+func (l *Log) head(q queryRower) (int64, error) {
 	var head int64
-	err := l.store.db.QueryRow(
+	err := q.QueryRow(
 		`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session = ?`, l.session,
 	).Scan(&head)
 	return head, err
@@ -555,10 +557,10 @@ func (l *Log) currentFence(q queryRower) (int64, error) {
 	return fence, nil
 }
 
-// NewFenceIfCurrent mints as NewFence does, but only while fence is this session's current token,
-// checked and advanced in one transaction. Otherwise it returns eventlog.ErrFenced and changes
-// nothing, so the newer token's holder can still Append.
-func (l *Log) NewFenceIfCurrent(fence int64) (int64, error) {
+// NewFenceIfCurrent mints as NewFence does, but only while expectedLastSeq is the head and fence is
+// this session's current token, all in one transaction. Otherwise it returns eventlog.ErrConflict or
+// eventlog.ErrFenced, as Append would, and changes nothing, so whoever moved them can still Append.
+func (l *Log) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
 	tx, err := l.store.db.Begin()
 	if err != nil {
 		return 0, err
@@ -567,6 +569,13 @@ func (l *Log) NewFenceIfCurrent(fence int64) (int64, error) {
 	current, err := l.currentFence(tx)
 	if err != nil {
 		return 0, err
+	}
+	head, err := l.head(tx)
+	if err != nil {
+		return 0, err
+	}
+	if expectedLastSeq != head {
+		return 0, eventlog.ErrConflict
 	}
 	if fence != current {
 		return 0, eventlog.ErrFenced

@@ -126,9 +126,9 @@ type approvalFaultLog struct {
 
 func (l *approvalFaultLog) CurrentFence() (int64, error) { return fencesOf(l.Store).CurrentFence() }
 
-func (l *approvalFaultLog) NewFenceIfCurrent(fence int64) (int64, error) {
+func (l *approvalFaultLog) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
 	l.fences++
-	return fencesOf(l.Store).NewFenceIfCurrent(fence)
+	return fencesOf(l.Store).NewFenceIfCurrent(expectedLastSeq, fence)
 }
 
 func (l *approvalFaultLog) NewFence() (int64, error) { l.fences++; return l.Store.NewFence() }

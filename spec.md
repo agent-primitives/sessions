@@ -526,10 +526,11 @@ reads the catalog that registration writes; the reference daemon does.
   protobuf events. The reference host's `Replay` uses it when present (§6.6); otherwise it
   converts the `Read` records, which keep the stored hashes but not field presence, so an audit
   client cannot detect presence-only tampering. A journal MAY also implement both `CurrentFence()`
-  and `NewFenceIfCurrent(fence)`. `CurrentFence` MUST return the session's current fence, including
-  one minted by another host sharing the store, and mints and writes nothing. `NewFenceIfCurrent`
-  MUST mint as `NewFence` does (`LOG-11`) if `fence` is the current fence, and otherwise return an
-  error wrapping `eventlog.ErrFenced` and change nothing; the comparison and the mint are one atomic
+  and `NewFenceIfCurrent(expected_last_seq, fence)`. `CurrentFence` MUST return the session's
+  current fence, including one minted by another host sharing the store, and mints and writes
+  nothing. `NewFenceIfCurrent` MUST mint as `NewFence` does (`LOG-11`) if `expected_last_seq` is the
+  head and `fence` is the current fence. Otherwise it MUST return the conflict or fenced error
+  `Append` would (`LOG-7`, `LOG-12`) and change nothing. The comparisons and the mint are one atomic
   step. Both return an error wrapping `eventlog.ErrDeleted` for a deleted session. The reference
   host uses them to snapshot compute for a failed `Resume` (`OPS-19`). Without them it never takes
   that snapshot or mints a fence for it, and the compute follows `RT-7`.

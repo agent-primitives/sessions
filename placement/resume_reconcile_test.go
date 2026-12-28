@@ -82,8 +82,8 @@ type resumeReadProbe struct {
 // absence would have prevented it.
 func (s *resumeReadProbe) CurrentFence() (int64, error) { return s.Store.(fenceClaimer).CurrentFence() }
 
-func (s *resumeReadProbe) NewFenceIfCurrent(fence int64) (int64, error) {
-	return s.Store.(fenceClaimer).NewFenceIfCurrent(fence)
+func (s *resumeReadProbe) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	return s.Store.(fenceClaimer).NewFenceIfCurrent(expectedLastSeq, fence)
 }
 
 func (s *resumeReadProbe) Read(from int64) ([]eventlog.Record, error) {
@@ -110,8 +110,8 @@ type appendProbe struct {
 
 func (s *appendProbe) CurrentFence() (int64, error) { return s.Store.(fenceClaimer).CurrentFence() }
 
-func (s *appendProbe) NewFenceIfCurrent(fence int64) (int64, error) {
-	return s.Store.(fenceClaimer).NewFenceIfCurrent(fence)
+func (s *appendProbe) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	return s.Store.(fenceClaimer).NewFenceIfCurrent(expectedLastSeq, fence)
 }
 
 func (s *appendProbe) Append(head, fence int64, event api.Event) (eventlog.Record, error) {
@@ -682,45 +682,56 @@ func TestResumeCommitsAfterPeerFenceDuringRestore(t *testing.T) {
 	}
 }
 
-type fenceReadHook struct {
+type fenceHookStore struct {
 	eventlog.Store
-	before func()
+	beforeRead, beforeMint func()
 }
 
-func (s *fenceReadHook) CurrentFence() (int64, error) {
-	if hook := s.before; hook != nil {
-		s.before = nil
-		hook()
+func (s *fenceHookStore) CurrentFence() (int64, error) {
+	if s.beforeRead != nil {
+		s.beforeRead()
 	}
 	return s.Store.(fenceClaimer).CurrentFence()
 }
 
-func (s *fenceReadHook) NewFenceIfCurrent(fence int64) (int64, error) {
-	return s.Store.(fenceClaimer).NewFenceIfCurrent(fence)
+func (s *fenceHookStore) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	if s.beforeMint != nil {
+		s.beforeMint()
+	}
+	return s.Store.(fenceClaimer).NewFenceIfCurrent(expectedLastSeq, fence)
 }
 
-// A peer that commits between this Resume's journal read and its fence read holds the fence this one
-// then starts from. The moved head shows it, so the failed dial must not supersede the peer's writer.
+// A peer can hold the very fence this Resume starts from. If it commits before this Resume mints, the
+// moved head is all that shows it, and a failed dial must leave its fence current.
 func TestFailedResumeDoesNotFenceOutPeerThatCommitted(t *testing.T) {
-	base := eventlog.New()
-	seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
-	peerFence := int64(0)
-	log := &fenceReadHook{Store: eventlog.AsStore(base), before: func() {
-		peerFence = base.NewFence()
-		if _, err := base.Append(base.Head(), peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
-			t.Error(err)
-		}
-	}}
-	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
-	cause := errors.New("injected dial failure")
-	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
-		return nil, nil, cause
-	}))
-	if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, cause) || backend.snapshots != 0 {
-		t.Fatalf("Resume = %v snapshots=%d, want the dial failure alone", err, backend.snapshots)
-	}
-	if _, err := base.Append(base.Head(), peerFence, suspendEvent); err != nil {
-		t.Fatalf("peer append after the failed dial = %v, want its fence still current", err)
+	for _, when := range []string{"before the fence read", "just before the mint"} {
+		t.Run(when, func(t *testing.T) {
+			base := eventlog.New()
+			seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+			peerFence := base.NewFence()
+			commit := func() {
+				if _, err := base.Append(base.Head(), peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+					t.Error(err)
+				}
+			}
+			log := &fenceHookStore{Store: eventlog.AsStore(base)}
+			if when == "before the fence read" {
+				log.beforeRead = commit
+			} else {
+				log.beforeMint = commit
+			}
+			backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+			cause := errors.New("injected dial failure")
+			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				return nil, nil, cause
+			}))
+			if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, cause) || backend.snapshots != 0 {
+				t.Fatalf("Resume = %v snapshots=%d, want the dial failure alone", err, backend.snapshots)
+			}
+			if _, err := base.Append(base.Head(), peerFence, suspendEvent); err != nil {
+				t.Fatalf("peer append after the failed dial = %v, want its fence still current", err)
+			}
+		})
 	}
 }
 

@@ -48,9 +48,9 @@ type protoRecordReader interface {
 type fenceClaimer interface {
 	// CurrentFence returns the session's latest fence and mints nothing.
 	CurrentFence() (int64, error)
-	// NewFenceIfCurrent atomically mints a fence if fence is still the current one, and otherwise
-	// returns eventlog.ErrFenced and changes nothing.
-	NewFenceIfCurrent(fence int64) (int64, error)
+	// NewFenceIfCurrent atomically mints a fence if expectedLastSeq is still the head and fence the
+	// current fence. Otherwise it returns eventlog.ErrConflict or ErrFenced and changes nothing.
+	NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error)
 }
 
 func requireCurrentFence(fences fenceClaimer, fence int64) error {
@@ -73,21 +73,11 @@ func (p *Placer) claimResumeFence(log eventlog.Store, fences fenceClaimer, sessi
 		}
 		defer p.sessions.endCheckpoint(sessionUID)
 	}
-	current, err := log.Head()
-	if err != nil {
-		return 0, err
-	}
-	if current != head {
+	fence, err := fences.NewFenceIfCurrent(head, base)
+	if errors.Is(err, eventlog.ErrConflict) || errors.Is(err, eventlog.ErrFenced) {
 		return 0, checkResumeHead(log, expected)
 	}
-	fence, err := fences.NewFenceIfCurrent(base)
-	if errors.Is(err, eventlog.ErrFenced) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	return fence, checkResumeHead(log, expected)
+	return fence, err
 }
 
 func failedResumeReconcileSource(records []eventlog.Record, sessionUID string,

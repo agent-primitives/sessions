@@ -58,8 +58,11 @@ func TestFencing(t *testing.T) {
 	if _, err := l.Append(1, f2, out("b")); err != nil {
 		t.Fatalf("append with current fence f2: %v", err)
 	}
-	if _, err := l.NewFenceIfCurrent(f1); err != ErrFenced {
+	if _, err := l.NewFenceIfCurrent(2, f1); err != ErrFenced {
 		t.Fatalf("NewFenceIfCurrent(superseded) = %v, want ErrFenced", err)
+	}
+	if _, err := l.NewFenceIfCurrent(1, f2); err != ErrConflict {
+		t.Fatalf("NewFenceIfCurrent(stale head) = %v, want ErrConflict", err)
 	}
 	if current := l.CurrentFence(); current != f2 {
 		t.Fatalf("current fence = %d, want %d: a refused mint must change nothing", current, f2)
@@ -67,7 +70,7 @@ func TestFencing(t *testing.T) {
 	if _, err := l.Append(2, f2, out("c")); err != nil {
 		t.Fatalf("append with f2 after a refused mint: %v", err)
 	}
-	if next, err := l.NewFenceIfCurrent(f2); err != nil || next != f2+1 || l.CurrentFence() != next {
+	if next, err := l.NewFenceIfCurrent(3, f2); err != nil || next != f2+1 || l.CurrentFence() != next {
 		t.Fatalf("NewFenceIfCurrent(current) = %d, %v, want %d", next, err, f2+1)
 	}
 	if _, err := l.Append(3, f2, out("zombie")); err != ErrFenced {

@@ -99,11 +99,15 @@ func (l *Log) CurrentFence() int64 {
 	return l.fence
 }
 
-// NewFenceIfCurrent mints as NewFence does, but only while fence is the current token. Otherwise it
-// returns ErrFenced and changes nothing, so the newer token's holder can still Append.
-func (l *Log) NewFenceIfCurrent(fence int64) (int64, error) {
+// NewFenceIfCurrent mints as NewFence does, but only while expectedLastSeq is the head and fence is
+// the current token. Otherwise it returns ErrConflict or ErrFenced, as Append would, and changes
+// nothing, so whoever moved them can still Append.
+func (l *Log) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if expectedLastSeq != l.headLocked() {
+		return 0, ErrConflict
+	}
 	if fence != l.fence {
 		return 0, ErrFenced
 	}

@@ -30,8 +30,8 @@ func (s *resumeChangingJournal) CurrentFence() (int64, error) {
 	return fencesOf(s.Store).CurrentFence()
 }
 
-func (s *resumeChangingJournal) NewFenceIfCurrent(fence int64) (int64, error) {
-	return fencesOf(s.Store).NewFenceIfCurrent(fence)
+func (s *resumeChangingJournal) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	return fencesOf(s.Store).NewFenceIfCurrent(expectedLastSeq, fence)
 }
 
 func (s *resumeChangingJournal) Read(from int64) ([]eventlog.Record, error) {

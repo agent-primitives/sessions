@@ -129,8 +129,8 @@ type resumeBenchmarkStore struct{ eventlog.Store }
 
 func (s *resumeBenchmarkStore) CurrentFence() (int64, error) { return fencesOf(s.Store).CurrentFence() }
 
-func (s *resumeBenchmarkStore) NewFenceIfCurrent(fence int64) (int64, error) {
-	return fencesOf(s.Store).NewFenceIfCurrent(fence)
+func (s *resumeBenchmarkStore) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	return fencesOf(s.Store).NewFenceIfCurrent(expectedLastSeq, fence)
 }
 
 func (s *resumeBenchmarkStore) Append(head, fence int64, ev api.Event) (eventlog.Record, error) {

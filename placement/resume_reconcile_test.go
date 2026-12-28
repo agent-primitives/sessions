@@ -36,7 +36,7 @@ func TestFailedResumeSourceMatchesTypedJournalValues(t *testing.T) {
 	if !ok || !sourceHeadsMatch(records, source.sourceHead, source.expectedHead) {
 		t.Fatal("typed JSON value disabled unchanged reconciliation evidence")
 	}
-	if err := source.capture(eventlog.AsStore(log)); err != nil {
+	if err := source.capture(eventlog.AsStore(log), records); err != nil {
 		t.Fatal(err)
 	}
 	records[0].Event.ToolCall.Args["count"] = int(4)
@@ -190,7 +190,7 @@ func TestFailedResumeEvidenceDetectsEnvelopeMutation(t *testing.T) {
 		store.records = append(store.records, eventlog.RecordToProto(record))
 	}
 	source, _ := failedResumeReconcileSource(records, "s", api.RuntimeCapabilities{})
-	if err := source.capture(store); err != nil {
+	if err := source.capture(store, records); err != nil {
 		t.Fatal(err)
 	}
 	for _, mutate := range []func(*v1.LogRecord){
@@ -200,7 +200,7 @@ func TestFailedResumeEvidenceDetectsEnvelopeMutation(t *testing.T) {
 			record.ProtoReflect().SetUnknown(protowire.AppendVarint(unknown, 1))
 		},
 	} {
-		store.records[0] = proto.Clone(source.evidence.records[0]).(*v1.LogRecord)
+		store.records[0] = proto.Clone(eventlog.RecordToProto(records[0])).(*v1.LogRecord)
 		mutate(store.records[0])
 		if _, err := source.evidence.readUnchanged(store, false); !IsJournalVerificationFailure(err) {
 			t.Fatalf("changed exact evidence = %v, want trusted refusal", err)
@@ -219,7 +219,7 @@ func TestFailedResumeSourceClassifiesSameSequenceHashChange(t *testing.T) {
 	changed := append([]eventlog.Record(nil), records...)
 	changed[len(changed)-1].Hash = "changed"
 	journal := &reconcileChangingStore{Store: eventlog.AsStore(base), records: changed}
-	if err := source.capture(journal); !IsJournalVerificationFailure(err) {
+	if err := source.capture(journal, changed); !IsJournalVerificationFailure(err) {
 		t.Fatalf("capture = %v, want trusted journal-verification failure", err)
 	}
 	if err := source.requireUnchanged(journal); !IsJournalVerificationFailure(err) {

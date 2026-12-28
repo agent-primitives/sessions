@@ -1130,6 +1130,9 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	if journal != nil && journal.expectedSnapshotLocal != "" && ref.Local != journal.expectedSnapshotLocal {
 		return api.SnapshotRef{}, fmt.Errorf("%w: runtime returned snapshot for %q, want session %q", api.ErrInvalidCheckpoint, ref.Local, journal.expectedSnapshotLocal)
 	}
+	if journal != nil && ref == inc.RecordedCheckpoint {
+		return ref, nil
+	}
 	if cursor == nil && (memoryCheckpoint || journal != nil) {
 		// Fence only after capture. A peer that observes the actor transitioning can return busy
 		// without invalidating this successful capture merely by minting a newer, unused fence. A
@@ -1354,8 +1357,8 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if _, shared := p.backend.(api.CleanupRuntime); !shared {
 		reconcileSource.requirePhysicalID = true
 	}
-	if sourceBound {
-		if err := reconcileSource.capture(log); err != nil {
+	if canReconcile {
+		if err := reconcileSource.capture(log, recs); err != nil {
 			sourceFinished(err, "error_kind", placementErrorKind(err))
 			return err
 		}
@@ -1370,6 +1373,10 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	}
 	reconcileFence := int64(0)
 	var reconcileFenceErr error
+	fenceAfterRecheck := false
+	if live, ok := p.backend.(LiveDescriber); ok {
+		fenceAfterRecheck = live.DescribesLiveHarness()
+	}
 	if cfg.expectedLastSeq != nil {
 		// Refuse known movement before waking compute. This is not yet the turn's writer fence:
 		// a Fork can finish during Restore, before openHarness registers this turn.
@@ -1427,7 +1434,9 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 				canReconcile = false
 				return
 			}
-			reconcileFence, reconcileFenceErr = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
+			if !fenceAfterRecheck {
+				reconcileFence, reconcileFenceErr = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
+			}
 		}
 	})
 	if err != nil {
@@ -1471,12 +1480,15 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	// silently supersede a peer that took over while this operation connected to the harness.
 	_, fenceFinished := observability.BeginDebug(ctx, p.logger, "placement", "mint_fence", "session_uid", sessionUID)
 	fence := reconcileFence
-	if !canReconcile {
+	if !canReconcile || reconcileFence == 0 {
 		fence, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
 		if err != nil {
 			reconcileBlocked = true
 			fenceFinished(err, "error_kind", "new_fence_failed")
 			return err
+		}
+		if canReconcile {
+			reconcileFence = fence
 		}
 	} else if err := checkResumeHead(log, cfg.expectedLastSeq); err != nil {
 		reconcileBlocked = true
@@ -1504,7 +1516,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	}
 	controllerLog := log
 	var recoveryLog *failedResumeStore
-	if reconcileSource.evidence.captured {
+	if sourceBound {
 		recoveryLog = &failedResumeStore{Store: log, source: &reconcileSource}
 		controllerLog = recoveryLog
 	}

@@ -1,7 +1,9 @@
 package placement
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -39,7 +41,8 @@ type protoRecordReader interface {
 }
 
 type failedResumeEvidence struct {
-	records   []*v1.LogRecord
+	wire      []byte
+	count     int
 	exactWire bool
 	captured  bool
 }
@@ -86,8 +89,10 @@ func (s *failedResumeSource) observe(record eventlog.Record) bool {
 	if record.Seq != s.expectedHead.seq+1 || record.PrevHash != s.expectedHead.hash || record.Hash == "" {
 		return false
 	}
+	if !s.evidence.observe(record) {
+		return false
+	}
 	s.expectedHead = resumeSourceHead{seq: record.Seq, hash: record.Hash}
-	s.evidence.observe(record)
 	return true
 }
 
@@ -118,48 +123,62 @@ func (s failedResumeSource) requireUnchanged(log eventlog.Store) error {
 	return nil
 }
 
-func (s *failedResumeSource) capture(log eventlog.Store) error {
-	var records []eventlog.Record
-	evidence := failedResumeEvidence{}
-	if reader, ok := log.(protoRecordReader); ok {
-		stored, err := reader.ReadProto(1)
-		if err != nil {
-			return err
-		}
-		evidence.records = make([]*v1.LogRecord, len(stored))
-		evidence.exactWire = true
-		records = make([]eventlog.Record, len(stored))
-		for i, record := range stored {
-			evidence.records[i] = proto.Clone(record).(*v1.LogRecord)
-			records[i] = eventlog.RecordFromProto(record)
-		}
-	} else {
-		var err error
-		records, err = log.Read(1)
-		if err != nil {
-			return err
-		}
-		evidence.records = make([]*v1.LogRecord, len(records))
-		for i, record := range records {
-			evidence.records[i] = proto.Clone(eventlog.RecordToProto(record)).(*v1.LogRecord)
-		}
-	}
+func (s failedResumeSource) bind(records []eventlog.Record) error {
 	if len(records) > 0 && records[len(records)-1].Seq == s.expectedHead.seq && records[len(records)-1].Hash != s.expectedHead.hash {
 		return recoveryEvidenceChanged()
 	}
 	if !sourceHeadsMatch(records, s.sourceHead, s.expectedHead) {
-		return fmt.Errorf("%w: journal source changed before Restore", eventlog.ErrConflict)
+		return fmt.Errorf("%w: journal source changed during recovery", eventlog.ErrConflict)
 	}
+	return nil
+}
+
+func (s *failedResumeSource) capture(log eventlog.Store, sourceRecords []eventlog.Record) error {
+	records := sourceRecords
+	evidence := failedResumeEvidence{}
+	var stored []*v1.LogRecord
+	if reader, ok := log.(protoRecordReader); ok {
+		var err error
+		stored, err = reader.ReadProto(1)
+		if err != nil {
+			return err
+		}
+		evidence.exactWire = true
+		records = make([]eventlog.Record, len(stored))
+		for i, record := range stored {
+			records[i] = eventlog.RecordFromProto(record)
+		}
+	} else {
+		stored = make([]*v1.LogRecord, len(records))
+		for i, record := range records {
+			stored[i] = eventlog.RecordToProto(record)
+		}
+	}
+	if err := s.bind(records); err != nil {
+		return err
+	}
+	wire, err := marshalResumeEvidence(stored)
+	if err != nil {
+		return err
+	}
+	evidence.wire = wire
+	evidence.count = len(stored)
 	evidence.captured = true
 	s.evidence = evidence
 	return nil
 }
 
-func (e *failedResumeEvidence) observe(record eventlog.Record) {
+func (e *failedResumeEvidence) observe(record eventlog.Record) bool {
 	if !e.captured {
-		return
+		return true
 	}
-	e.records = append(e.records, proto.Clone(eventlog.RecordToProto(record)).(*v1.LogRecord))
+	wire, err := appendResumeEvidence(e.wire, eventlog.RecordToProto(record))
+	if err != nil {
+		return false
+	}
+	e.wire = wire
+	e.count++
+	return true
 }
 
 func (e failedResumeEvidence) readUnchanged(log eventlog.Store, verify bool) ([]eventlog.Record, error) {
@@ -212,19 +231,41 @@ func (e failedResumeEvidence) readUnchanged(log eventlog.Store, verify bool) ([]
 			records[i] = eventlog.RecordToProto(record)
 		}
 	}
-	shared := min(len(records), len(e.records))
-	for i := range shared {
-		if !proto.Equal(e.records[i], records[i]) {
-			return nil, recoveryEvidenceChanged()
-		}
+	prefix := min(len(records), e.count)
+	wire, err := marshalResumeEvidence(records[:prefix])
+	if err != nil {
+		return nil, err
 	}
-	if len(records) < len(e.records) {
+	if len(records) < e.count || !bytes.Equal(e.wire, wire) {
 		return nil, recoveryEvidenceChanged()
 	}
-	if len(records) > len(e.records) {
+	if len(records) > e.count {
 		return nil, fmt.Errorf("%w: journal advanced during recovery", eventlog.ErrConflict)
 	}
 	return domain, nil
+}
+
+func marshalResumeEvidence(records []*v1.LogRecord) ([]byte, error) {
+	size := len(records) * 8
+	for _, record := range records {
+		size += proto.Size(record)
+	}
+	wire := make([]byte, 0, size)
+	for _, record := range records {
+		var err error
+		wire, err = appendResumeEvidence(wire, record)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return wire, nil
+}
+
+func appendResumeEvidence(wire []byte, record *v1.LogRecord) ([]byte, error) {
+	var size [8]byte
+	binary.BigEndian.PutUint64(size[:], uint64(proto.Size(record)))
+	wire = append(wire, size[:]...)
+	return (proto.MarshalOptions{Deterministic: true}).MarshalAppend(wire, record)
 }
 
 func recoveryEvidenceChanged() error {
@@ -248,7 +289,14 @@ func (s *failedResumeStore) Read(from int64) ([]eventlog.Record, error) {
 	if from != 1 || s.source == nil {
 		return s.Store.Read(from)
 	}
-	return s.source.evidence.readUnchanged(s.Store, false)
+	records, err := s.Store.Read(from)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.source.bind(records); err != nil {
+		return nil, err
+	}
+	return records, nil
 }
 
 func (s *failedResumeStore) Append(expectedLastSeq, fence int64, event api.Event) (eventlog.Record, error) {
@@ -267,6 +315,9 @@ func sourceHeadsMatch(records []eventlog.Record, source, expected resumeSourceHe
 	}
 	if len(records) == 0 || records[len(records)-1].Seq != expected.seq || records[len(records)-1].Hash != expected.hash {
 		return false
+	}
+	if source == expected {
+		return true
 	}
 	if source.seq == 0 {
 		return true

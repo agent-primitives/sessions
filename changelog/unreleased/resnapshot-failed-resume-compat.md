@@ -12,4 +12,4 @@ category: Compatibility
   `*sqlitelog.Log` must forward them; without both, `Resume` keeps its previous fencing order and a
   failed one keeps the compute-guard behavior. Resume from an owned checkpoint also returns
   `ABORTED` on peer journal movement after Restore even when `expected_last_seq` was omitted,
-  instead of claiming the later head without restoring it.
+  instead of claiming the later head without restoring it. That refusal does not fence out the peer.

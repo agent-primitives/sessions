@@ -682,6 +682,108 @@ func TestResumeCommitsAfterPeerFenceDuringRestore(t *testing.T) {
 	}
 }
 
+// Every path that restored this session's own checkpoint refuses a moved journal before it mints the
+// turn's fence, whether or not it could have claimed one after Restore.
+func TestRefusedResumeLeavesPeerFenceCurrent(t *testing.T) {
+	for name, tc := range map[string]struct{ live, checked, plain, override bool }{
+		"ordinary":                   {},
+		"checked":                    {checked: true},
+		"live harness":               {live: true},
+		"checked live harness":       {live: true, checked: true},
+		"no conditional mint":        {plain: true},
+		"checked, no conditional":    {plain: true, checked: true},
+		"override":                   {override: true},
+		"live, no conditional mint":  {live: true, plain: true},
+		"checked override":           {override: true, checked: true},
+		"checked live, no condition": {live: true, checked: true, plain: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := eventlog.New()
+			log := eventlog.AsStore(base)
+			seedGuardJournal(t, log, "cold", "echo", "")
+			if tc.plain {
+				log = struct{ eventlog.Store }{log}
+			}
+			head, peerFence := base.Head(), int64(0)
+			backend := &restoreHookBackend{
+				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s", live: tc.live}}},
+				onRestore: func() {
+					peerFence = base.NewFence()
+					if _, err := base.Append(head, peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+						t.Error(err)
+					}
+				},
+			}
+			harness := &failingResumeHarness{cause: errors.New("must not run")}
+			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				return harness, func() error { return nil }, nil
+			}))
+			opts := []ResumeOption{func(c *resumeConfig) {
+				c.override = tc.override
+				if tc.checked {
+					c.expectedLastSeq = &head
+				}
+			}}
+			err := p.Resume(t.Context(), log, "s", opts...)
+			if !errors.Is(err, eventlog.ErrConflict) || harness.runs != 0 || backend.snapshots != 0 {
+				t.Fatalf("Resume = %v runs=%d snapshots=%d, want ErrConflict alone", err, harness.runs, backend.snapshots)
+			}
+			if tc.checked && !strings.Contains(err.Error(), "expected_last_seq") {
+				t.Fatalf("checked Resume = %v, want both cursor values", err)
+			}
+			if _, err := base.Append(head+1, peerFence, suspendEvent); err != nil {
+				t.Fatalf("peer append after the refused Resume = %v, want its fence still current", err)
+			}
+		})
+	}
+}
+
+// Between the source check and the fallback mint, a peer that commits still refuses this Resume without
+// being fenced out, and one that only fences is superseded.
+func TestResumeFallbackMintIsBoundToSource(t *testing.T) {
+	for _, commits := range []bool{true, false} {
+		t.Run(map[bool]string{true: "peer commits", false: "peer only fences"}[commits], func(t *testing.T) {
+			base := eventlog.New()
+			seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+			head, peerFence, mints := base.Head(), int64(0), 0
+			log := &fenceHookStore{Store: eventlog.AsStore(base), beforeMint: func() {
+				if mints++; mints != 2 { // the first is the claim after Restore, refused by the peer's fence
+					return
+				}
+				if !commits {
+					peerFence = base.NewFence()
+				} else if _, err := base.Append(head, peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+					t.Error(err)
+				}
+			}}
+			backend := &restoreHookBackend{
+				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}},
+				onRestore:             func() { peerFence = base.NewFence() },
+			}
+			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				return echoagent.Harness{}, func() error { return nil }, nil
+			}))
+			err := p.Resume(t.Context(), log, "s")
+			if mints < 2 {
+				t.Fatalf("conditional mints = %d, want the claim and the fallback", mints)
+			}
+			if !commits {
+				last := base.Read(base.Head())[0]
+				if err != nil || last.Event.Kind != api.EventLifecycle || last.Event.Lifecycle.Kind != api.LifecycleResume || last.Fence <= peerFence {
+					t.Fatalf("Resume = %v last=%+v, want RESUME over the peer's fence %d", err, last, peerFence)
+				}
+				return
+			}
+			if !errors.Is(err, eventlog.ErrConflict) {
+				t.Fatalf("Resume = %v, want ErrConflict", err)
+			}
+			if _, err := base.Append(base.Head(), peerFence, suspendEvent); err != nil {
+				t.Fatalf("peer append after the refused Resume = %v, want its fence still current", err)
+			}
+		})
+	}
+}
+
 type fenceHookStore struct {
 	eventlog.Store
 	beforeRead, beforeMint func()

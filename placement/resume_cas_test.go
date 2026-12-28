@@ -424,6 +424,107 @@ func TestFailedResumeLeavesPeersActorRunning(t *testing.T) {
 	}
 }
 
+// gatedHarness announces that its turn runs, then waits for proceed. A nil gate only counts the run.
+type gatedHarness struct {
+	suspendHarness
+	runs    *atomic.Int32
+	started chan<- struct{}
+	proceed <-chan struct{}
+}
+
+func (h gatedHarness) Run(ctx context.Context, start *api.Start, sink api.EventSink) error {
+	h.runs.Add(1)
+	if h.started != nil {
+		close(h.started)
+		<-h.proceed
+	}
+	return h.suspendHarness.Run(ctx, start, sink)
+}
+
+// Another host starts a turn while this Resume restores or dials. The moved journal refuses the Resume
+// before it runs anything, so it must not have fenced that turn out on the way: one of the two finishes.
+func TestRefusedResumeLeavesPeersTurnRunning(t *testing.T) {
+	for _, memory := range []bool{true, false} {
+		for _, when := range []string{"restore", "dial"} {
+			t.Run(fmt.Sprintf("memory=%t/peer writes during %s", memory, when), func(t *testing.T) {
+				ctx := t.Context()
+				path := filepath.Join(t.TempDir(), "shared.db")
+				open := func() *sqlitelog.Log {
+					store, err := sqlitelog.Open(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = store.Close() })
+					return store.Session("session")
+				}
+				log, peerLog := open(), open()
+				ctl := newSuspendControl()
+				owner, _ := newSuspendPlacer(t, ctl, memory)
+				execSuspendTurn(t, owner, log, "session", "first")
+				if _, err := owner.Suspend(ctx, log, "session"); err != nil {
+					t.Fatal(err)
+				}
+				head, err := log.Head()
+				if err != nil {
+					t.Fatal(err)
+				}
+				desc, err := (echoagent.Harness{}).Describe(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if memory {
+					desc.Capabilities.Resumability = api.ResumabilityRequiresMemorySnapshot
+				}
+				newHost := func(har gatedHarness, onDial func()) *placement.Placer {
+					har.suspendHarness = suspendHarness{ctl: ctl, ref: substrate.ActorRef{Atespace: "space", Name: "session"}, desc: desc}
+					backend := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
+					return placement.New(backend, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+						onDial()
+						return har, func() error { return nil }, nil
+					}))
+				}
+				var runs, peerRuns atomic.Int32
+				started, proceed := make(chan struct{}), make(chan struct{})
+				peer := newHost(gatedHarness{runs: &peerRuns, started: started, proceed: proceed}, func() {})
+				peerDone := make(chan error, 1)
+				startPeer := func() {
+					go func() {
+						_, err := peer.Exec(ctx, peerLog, "session", []api.Message{*api.TextMessage("user", "second")}, head)
+						peerDone <- err
+					}()
+					select {
+					case <-started:
+					case err := <-peerDone:
+						t.Errorf("peer Exec ended before its turn: %v", err)
+						peerDone <- err
+					}
+				}
+				host := newHost(gatedHarness{runs: &runs}, func() {
+					if when == "dial" {
+						startPeer()
+					}
+				})
+				if when == "restore" {
+					ctl.afterResume = startPeer
+				}
+				err = host.Resume(ctx, log, "session")
+				close(proceed)
+				peerErr := <-peerDone
+				if !errors.Is(err, eventlog.ErrConflict) || runs.Load() != 0 {
+					t.Fatalf("Resume = %v runs=%d, want ErrConflict without a run", err, runs.Load())
+				}
+				if peerErr != nil {
+					t.Fatalf("peer Exec = %v, want its turn to finish", peerErr)
+				}
+				records := suspendRecords(t, log)
+				if last := records[len(records)-1].Event; last.Kind != api.EventEnd {
+					t.Fatalf("last record = %+v, want the peer's END", last)
+				}
+			})
+		}
+	}
+}
+
 func TestCheckedResumeRestoreRefusesConcurrentMemoryFork(t *testing.T) {
 	store := newSuspendStore(t)
 	log := store.Session("s")

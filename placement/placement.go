@@ -1497,7 +1497,8 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	// Keep the fence claimed after Restore: minting another here would silently supersede a peer that
 	// took over while this operation connected to the harness. A LiveDescriber backend claims it only
 	// now, because its recheck above precedes the fence. Without a claim, this Resume has reached its
-	// turn and supersedes older writers as any Resume does, but no longer suspends the compute.
+	// turn and supersedes older writers as any Resume does, but no longer suspends the compute. One
+	// bound to a source that moved is about to refuse, so it must not fence out the writer that moved it.
 	_, fenceFinished := observability.BeginDebug(ctx, p.logger, "placement", "mint_fence", "session_uid", sessionUID)
 	if canReconcile && fenceAfterRecheck {
 		if err := claimFence(); err != nil {
@@ -1506,15 +1507,20 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		}
 	}
 	fence := reconcileFence
-	if !canReconcile {
-		fence, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
-		if err != nil {
-			fenceFinished(err, "error_kind", "new_fence_failed")
+	switch {
+	case canReconcile:
+		if err = checkResumeHead(log, cfg.expectedLastSeq); err != nil {
+			reconcileBlocked = true
+			fenceFinished(err, "error_kind", placementErrorKind(err))
 			return err
 		}
-	} else if err := checkResumeHead(log, cfg.expectedLastSeq); err != nil {
-		reconcileBlocked = true
-		fenceFinished(err, "error_kind", placementErrorKind(err))
+	case sourceBound:
+		fence, err = p.boundResumeFence(log, fences, sessionUID, reconcileSource, cfg.expectedLastSeq)
+	default:
+		fence, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
+	}
+	if err != nil {
+		fenceFinished(err, "error_kind", "new_fence_failed")
 		return err
 	}
 	fenceFinished(nil)

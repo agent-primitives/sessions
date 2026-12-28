@@ -43,8 +43,9 @@ type protoRecordReader interface {
 	ReadProto(int64) ([]*v1.LogRecord, error)
 }
 
-// fenceClaimer is the optional half of a Store that failed-Resume reconciliation needs. A peer that
-// fenced but has written nothing shows only in the fence, and an unconditional mint would supersede it.
+// fenceClaimer is the optional half of a Store that lets a Resume avoid superseding a peer it should
+// yield to. Failed-Resume reconciliation needs it: a peer that fenced but has written nothing shows
+// only in the fence, and an unconditional mint would supersede it.
 type fenceClaimer interface {
 	// CurrentFence returns the session's latest fence and mints nothing.
 	CurrentFence() (int64, error)
@@ -78,6 +79,50 @@ func (p *Placer) claimResumeFence(log eventlog.Store, fences fenceClaimer, sessi
 		return 0, checkResumeHead(log, expected)
 	}
 	return fence, err
+}
+
+// maxFenceAttempts bounds how often boundResumeFence chases peers that keep fencing: it holds the
+// session guard, so it then fails with their retryable eventlog.ErrFenced.
+const maxFenceAttempts = 3
+
+// boundResumeFence mints the turn's fence for a Resume bound to source that claimed none after
+// Restore. It supersedes a peer that has only fenced, as any Resume does. A journal that moved from
+// source refuses this Resume anyway, so that is checked before the mint: the writer that moved it can
+// then go on. A nil fences cannot compare and mint in one step, so a write in between still loses.
+func (p *Placer) boundResumeFence(log eventlog.Store, fences fenceClaimer, sessionUID string, source failedResumeSource, expected *int64) (int64, error) {
+	if err := checkResumeHead(log, expected); err != nil {
+		return 0, err
+	}
+	if err := source.requireUnchanged(log); err != nil {
+		return 0, err
+	}
+	if fences == nil {
+		return p.resumeFence(log, sessionUID, expected)
+	}
+	if expected != nil {
+		// As in resumeFence: a Fork must not miss this mint.
+		if err := p.sessions.markCheckpoint(sessionUID); err != nil {
+			return 0, err
+		}
+		defer p.sessions.endCheckpoint(sessionUID)
+	}
+	for attempt := 1; ; attempt++ {
+		current, err := fences.CurrentFence()
+		if err != nil {
+			return 0, err
+		}
+		fence, err := fences.NewFenceIfCurrent(source.head(), current)
+		switch {
+		case errors.Is(err, eventlog.ErrFenced) && attempt < maxFenceAttempts:
+			continue // another peer fenced since the read; supersede that one too
+		case errors.Is(err, eventlog.ErrConflict):
+			if err := checkResumeHead(log, expected); err != nil {
+				return 0, err
+			}
+			return 0, fmt.Errorf("%w: journal changed after Restore", eventlog.ErrConflict)
+		}
+		return fence, err
+	}
 }
 
 func failedResumeReconcileSource(records []eventlog.Record, sessionUID string,

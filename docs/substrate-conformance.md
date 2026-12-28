@@ -1227,8 +1227,10 @@ Resume from this session's current owned checkpoint when `Restore` reports a phy
 host tries to mint the turn's fence right after `Restore`, before the dial. The mint succeeds only
 if the session's fence and head are the ones it saw before `Restore`. A peer that moved either may
 be using the actor, so the host then leaves the peer's fence current, gives up reconciliation, and
-mints as usual only if its own dial succeeds. When a later step fails, the host closes the harness
-and best-effort suspends the exact restored actor again on a detached, bounded context. Immediately
+mints as usual only if its own dial succeeds. Even then, a Resume from the session's own checkpoint,
+on any path, first checks that the journal has not moved: if it has, the Resume is refused without
+fencing out the writer that moved it. When a later step fails, the host closes the harness and
+best-effort suspends the exact restored actor again on a detached, bounded context. Immediately
 before that suspend it confirms that its fence is still the current one: a newer Resume on another
 host may already be using the actor without having written a record. If the fence was superseded, or
 the journal lacks the optional fence methods, the actor is left alone. The host publishes a fresh

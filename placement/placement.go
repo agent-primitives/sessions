@@ -1354,6 +1354,12 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if _, shared := p.backend.(api.CleanupRuntime); !shared {
 		reconcileSource.requirePhysicalID = true
 	}
+	if canReconcile {
+		if err := reconcileSource.capture(log); err != nil {
+			sourceFinished(err, "error_kind", placementErrorKind(err))
+			return err
+		}
+	}
 	sourceFinished(nil, "memory_snapshot", ref.Memory)
 	guard := &computeGuard{p: p, log: log, sessionUID: sessionUID, override: cfg.override}
 	if len(recs) > 0 {
@@ -1392,7 +1398,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	defer guard.settle(operationCtx, &err)
 	defer func() {
 		if err == nil || !guard.armed || !canReconcile || checkpointAttempted || reconcileBlocked ||
-			isReconcileContention(err) ||
+			isReconcileContention(err) || IsJournalVerificationFailure(err) ||
 			!harnessClosed || harnessCloseErr != nil {
 			return
 		}
@@ -1415,8 +1421,12 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			})
 		}
 		return p.backend.Restore(ctx, ref)
-	}, func(_ api.Incarnation, effectErr error) {
+	}, func(restored api.Incarnation, effectErr error) {
 		if effectErr == nil && canReconcile {
+			if reconcileSource.requirePhysicalID && restored.ComputeInstance == "" {
+				canReconcile = false
+				return
+			}
 			reconcileFence, reconcileFenceErr = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
 		}
 	})
@@ -1457,21 +1467,24 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if err := p.recheck(ctx, sessionUID, har, cfg.override); err != nil {
 		return err
 	}
-	// Retake the writer fence after the connected-harness check, before any harness/model/tool
-	// redrive.
+	// Retain the post-Restore fence for reconciliation-eligible recovery: minting another here would
+	// silently supersede a peer that took over while this operation connected to the harness.
 	_, fenceFinished := observability.BeginDebug(ctx, p.logger, "placement", "mint_fence", "session_uid", sessionUID)
-	fence, err := p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
-	if err != nil {
+	fence := reconcileFence
+	if !canReconcile {
+		fence, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
+		if err != nil {
+			reconcileBlocked = true
+			fenceFinished(err, "error_kind", "new_fence_failed")
+			return err
+		}
+	} else if err := checkResumeHead(log, cfg.expectedLastSeq); err != nil {
 		reconcileBlocked = true
-		fenceFinished(err, "error_kind", "new_fence_failed")
+		fenceFinished(err, "error_kind", placementErrorKind(err))
 		return err
 	}
-	reconcileFence = fence
 	fenceFinished(nil)
 	inc.FenceToken = fence
-	if canReconcile {
-		reconcileFence = fence
-	}
 	if sourceBound {
 		if err := reconcileSource.requireUnchanged(log); err != nil {
 			reconcileBlocked = true
@@ -1489,11 +1502,20 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if p.modelPolicy != nil {
 		copts = append(copts, controller.WithModelPolicy(*p.modelPolicy))
 	}
-	c, err := controller.New(log, p.model, copts...)
+	controllerLog := log
+	var recoveryLog *failedResumeStore
+	if reconcileSource.evidence.captured {
+		recoveryLog = &failedResumeStore{Store: log, source: &reconcileSource}
+		controllerLog = recoveryLog
+	}
+	c, err := controller.New(controllerLog, p.model, copts...)
 	if err != nil {
 		return err
 	}
 	_, err = c.Resume(ctx, har)
+	if recoveryLog != nil && recoveryLog.contended.Load() {
+		reconcileBlocked = true
+	}
 	if err != nil {
 		var park *api.ApprovalParkedError
 		if errors.As(err, &park) && api.IsParkUnwind(err, park.Ref) {

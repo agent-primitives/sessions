@@ -297,9 +297,9 @@ func (e *guardEnv) closeParkedApproval(handoffErr error, approved bool) {
 type snapshotBackend struct{ *allocationBackend }
 
 func (b snapshotBackend) Snapshot(_ context.Context, inc api.Incarnation, _ api.SnapshotKind) (api.SnapshotRef, error) {
-	b.allocationBackend.snapshots++
-	b.allocationBackend.lastSnapshotID = inc.ID
-	local := b.allocationBackend.snapshotLocal
+	b.snapshots++
+	b.lastSnapshotID = inc.ID
+	local := b.snapshotLocal
 	if local == "" {
 		local = inc.ID
 	}

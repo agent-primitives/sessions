@@ -9,8 +9,11 @@ import (
 
 	"github.com/agent-primitives/sessions/api"
 	v1 "github.com/agent-primitives/sessions/api/genpb"
+	"github.com/agent-primitives/sessions/controller"
 	"github.com/agent-primitives/sessions/eventlog"
 	"github.com/agent-primitives/sessions/harness/echoagent"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -33,13 +36,12 @@ func TestFailedResumeSourceMatchesTypedJournalValues(t *testing.T) {
 	if !ok || !sourceHeadsMatch(records, source.sourceHead, source.expectedHead) {
 		t.Fatal("typed JSON value disabled unchanged reconciliation evidence")
 	}
-	_, evidence, err := source.read(eventlog.AsStore(log))
-	if err != nil {
+	if err := source.capture(eventlog.AsStore(log)); err != nil {
 		t.Fatal(err)
 	}
 	records[0].Event.ToolCall.Args["count"] = int(4)
 	journal := &reconcileChangingStore{Store: eventlog.AsStore(log), records: records}
-	if err := evidence.requireUnchanged(journal); err == nil {
+	if err := source.evidence.requireUnchanged(journal); err == nil {
 		t.Fatal("full reconciliation verification accepted changed typed JSON value")
 	}
 }
@@ -47,6 +49,154 @@ func TestFailedResumeSourceMatchesTypedJournalValues(t *testing.T) {
 type reconcileChangingStore struct {
 	eventlog.Store
 	records []eventlog.Record
+}
+
+type exactChangingStore struct {
+	eventlog.Store
+	records []*v1.LogRecord
+}
+
+func (s *exactChangingStore) ReadProto(from int64) ([]*v1.LogRecord, error) {
+	var records []*v1.LogRecord
+	for _, record := range s.records {
+		if record.GetSeq() >= from {
+			records = append(records, proto.Clone(record).(*v1.LogRecord))
+		}
+	}
+	return records, nil
+}
+
+type resumeReadProbe struct {
+	eventlog.Store
+	afterDial bool
+	tampered  bool
+	peer      func()
+}
+
+func (s *resumeReadProbe) Read(from int64) ([]eventlog.Record, error) {
+	if s.afterDial && from == 1 {
+		if s.peer != nil {
+			peer := s.peer
+			s.peer = nil
+			peer()
+		}
+		records, err := s.Store.Read(from)
+		if err == nil && s.tampered && len(records) > 0 {
+			records[0].Hash = "tampered"
+			s.tampered = false
+		}
+		return records, err
+	}
+	return s.Store.Read(from)
+}
+
+type appendProbe struct {
+	eventlog.Store
+	errorErr error
+}
+
+func (s *appendProbe) Append(head, fence int64, event api.Event) (eventlog.Record, error) {
+	record, err := s.Store.Append(head, fence, event)
+	if event.Kind == api.EventError {
+		s.errorErr = err
+	}
+	return record, err
+}
+
+type failingResumeHarness struct {
+	echoagent.Harness
+	cause error
+	onRun func()
+	runs  int
+}
+
+func (h *failingResumeHarness) Run(context.Context, *api.Start, api.EventSink) error {
+	h.runs++
+	if h.onRun != nil {
+		h.onRun()
+	}
+	return h.cause
+}
+
+func TestFailedResumeVerificationFailureDoesNotReconcile(t *testing.T) {
+	base := eventlog.New()
+	store := &resumeReadProbe{Store: eventlog.AsStore(base)}
+	seedGuardJournal(t, store, "cold", "echo", "")
+	trace := new([]string)
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		store.afterDial, store.tampered = true, true
+		return echoagent.Harness{}, func() error { return nil }, nil
+	}))
+	err := p.Resume(t.Context(), store, "s")
+	if !errors.Is(err, controller.ErrJournalTampered) || !IsJournalVerificationFailure(err) || backend.snapshots != 0 {
+		t.Fatalf("Resume=%v snapshots=%d, want trusted refusal without reconciliation", err, backend.snapshots)
+	}
+}
+
+func TestFailedResumeHiddenFencedErrorAppendDoesNotReconcile(t *testing.T) {
+	base := eventlog.New()
+	store := &appendProbe{Store: eventlog.AsStore(base)}
+	seedGuardJournal(t, store, "pending", "echo", "")
+	trace := new([]string)
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
+	cause := errors.New("harness failed")
+	harness := &failingResumeHarness{cause: cause, onRun: func() { base.NewFence() }}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return harness, func() error { return nil }, nil
+	}))
+	err := p.Resume(t.Context(), store, "s")
+	if err != cause || !errors.Is(store.errorErr, eventlog.ErrFenced) || backend.snapshots != 0 {
+		t.Fatalf("Resume=%v hidden append=%v snapshots=%d", err, store.errorErr, backend.snapshots)
+	}
+}
+
+func TestFailedResumeControllerReadRejectsPeerMovementBeforeEffects(t *testing.T) {
+	base := eventlog.New()
+	store := &resumeReadProbe{Store: eventlog.AsStore(base)}
+	seedGuardJournal(t, store, "pending", "echo", "")
+	trace := new([]string)
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
+	harness := &failingResumeHarness{}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		store.afterDial = true
+		store.peer = func() {
+			fence := base.NewFence()
+			_, _ = base.Append(base.Head(), fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}})
+		}
+		return harness, func() error { return nil }, nil
+	}))
+	err := p.Resume(t.Context(), store, "s")
+	if !errors.Is(err, eventlog.ErrConflict) || harness.runs != 0 || backend.snapshots != 0 {
+		t.Fatalf("Resume=%v runs=%d snapshots=%d, want pre-effect conflict", err, harness.runs, backend.snapshots)
+	}
+}
+
+func TestFailedResumeEvidenceDetectsEnvelopeMutation(t *testing.T) {
+	base := eventlog.New()
+	seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+	records := base.Read(1)
+	store := &exactChangingStore{Store: eventlog.AsStore(base)}
+	for _, record := range records {
+		store.records = append(store.records, eventlog.RecordToProto(record))
+	}
+	source, _ := failedResumeReconcileSource(records, "s", api.RuntimeCapabilities{})
+	if err := source.capture(store); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*v1.LogRecord){
+		func(record *v1.LogRecord) { record.Fence++ },
+		func(record *v1.LogRecord) {
+			unknown := protowire.AppendTag(nil, 99, protowire.VarintType)
+			record.ProtoReflect().SetUnknown(protowire.AppendVarint(unknown, 1))
+		},
+	} {
+		store.records[0] = proto.Clone(source.evidence.records[0]).(*v1.LogRecord)
+		mutate(store.records[0])
+		if _, err := source.evidence.readUnchanged(store, false); !IsJournalVerificationFailure(err) {
+			t.Fatalf("changed exact evidence = %v, want trusted refusal", err)
+		}
+	}
 }
 
 func (s *reconcileChangingStore) Read(from int64) ([]eventlog.Record, error) {
@@ -77,8 +227,8 @@ func TestFailedResumeOverrideDoesNotReconcileAnotherBackendCheckpoint(t *testing
 		return nil, nil, cause
 	}))
 	err = p.Resume(t.Context(), log, "s", func(c *resumeConfig) { c.override = true })
-	if !errors.Is(err, cause) || backend.allocationBackend.snapshots != 0 {
-		t.Fatalf("Resume = %v snapshots=%d, want override failure without compensation", err, backend.allocationBackend.snapshots)
+	if !errors.Is(err, cause) || backend.snapshots != 0 {
+		t.Fatalf("Resume = %v snapshots=%d, want override failure without compensation", err, backend.snapshots)
 	}
 	if want := []string{"restore"}; !reflect.DeepEqual(*trace, want) {
 		t.Fatalf("runtime calls = %v, want %v", *trace, want)
@@ -106,7 +256,7 @@ func TestFailedResumeReconcilesExactRestoredIncarnation(t *testing.T) {
 	if !errors.Is(err, cause) || errors.Is(err, ErrComputeLeftRunning) {
 		t.Fatalf("Resume = %v, want original error after reconciliation", err)
 	}
-	if got := backend.allocationBackend.lastSnapshotID; got != "resource-s" {
+	if got := backend.lastSnapshotID; got != "resource-s" {
 		t.Fatalf("Snapshot incarnation = %q, want restored %q", got, "resource-s")
 	}
 }

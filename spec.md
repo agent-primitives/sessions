@@ -1531,8 +1531,9 @@ records only.
   verified source plus records that recovery itself committed: peer movement after Restore is
   `ABORTED` even without `expected_last_seq`, and the caller must retry from a fresh read. Other
   successful Resume paths append at the current head. A cursor-checked `Resume` (`OPS-29`) also mints an
-  early fence after admission and before restore. If `Restore` of this session's own durable or
-  memory-capable checkpoint succeeds and a later step fails, the reference host closes the harness
+  early fence after admission and before restore. If a non-override path restores this session's
+  current owned checkpoint, and `Restore` reports a nonempty `Incarnation.ComputeInstance` or the
+  backend is a non-memory-capable `api.CleanupRuntime`, a later failure makes the reference host close the harness
   connection and best-effort snapshots the exact restored compute again on a bounded context,
   detached from caller cancellation. It does so only while the journal is unchanged (stored
   protobuf records where the store exposes them), still verifies, still records that checkpoint as
@@ -1540,6 +1541,7 @@ records only.
   memory checkpoint (`OPS-3`). A committed reconciliation appends a fresh `LIFECYCLE_SUSPEND`, is
   reported to a streaming observer, and advances the cursor, but does not replace or wrap the
   original `Resume` error. A caller retrying with `expected_last_seq` MUST read the new head.
+  Ineligible paths, including stateless Substrate and overrides, retain the `RT-7` compute guard.
 - `OPS-20`: `ResumeRequest.boot` is deprecated and ignored.
 - `OPS-29`: `ResumeRequest.expected_last_seq` has explicit presence. When unset, `Resume` performs
   no caller-supplied cursor check; the source-binding check in `OPS-19` still applies after restoring
@@ -2108,8 +2110,10 @@ The reference host takes it as `placement.Backend` in
   not call `Stop` when a later step of `Exec` or `Resume` fails after `Create` or `Restore`
   succeeded (the allocation confirm, the dial, the `RT-3` check, the fence, the run, an approval
   park's handoff before its `LIFECYCLE_SUSPEND` commits, or the `LIFECYCLE_RESUME` append).
-  A failed `Resume` that restored its own current durable or memory-capable checkpoint first tries
-  the bounded `OPS-19` reconciliation. It disarms the handling below only after the compensating
+  An eligible failed `Resume` under `OPS-19` first tries bounded reconciliation. Stateless Substrate,
+  which reports no `ComputeInstance` and implements `api.ResourceCleanupRuntime` rather than
+  `api.CleanupRuntime`, and all override recovery paths proceed directly to the compute guard. A
+  reconciliation attempt disarms the handling below only after the compensating
   `LIFECYCLE_SUSPEND` commits, or after `Snapshot` returned success and therefore made the compute
   cold but publication failed. For a memory-tier harness the latter is an unrecorded checkpoint
   quarantined by `RT-4b`; a stateless backend may later attach and reconstruct from the journal.

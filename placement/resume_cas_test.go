@@ -15,8 +15,10 @@ import (
 	"github.com/agent-primitives/sessions/api"
 	"github.com/agent-primitives/sessions/controller"
 	"github.com/agent-primitives/sessions/eventlog"
+	"github.com/agent-primitives/sessions/harness/echoagent"
 	"github.com/agent-primitives/sessions/placement"
 	"github.com/agent-primitives/sessions/runtime/local"
+	"github.com/agent-primitives/sessions/runtime/substrate"
 	"github.com/agent-primitives/sessions/sqlitelog"
 )
 
@@ -225,6 +227,55 @@ func (b *resumeRestoreProbe) Restore(ctx context.Context, ref api.SnapshotRef) (
 		b.afterRestore()
 	}
 	return inc, err
+}
+
+func TestCheckedResumeRejectsPostRestoreJournalMovement(t *testing.T) {
+	ctx := t.Context()
+	ctl := newSuspendControl()
+	owner, _ := newSuspendPlacer(t, ctl, true)
+	store := newSuspendStore(t)
+	log, peer := store.Session("session"), store.Session("session")
+	execSuspendTurn(t, owner, log, "session", "first")
+	if _, err := owner.Suspend(ctx, log, "session"); err != nil {
+		t.Fatal(err)
+	}
+	expected, err := log.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := (echoagent.Harness{}).Describe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc.Capabilities.Resumability = api.ResumabilityRequiresMemorySnapshot
+	backend := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
+	probe := &resumeRestoreProbe{Backend: backend}
+	dials := 0
+	host := placement.New(probe, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		dials++
+		return echoagent.Harness{}, func() error { return nil }, nil
+	}))
+	r, err := placement.NewRegistry("echo", map[string]*placement.Placer{"echo": host})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe.afterRestore = func() {
+		fence, err := peer.NewFence()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := peer.Append(expected, fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctl.calls = nil
+	err = r.Resume(ctx, log, "session", "echo", placement.WithResumeExpectedLastSeq(expected))
+	if !errors.Is(err, eventlog.ErrConflict) || probe.restores != 1 || dials != 0 {
+		t.Fatalf("Resume=%v restores=%d dials=%d, want post-Restore conflict", err, probe.restores, dials)
+	}
+	if want := []string{"resume:session"}; !reflect.DeepEqual(ctl.calls, want) {
+		t.Fatalf("runtime calls=%v, want %v", ctl.calls, want)
+	}
 }
 
 func TestCheckedResumeRestoreRefusesConcurrentMemoryFork(t *testing.T) {

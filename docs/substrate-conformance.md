@@ -1221,10 +1221,14 @@ the actor's captured state but does not append a RESUME lifecycle marker.
 
 `Placer.Resume` restores compute before dialing the harness, minting a fence, recovering any interrupted
 turn, and appending RESUME. If a step after `Restore` fails, the actor may already be RUNNING while the
-journal's last lifecycle marker is still SUSPEND. When Resume began from this session's own current
-checkpoint, the host closes the harness and best-effort suspends the exact restored actor again on a
-detached, bounded context. It publishes a fresh SUSPEND only while the verified journal is unchanged
-and memory checkpoint admission remains safe, and returns the original Resume error either way. The
+journal's last lifecycle marker is still SUSPEND. Reconciliation applies only to a non-override
+Resume from this session's current owned checkpoint when `Restore` reports a physical
+`ComputeInstance`, or the backend is a non-memory-capable `api.CleanupRuntime`. The host then closes
+the harness and best-effort suspends the exact restored actor again on a detached, bounded context.
+It publishes a fresh SUSPEND only while the verified journal is unchanged and memory checkpoint
+admission remains safe, and returns the original Resume error either way. Stateless Substrate reports
+no `ComputeInstance` and implements `api.ResourceCleanupRuntime`, not `api.CleanupRuntime`; it and
+override recovery skip reconciliation and use the compute guard's release/report behavior. The
 new SUSPEND advances the cursor, so a checked retry must read the new head. A peer write, an unsafe
 incomplete memory turn, a replacement actor, a close failure, or a failed checkpoint leaves the
 existing compute-guard release/report behavior in place. If capture succeeds but publication fails,

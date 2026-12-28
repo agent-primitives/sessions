@@ -7,7 +7,8 @@ category: Fixed
   path and either a reported `ComputeInstance` or a non-memory-capable `api.CleanupRuntime`.
   Reconciliation keeps the original error, runs on a bounded context detached from caller
   cancellation, and refuses changed or checkpoint-unsafe journal evidence. It leaves the compute
-  alone once a newer writer has fenced the session, so it does not suspend an actor another host has
-  just resumed. A committed reconciliation advances the journal cursor; callers using
+  alone once another writer has fenced the session since the restore began, and does not fence that
+  writer out unless its own harness connection succeeds, so another host that has just resumed the
+  actor can finish. A committed reconciliation advances the journal cursor; callers using
   `expected_last_seq` must read the new head before retrying. Stateless Substrate and override
   recovery retain the compute guard's release/report behavior.

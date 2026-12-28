@@ -23,14 +23,21 @@ func (l *Log) forkFence() (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-	if err := l.store.putSession(tx, *l.forkMetadata); err != nil {
-		return 0, err
-	}
-	fence, err := l.newFence(tx)
+	fence, err := l.newFenceTx(tx)
 	if err != nil {
 		return 0, err
 	}
 	return fence, tx.Commit()
+}
+
+// newFenceTx mints in tx, first storing a fresh fork child's metadata.
+func (l *Log) newFenceTx(tx *sql.Tx) (int64, error) {
+	if l.forkMetadata != nil {
+		if err := l.store.putSession(tx, *l.forkMetadata); err != nil {
+			return 0, err
+		}
+	}
+	return l.newFence(tx)
 }
 
 // A fence and fork metadata must use the same transaction; normal session fencing still uses DB.

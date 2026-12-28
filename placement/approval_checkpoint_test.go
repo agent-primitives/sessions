@@ -16,8 +16,16 @@ type checkpointApprovalLog struct {
 	beforeFence func()
 }
 
-func (l *checkpointApprovalLog) CheckFence(fence int64) error {
-	return forwardCheckFence(l.Store, fence)
+func (l *checkpointApprovalLog) CurrentFence() (int64, error) {
+	return fencesOf(l.Store).CurrentFence()
+}
+
+func (l *checkpointApprovalLog) NewFenceIfCurrent(fence int64) (int64, error) {
+	l.fences++
+	if l.beforeFence != nil {
+		l.beforeFence()
+	}
+	return fencesOf(l.Store).NewFenceIfCurrent(fence)
 }
 
 func (l *checkpointApprovalLog) NewFence() (int64, error) {

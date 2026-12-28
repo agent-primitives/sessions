@@ -93,7 +93,7 @@ func benchmarkResumeJournal(b *testing.B, tier api.Resumability, storage string,
 			store := &resumeBenchmarkStore{Store: journal}
 			desc := memDescriptor
 			desc.Capabilities.Resumability = tier
-			backend := &routedBackend{desc: desc}
+			backend := resumeBenchmarkBackend{&routedBackend{desc: desc}}
 			p := placement.New(backend, nil, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
 				if tier == api.ResumabilityStatelessReplay {
 					return placementGateHarness{}, func() error { return nil }, nil
@@ -115,7 +115,23 @@ func benchmarkResumeJournal(b *testing.B, tier api.Resumability, storage string,
 	}
 }
 
+// resumeBenchmarkBackend names its compute instance, and the store below keeps the optional fence
+// methods, so that suspended journals take the path that can suspend the compute again on a failure.
+type resumeBenchmarkBackend struct{ *routedBackend }
+
+func (b resumeBenchmarkBackend) Restore(ctx context.Context, ref api.SnapshotRef) (api.Incarnation, error) {
+	in, err := b.routedBackend.Restore(ctx, ref)
+	in.ComputeInstance = "instance"
+	return in, err
+}
+
 type resumeBenchmarkStore struct{ eventlog.Store }
+
+func (s *resumeBenchmarkStore) CurrentFence() (int64, error) { return fencesOf(s.Store).CurrentFence() }
+
+func (s *resumeBenchmarkStore) NewFenceIfCurrent(fence int64) (int64, error) {
+	return fencesOf(s.Store).NewFenceIfCurrent(fence)
+}
 
 func (s *resumeBenchmarkStore) Append(head, fence int64, ev api.Event) (eventlog.Record, error) {
 	if ev.Kind != api.EventLifecycle || ev.Lifecycle.Kind != api.LifecycleResume {

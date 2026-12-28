@@ -38,9 +38,9 @@ import (
 //     ReadProto method, so an audit client can detect presence-only tampering; for a journal
 //     without it, Replay converts Read's domain records, which carry no presence.
 //   - A Resume that fails after restoring compute suspends that compute again only if the journal's
-//     optional CheckFence method shows that no newer writer has fenced the session. Without the
-//     method the compute is released or reported instead, so a journal that wraps another
-//     forwards it.
+//     optional CurrentFence and NewFenceIfCurrent methods show that no other writer has fenced the
+//     session meanwhile. NewFenceIfCurrent compares and mints in one step. Without both methods the
+//     compute is released or reported instead, so a journal that wraps another forwards them.
 //   - Trace links between a session's operations go through the store's optional
 //     ExchangeTraceParent and InitTraceParent methods (traceLinkStore); a store without them
 //     still serves every RPC, and its sessions' operations are traced but not linked.

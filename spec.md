@@ -525,16 +525,18 @@ reads the catalog that registration writes; the reference daemon does.
   MAY also implement `ReadProto(from_seq)`, returning the records of `LOG-16` with their stored
   protobuf events. The reference host's `Replay` uses it when present (§6.6); otherwise it
   converts the `Read` records, which keep the stored hashes but not field presence, so an audit
-  client cannot detect presence-only tampering. A journal MAY also implement `CheckFence(fence)`,
-  which mints and writes nothing and MUST answer as `Append` would for that fence: an error wrapping
-  `eventlog.ErrFenced` once a newer fence has been minted, including by another host sharing the
-  store, one wrapping `eventlog.ErrDeleted` for a deleted session, and `nil` otherwise. The
-  reference host calls it before it snapshots compute for a failed `Resume` (`OPS-19`). Without it
-  the host never takes that snapshot, and the compute follows `RT-7`.
+  client cannot detect presence-only tampering. A journal MAY also implement both `CurrentFence()`
+  and `NewFenceIfCurrent(fence)`. `CurrentFence` MUST return the session's current fence, including
+  one minted by another host sharing the store, and mints and writes nothing. `NewFenceIfCurrent`
+  MUST mint as `NewFence` does (`LOG-11`) if `fence` is the current fence, and otherwise return an
+  error wrapping `eventlog.ErrFenced` and change nothing; the comparison and the mint are one atomic
+  step. Both return an error wrapping `eventlog.ErrDeleted` for a deleted session. The reference
+  host uses them to snapshot compute for a failed `Resume` (`OPS-19`). Without them it never takes
+  that snapshot or mints a fence for it, and the compute follows `RT-7`.
 - No conformance test runs a second store. `session/store_test.go` drives the reference host
   through a wrapper that exposes only these interfaces, with and without the optional allocation,
-  `ReadProto` and `CheckFence` methods, and commits a deletion between each operation's lookup and
-  its guarded work (§16.2).
+  `ReadProto` and conditional fence methods, and commits a deletion between each operation's lookup
+  and its guarded work (§16.2).
 
 ## 7. Provenance chain and canonical encoding
 
@@ -1532,13 +1534,18 @@ records only.
 - `OPS-19`: `Resume` MUST, in order: admit the harness (§13.2), restore from this session's own
   latest `SUSPEND` snapshot reference (one inherited from a parent is skipped; with none, it uses
   `{local: uid}`), open the harness client, mint a fence, run recovery (§8.6), and append
-  `LIFECYCLE_RESUME`. A path eligible for the reconciliation below instead mints the turn's fence
-  right after restore, before it opens the harness client; a backend that reports a live harness
-  (`RT-4g`) still mints it after the `RT-3` check. A cursor-checked `Resume` (`OPS-29`) also mints
-  an early fence after admission and before restore. When Resume restored this session's own
-  checkpoint, the append is bound to the verified source plus records that recovery itself
-  committed: peer movement after Restore is `ABORTED` even without `expected_last_seq`, and the
-  caller must retry from a fresh read. Other successful Resume paths append at the current head.
+  `LIFECYCLE_RESUME`. A path eligible for the reconciliation below instead tries to mint the turn's
+  fence right after restore, before it opens the harness client; for a backend that reports a live
+  harness (`RT-4g`) it does so after the `RT-3` check. That mint is conditional
+  (`NewFenceIfCurrent`, `STORE-7`): it succeeds only if neither the session's fence nor its head has
+  moved since just before restore, because a peer that moved either can hold the compute and must be
+  able to finish if this call goes no further. When it does not succeed, the call gives up the
+  reconciliation and, once its harness client is open, mints the turn's fence unconditionally as
+  other paths do. A cursor-checked `Resume` (`OPS-29`) also mints an early fence after admission and
+  before restore. When Resume restored this session's own checkpoint, the append is bound to the
+  verified source plus records that recovery itself committed: peer movement after Restore is
+  `ABORTED` even without `expected_last_seq`, and the caller must retry from a fresh read. Other
+  successful Resume paths append at the current head.
   If a non-override path restores this session's current owned checkpoint, and `Restore` reports a
   nonempty `Incarnation.ComputeInstance` or the backend is a non-memory-capable
   `api.CleanupRuntime`, a later failure makes the reference host close the harness connection and
@@ -1546,12 +1553,15 @@ records only.
   cancellation. It does so only while the journal still verifies to the head and fences that
   recovery left, still records that checkpoint as the session's latest, and remains safe for a
   memory checkpoint (`OPS-3`). Immediately before the snapshot it also confirms, without minting,
-  that the turn's fence is still the session's current one (`CheckFence`, `STORE-7`), because a
+  that the turn's fence is still the session's current one (`CurrentFence`, `STORE-7`), because a
   newer `Resume` can hold the compute before it appends any record. When the fence is superseded or
-  the host cannot tell, it does not snapshot. A peer that fences between that check and the snapshot
-  can still have its compute captured. The host publishes only if the journal did not change during
-  the capture (compared as stored protobuf records where the store exposes them), and the append
-  still refuses a superseded fence (`LOG-12`).
+  the journal has no such methods, it does not snapshot. Fences do not make this exclusive. A peer
+  that restored the compute but has not fenced yet, or that fences between that check and the
+  snapshot, can still have its compute captured, and a peer whose fence was already outstanding
+  before this call's restore is superseded, as by any later `Resume`. Such a peer's own append then
+  fails with `ABORTED`, unless it fenced after that check. The host publishes only if the journal
+  did not change during the capture (compared as stored protobuf records where the store exposes
+  them), and the append still refuses a superseded fence (`LOG-12`).
   A committed reconciliation appends a fresh `LIFECYCLE_SUSPEND`, is reported to a streaming
   observer, and advances the cursor, but does not replace or wrap the original `Resume` error. It
   appends nothing when the runtime returns the reference at which the journal is still `COLD`. A
@@ -1570,8 +1580,8 @@ records only.
     fence and gets only the first check;
   - after an early fence minted after admission and before restore;
   - after the turn's regular fence, once the harness client is open and before the harness runs.
-    When `OPS-19` mints that fence right after restore, the head is also compared there, before the
-    client is opened.
+    Where `OPS-19` tries to mint that fence right after restore, the head is also compared there,
+    before the client is opened.
 - A refusal at the first check mints no fence and performs no runtime IO. A refusal after a fence
   leaves that fence minted, so older writers are superseded (`LOG-12`) even though `Resume` refused.
   A refusal after restore leaves the restored compute to `RT-7`: the harness does not run, and

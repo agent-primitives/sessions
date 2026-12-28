@@ -295,95 +295,133 @@ func testCheckedResumePostRestoreMovement(t *testing.T, wantDials int) {
 	}
 }
 
-// Another host's newer Resume supersedes this one by minting a fence, which writes no record. When this
-// one then fails it must leave the shared actor running: suspending it would let the newer Resume
-// record RESUME for an actor that is cold on a checkpoint the journal never recorded.
-func TestSupersededFailedResumeDoesNotSuspendSharedActor(t *testing.T) {
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "shared.db")
-	open := func() *sqlitelog.Log {
-		store, err := sqlitelog.Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = store.Close() })
-		return store.Session("session")
-	}
-	log, peerLog := open(), open()
-	ctl := newSuspendControl()
-	owner, _ := newSuspendPlacer(t, ctl, true)
-	execSuspendTurn(t, owner, log, "session", "first")
-	if _, err := owner.Suspend(ctx, log, "session"); err != nil {
-		t.Fatal(err)
-	}
-	desc, err := (echoagent.Harness{}).Describe(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	desc.Capabilities.Resumability = api.ResumabilityRequiresMemorySnapshot
-	actor := substrate.ActorRef{Atespace: "space", Name: "session"}
-	newHost := func(dial func() error) *placement.Registry {
-		backend := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
-		host := placement.New(backend, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
-			if err := dial(); err != nil {
-				return nil, nil, err
+// Two hosts resume one session over two SQLite handles, and this one's dial fails. Minting a fence
+// writes no record, so the journal does not show the peer. A peer that fenced after this Resume read
+// the session's fence keeps the actor and commits its RESUME: this one must neither suspend the actor
+// nor supersede the peer. A peer that fenced earlier is superseded, as by any later Resume, and what
+// must hold then is that the journal and the actor still agree.
+func TestFailedResumeLeavesPeersActorRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		startPeer  string // the peer restores and fences here, then waits in its dial for this Resume to fail
+		superseded bool
+	}{
+		{name: "peer fences during dial", startPeer: "dial"},
+		{name: "peer fences during restore", startPeer: "restore"},
+		{name: "peer fenced before", startPeer: "before", superseded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "shared.db")
+			open := func() *sqlitelog.Log {
+				store, err := sqlitelog.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+				return store.Session("session")
 			}
-			return suspendHarness{ctl: ctl, ref: actor, desc: desc}, func() error { return nil }, nil
-		}))
-		r, err := placement.NewRegistry("echo", map[string]*placement.Placer{"echo": host})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return r
-	}
+			log, peerLog := open(), open()
+			ctl := newSuspendControl()
+			owner, _ := newSuspendPlacer(t, ctl, true)
+			execSuspendTurn(t, owner, log, "session", "first")
+			if _, err := owner.Suspend(ctx, log, "session"); err != nil {
+				t.Fatal(err)
+			}
+			desc, err := (echoagent.Harness{}).Describe(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			desc.Capabilities.Resumability = api.ResumabilityRequiresMemorySnapshot
+			actor := substrate.ActorRef{Atespace: "space", Name: "session"}
+			newHost := func(dial func() error) *placement.Registry {
+				backend := substrate.New(ctl, "space", substrate.ObjectRef{Name: "echo"}, desc)
+				host := placement.New(backend, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+					if err := dial(); err != nil {
+						return nil, nil, err
+					}
+					return suspendHarness{ctl: ctl, ref: actor, desc: desc}, func() error { return nil }, nil
+				}))
+				r, err := placement.NewRegistry("echo", map[string]*placement.Placer{"echo": host})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return r
+			}
 
-	// The peer restores and fences inside the first host's dial, then waits there until that host fails.
-	peerDialing, hostFailed := make(chan struct{}), make(chan struct{})
-	dials := 0
-	peer := newHost(func() error {
-		if dials++; dials == 1 {
-			close(peerDialing)
-			<-hostFailed
-		}
-		return nil
-	})
-	peerDone := make(chan error, 1)
-	cause := errors.New("injected dial failure")
-	host := newHost(func() error {
-		go func() { peerDone <- peer.Resume(ctx, peerLog, "session", "echo") }()
-		select {
-		case <-peerDialing:
-		case err := <-peerDone:
-			t.Errorf("peer Resume ended before its dial: %v", err)
-			peerDone <- err
-		}
-		return cause
-	})
-	ctl.calls = nil
-	err = host.Resume(ctx, log, "session", "echo")
-	close(hostFailed)
-	if peerErr := <-peerDone; peerErr != nil {
-		t.Fatalf("newer Resume = %v, want success", peerErr)
+			peerDialing, hostFailed := make(chan struct{}), make(chan struct{})
+			dials := 0
+			peer := newHost(func() error {
+				if dials++; dials == 1 {
+					close(peerDialing)
+					<-hostFailed
+				}
+				return nil
+			})
+			peerDone := make(chan error, 1)
+			startPeer := func() {
+				go func() { peerDone <- peer.Resume(ctx, peerLog, "session", "echo") }()
+				select {
+				case <-peerDialing:
+				case err := <-peerDone:
+					t.Errorf("peer Resume ended before its dial: %v", err)
+					peerDone <- err
+				}
+			}
+			cause := errors.New("injected dial failure")
+			host := newHost(func() error {
+				if tc.startPeer == "dial" {
+					startPeer()
+				}
+				return cause
+			})
+			ctl.calls = nil
+			switch tc.startPeer {
+			case "restore":
+				ctl.afterResume = startPeer
+			case "before":
+				startPeer()
+			}
+			err = host.Resume(ctx, log, "session", "echo")
+			close(hostFailed)
+			peerErr := <-peerDone
+			if !errors.Is(err, cause) {
+				t.Fatalf("failed Resume = %v, want its own failure", err)
+			}
+			records := suspendRecords(t, log)
+			last := records[len(records)-1].Event
+			if tc.superseded {
+				if !errors.Is(peerErr, eventlog.ErrConflict) && !errors.Is(peerErr, eventlog.ErrFenced) {
+					t.Fatalf("superseded peer = %v, want a retryable conflict", peerErr)
+				}
+				if last.Kind != api.EventLifecycle || last.Lifecycle.Kind != api.LifecycleSuspend || ctl.actors[actor].status != substrate.StatusSuspended {
+					t.Fatalf("last record %+v with actor %v, want SUSPEND and a suspended actor", last, ctl.actors[actor].status)
+				}
+			} else {
+				if slices.Contains(ctl.calls, "suspend:session") || ctl.actors[actor].status != substrate.StatusRunning {
+					t.Fatalf("calls=%v status=%v, want the peer's actor left running", ctl.calls, ctl.actors[actor].status)
+				}
+				if peerErr != nil {
+					t.Fatalf("peer Resume = %v, want success", peerErr)
+				}
+				if !errors.Is(err, placement.ErrComputeLeftRunning) {
+					t.Fatalf("failed Resume = %v, want the compute reported", err)
+				}
+				if last.Kind != api.EventLifecycle || last.Lifecycle.Kind != api.LifecycleResume {
+					t.Fatalf("last record = %+v, want the peer's RESUME", last)
+				}
+			}
+			// The session stays usable: its journal and its actor agree.
+			if err := peer.Resume(ctx, peerLog, "session", "echo"); err != nil {
+				t.Fatalf("next Resume = %v", err)
+			}
+			ref, err := peer.Suspend(ctx, peerLog, "session", "echo")
+			if err != nil {
+				t.Fatalf("next Suspend = %v", err)
+			}
+			assertSuspendRef(t, log, ref)
+		})
 	}
-	if slices.Contains(ctl.calls, "suspend:session") || ctl.actors[actor].status != substrate.StatusRunning {
-		t.Fatalf("calls=%v status=%v, want the newer Resume's actor left running", ctl.calls, ctl.actors[actor].status)
-	}
-	if !errors.Is(err, cause) || !errors.Is(err, placement.ErrComputeLeftRunning) {
-		t.Fatalf("superseded Resume = %v, want its own failure with the compute reported", err)
-	}
-	records := suspendRecords(t, log)
-	if last := records[len(records)-1].Event; last.Kind != api.EventLifecycle || last.Lifecycle.Kind != api.LifecycleResume {
-		t.Fatalf("last record = %+v, want the newer RESUME", last)
-	}
-	// The session stays usable: its journal and its actor agree.
-	if err := peer.Resume(ctx, peerLog, "session", "echo"); err != nil {
-		t.Fatalf("next Resume = %v", err)
-	}
-	ref, err := peer.Suspend(ctx, peerLog, "session", "echo")
-	if err != nil {
-		t.Fatalf("next Suspend = %v", err)
-	}
-	assertSuspendRef(t, log, ref)
 }
 
 func TestCheckedResumeRestoreRefusesConcurrentMemoryFork(t *testing.T) {

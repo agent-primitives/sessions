@@ -533,26 +533,49 @@ func (l *Log) newFence(db fenceQuerier) (int64, error) {
 	return fence, err
 }
 
-// CheckFence reports, without minting or writing, whether Append would refuse fence: ErrDeleted for
-// a deleted session, ErrFenced once a newer token than fence has been minted, nil otherwise. The
-// answer can be stale when it returns, so Append still decides.
-func (l *Log) CheckFence(fence int64) error {
-	var current int64
+// CurrentFence returns this session's latest token without minting or writing: 0 for a session with
+// no row, and eventlog.ErrDeleted for a deleted one. The answer can be stale when it returns, so
+// Append still decides.
+func (l *Log) CurrentFence() (int64, error) { return l.currentFence(l.store.db) }
+
+func (l *Log) currentFence(q queryRower) (int64, error) {
+	var fence int64
 	var state string
-	err := l.store.db.QueryRow(
+	err := q.QueryRow(
 		`SELECT fence, deletion_state FROM sessions WHERE session = ?`, l.session,
-	).Scan(&current, &state)
+	).Scan(&fence, &state)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return nil // Append treats a session with no row as fence 0
+		return 0, nil // Append treats a session with no row as fence 0
 	case err != nil:
-		return fmt.Errorf("sqlitelog: check fence session %q: %w", l.session, err)
+		return 0, fmt.Errorf("sqlitelog: read fence session %q: %w", l.session, err)
 	case api.DeletionState(state) != api.DeletionActive:
-		return fmt.Errorf("sqlitelog: session %q: %w", l.session, eventlog.ErrDeleted)
-	case fence < current:
-		return eventlog.ErrFenced
+		return 0, fmt.Errorf("sqlitelog: session %q: %w", l.session, eventlog.ErrDeleted)
 	}
-	return nil
+	return fence, nil
+}
+
+// NewFenceIfCurrent mints as NewFence does, but only while fence is this session's current token,
+// checked and advanced in one transaction. Otherwise it returns eventlog.ErrFenced and changes
+// nothing, so the newer token's holder can still Append.
+func (l *Log) NewFenceIfCurrent(fence int64) (int64, error) {
+	tx, err := l.store.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	current, err := l.currentFence(tx)
+	if err != nil {
+		return 0, err
+	}
+	if fence != current {
+		return 0, eventlog.ErrFenced
+	}
+	next, err := l.newFenceTx(tx)
+	if err != nil {
+		return 0, err
+	}
+	return next, tx.Commit()
 }
 
 // Append commits ev as the next record iff expectedLastSeq == head (single-writer CAS) and fence

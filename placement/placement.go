@@ -1361,7 +1361,10 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	}
 	ref := lastSuspendRef(recs, sessionUID)
 	reconcileSource, sourceBound := failedResumeReconcileSource(recs, sessionUID, p.backend.Capabilities())
-	canReconcile := sourceBound && reconcileSource.canReconcile() && !cfg.override
+	// Reconciliation needs a fence before it is known whether this Resume will reach its turn. Only a
+	// store that can mint one conditionally may do that; any other keeps the single mint after the dial.
+	fences, claimable := log.(fenceClaimer)
+	canReconcile := sourceBound && reconcileSource.canReconcile() && !cfg.override && claimable
 	if _, shared := p.backend.(api.CleanupRuntime); !shared {
 		reconcileSource.requirePhysicalID = true
 	}
@@ -1373,7 +1376,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if err := p.refuseDuringCheckpoint(sessionUID); err != nil {
 		return err
 	}
-	reconcileFence := int64(0)
+	reconcileFence, fenceBefore := int64(0), int64(0)
 	var reconcileFenceErr error
 	fenceAfterRecheck := false
 	if live, ok := p.backend.(LiveDescriber); ok {
@@ -1382,9 +1385,19 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if cfg.expectedLastSeq != nil {
 		// Refuse known movement before waking compute. This is not yet the turn's writer fence:
 		// a Fork can finish during Restore, before openHarness registers this turn.
-		if _, err := p.resumeFence(log, sessionUID, cfg.expectedLastSeq); err != nil {
+		if fenceBefore, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq); err != nil {
 			return err
 		}
+	} else if canReconcile {
+		if fenceBefore, err = fences.CurrentFence(); err != nil {
+			return err
+		}
+	}
+	// claimFence sets reconcileFence, or gives up reconciliation when a peer may hold the compute.
+	claimFence := func() (err error) {
+		reconcileFence, err = p.claimResumeFence(log, fences, sessionUID, fenceBefore, reconcileSource.head(), cfg.expectedLastSeq)
+		canReconcile = err == nil && reconcileFence != 0
+		return err
 	}
 	operationCtx := ctx
 	harnessClosed := true
@@ -1411,7 +1424,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			!harnessClosed || harnessCloseErr != nil {
 			return
 		}
-		p.reconcileFailedResume(operationCtx, log, sessionUID, reconcileSource, cfg.observer, guard, reconcileFence)
+		p.reconcileFailedResume(operationCtx, log, sessionUID, reconcileSource, cfg.observer, guard, fences, reconcileFence)
 	}()
 	inc, err = p.allocate(ctx, log, sessionUID, "restore", func() (in api.Incarnation, err error) {
 		defer func() {
@@ -1437,7 +1450,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 				return
 			}
 			if !fenceAfterRecheck {
-				reconcileFence, reconcileFenceErr = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
+				reconcileFenceErr = claimFence()
 			}
 		}
 	})
@@ -1445,7 +1458,6 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		return err
 	}
 	if reconcileFenceErr != nil {
-		reconcileBlocked = true
 		return reconcileFenceErr
 	}
 	_, dialFinished := observability.BeginDebug(ctx, p.logger, "placement", "dial_harness",
@@ -1478,20 +1490,23 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if err := p.recheck(ctx, sessionUID, har, cfg.override); err != nil {
 		return err
 	}
-	// Retain the post-Restore fence for reconciliation-eligible recovery: minting another here would
-	// silently supersede a peer that took over while this operation connected to the harness. A
-	// LiveDescriber backend has none yet, because its recheck above precedes the fence.
+	// Keep the fence claimed after Restore: minting another here would silently supersede a peer that
+	// took over while this operation connected to the harness. A LiveDescriber backend claims it only
+	// now, because its recheck above precedes the fence. Without a claim, this Resume has reached its
+	// turn and supersedes older writers as any Resume does, but no longer suspends the compute.
 	_, fenceFinished := observability.BeginDebug(ctx, p.logger, "placement", "mint_fence", "session_uid", sessionUID)
-	fence := reconcileFence
-	if !canReconcile || reconcileFence == 0 {
-		fence, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
-		if err != nil {
-			reconcileBlocked = true
+	if canReconcile && fenceAfterRecheck {
+		if err := claimFence(); err != nil {
 			fenceFinished(err, "error_kind", "new_fence_failed")
 			return err
 		}
-		if canReconcile {
-			reconcileFence = fence
+	}
+	fence := reconcileFence
+	if !canReconcile {
+		fence, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
+		if err != nil {
+			fenceFinished(err, "error_kind", "new_fence_failed")
+			return err
 		}
 	} else if err := checkResumeHead(log, cfg.expectedLastSeq); err != nil {
 		reconcileBlocked = true

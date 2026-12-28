@@ -1229,11 +1229,22 @@ type suspendFailStore struct {
 	err       error
 }
 
-func (s suspendFailStore) CheckFence(fence int64) error { return forwardCheckFence(s.Store, fence) }
+type fenceMethods interface {
+	CurrentFence() (int64, error)
+	NewFenceIfCurrent(fence int64) (int64, error)
+}
 
-// forwardCheckFence is what a Store wrapper does to keep failed-Resume reconciliation available.
-func forwardCheckFence(log eventlog.Store, fence int64) error {
-	return log.(interface{ CheckFence(int64) error }).CheckFence(fence)
+// fencesOf gives a Store wrapper the optional fence methods to forward, without which a failed Resume
+// never reconciles.
+func fencesOf(log eventlog.Store) fenceMethods { return log.(fenceMethods) }
+
+func (s suspendFailStore) CurrentFence() (int64, error) { return fencesOf(s.Store).CurrentFence() }
+
+func (s suspendFailStore) NewFenceIfCurrent(fence int64) (int64, error) {
+	if s.operation == "fence" {
+		return 0, s.err
+	}
+	return fencesOf(s.Store).NewFenceIfCurrent(fence)
 }
 
 func (s suspendFailStore) NewFence() (int64, error) {

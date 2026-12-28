@@ -338,47 +338,101 @@ func TestCheckWritableUnknownActiveAndReadFailure(t *testing.T) {
 	}
 }
 
-// CheckFence answers for a fence another handle superseded or a deletion revoked, and changes nothing.
-func TestCheckFenceSeesOtherHandlesWithoutMinting(t *testing.T) {
+// A conditional mint is refused once another handle has minted or deleted, and then changes nothing.
+func TestNewFenceIfCurrentRefusesOtherHandlesFence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fence.db")
 	s, peer := deletionStore(t, path), deletionStore(t, path)
-	log := s.Session("s")
-	if err := log.CheckFence(0); err != nil {
-		t.Fatalf("unknown session = %v, want Append's answer (current fence 0)", err)
+	log, peerLog := s.Session("s"), peer.Session("s")
+	if fence, err := log.CurrentFence(); err != nil || fence != 0 {
+		t.Fatalf("unknown session = %d, %v, want 0 as Append assumes", fence, err)
+	}
+	if _, err := log.NewFenceIfCurrent(1); !errors.Is(err, eventlog.ErrFenced) {
+		t.Fatalf("mint over a fence never minted = %v, want ErrFenced", err)
 	}
 	if _, err := s.SessionInfo("s"); !errors.Is(err, ErrSessionNotFound) {
-		t.Fatalf("CheckFence created metadata: %v", err)
+		t.Fatalf("a read or a refused mint created metadata: %v", err)
 	}
-	old, err := log.NewFence()
-	if err != nil {
-		t.Fatal(err)
+	old, err := log.NewFenceIfCurrent(0)
+	if err != nil || old != 1 {
+		t.Fatalf("first conditional mint = %d, %v, want 1", old, err)
 	}
-	if err := log.CheckFence(old); err != nil {
-		t.Fatalf("current fence = %v", err)
-	}
-	current, err := peer.Session("s").NewFence()
+	current, err := peerLog.NewFence()
 	if err != nil {
 		t.Fatal(err)
 	}
 	before := captureDeletion(t, s, "s")
-	if err := log.CheckFence(old); !errors.Is(err, eventlog.ErrFenced) {
-		t.Fatalf("fence superseded by another handle = %v, want ErrFenced", err)
+	if got, err := log.CurrentFence(); err != nil || got != current {
+		t.Fatalf("current fence = %d, %v, want the other handle's %d", got, err, current)
 	}
-	if err := log.CheckFence(current); err != nil {
-		t.Fatalf("peer's current fence = %v", err)
+	if _, err := log.NewFenceIfCurrent(old); !errors.Is(err, eventlog.ErrFenced) {
+		t.Fatalf("mint over another handle's fence = %v, want ErrFenced", err)
 	}
 	assertDeletionUnchanged(t, s, "s", before)
+	if _, err := peerLog.Append(0, current, api.Event{Kind: api.EventInput, Message: api.TextMessage("user", "hi")}); err != nil {
+		t.Fatalf("append under the fence that refused the mint = %v", err)
+	}
 	if _, err := peer.DeleteSession(t.Context(), "s"); err != nil {
 		t.Fatal(err)
 	}
-	if err := log.CheckFence(current); !errors.Is(err, eventlog.ErrDeleted) {
-		t.Fatalf("deleted session = %v, want ErrDeleted", err)
+	if _, err := log.CurrentFence(); !errors.Is(err, eventlog.ErrDeleted) {
+		t.Fatalf("current fence of a deleted session = %v, want ErrDeleted", err)
+	}
+	if _, err := log.NewFenceIfCurrent(current); !errors.Is(err, eventlog.ErrDeleted) {
+		t.Fatalf("mint for a deleted session = %v, want ErrDeleted", err)
 	}
 	if _, err := s.db.Exec(`DROP TABLE sessions`); err != nil {
 		t.Fatal(err)
 	}
-	if err := log.CheckFence(current); err == nil || errors.Is(err, eventlog.ErrFenced) || errors.Is(err, eventlog.ErrDeleted) {
+	if _, err := log.CurrentFence(); err == nil || errors.Is(err, eventlog.ErrFenced) || errors.Is(err, eventlog.ErrDeleted) {
 		t.Fatalf("failed read = %v, want its own error", err)
+	}
+}
+
+// Of concurrent conditional mints over one fence, across handles, exactly one succeeds.
+func TestNewFenceIfCurrentIsAtomicAcrossHandles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fence.db")
+	logs := []*Log{deletionStore(t, path).Session("s"), deletionStore(t, path).Session("s")}
+	fence, err := logs[0].NewFence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 25 {
+		type result struct {
+			fence int64
+			err   error
+		}
+		results := make(chan result, len(logs))
+		for _, log := range logs {
+			go func() {
+				next, err := log.NewFenceIfCurrent(fence)
+				results <- result{next, err}
+			}()
+		}
+		minted := int64(0)
+		for range logs {
+			switch r := <-results; {
+			case r.err == nil && minted == 0:
+				minted = r.fence
+			case !errors.Is(r.err, eventlog.ErrFenced):
+				t.Fatalf("mint over %d = %d, %v after %d was minted", fence, r.fence, r.err, minted)
+			}
+		}
+		if minted != fence+1 {
+			t.Fatalf("minted %d over %d, want exactly one success", minted, fence)
+		}
+		fence = minted
+	}
+}
+
+// A fresh fork child's metadata commits with its first fence, whichever method mints it.
+func TestForkSessionConditionalFenceStoresMetadata(t *testing.T) {
+	s := deletionStore(t, ":memory:")
+	child := s.ForkSession(SessionMeta{UID: "child", Harness: "echo"})
+	if _, err := child.NewFenceIfCurrent(0); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := s.SessionInfo("child"); err != nil || info.Harness != "echo" {
+		t.Fatalf("child = %+v, %v, want its metadata stored", info, err)
 	}
 }
 

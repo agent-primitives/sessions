@@ -54,7 +54,8 @@ type guardLog struct {
 	// onConfirm runs after the runtime returned compute, before the ledger confirm.
 	onConfirm  func()
 	confirmErr error
-	// onFence runs inside NewFence after the fence is minted: a checkpoint or cancel in the window.
+	// onFence runs inside NewFence and NewFenceIfCurrent after the fence is minted: a checkpoint or
+	// cancel in the window.
 	onFence  func()
 	fenceErr error
 	readErr  error
@@ -73,11 +74,17 @@ func (l *guardLog) ConfirmAllocation(ctx context.Context, attempt string, in api
 	return l.Log.ConfirmAllocation(ctx, attempt, in)
 }
 
-func (l *guardLog) NewFence() (int64, error) {
+func (l *guardLog) NewFence() (int64, error) { return l.mint(l.Log.NewFence) }
+
+func (l *guardLog) NewFenceIfCurrent(fence int64) (int64, error) {
+	return l.mint(func() (int64, error) { return l.Log.NewFenceIfCurrent(fence) })
+}
+
+func (l *guardLog) mint(newFence func() (int64, error)) (int64, error) {
 	if l.fenceErr != nil {
 		return 0, l.fenceErr
 	}
-	fence, err := l.Log.NewFence()
+	fence, err := newFence()
 	if l.onFence != nil {
 		l.onFence()
 	}

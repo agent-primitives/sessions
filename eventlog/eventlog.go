@@ -92,15 +92,23 @@ func (l *Log) NewFence() int64 {
 	return l.fence
 }
 
-// CheckFence returns ErrFenced if a newer token than fence has been minted, as Append would, and
-// nil otherwise. It mints nothing.
-func (l *Log) CheckFence(fence int64) error {
+// CurrentFence returns the latest token minted (0 before the first) without minting one.
+func (l *Log) CurrentFence() int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if fence < l.fence {
-		return ErrFenced
+	return l.fence
+}
+
+// NewFenceIfCurrent mints as NewFence does, but only while fence is the current token. Otherwise it
+// returns ErrFenced and changes nothing, so the newer token's holder can still Append.
+func (l *Log) NewFenceIfCurrent(fence int64) (int64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if fence != l.fence {
+		return 0, ErrFenced
 	}
-	return nil
+	l.fence++
+	return l.fence, nil
 }
 
 // Append commits ev as the next record iff expectedLastSeq == head (CAS) and fence is

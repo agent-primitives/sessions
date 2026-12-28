@@ -1564,9 +1564,9 @@ records only.
   them), and the append still refuses a superseded fence (`LOG-12`).
   A committed reconciliation appends a fresh `LIFECYCLE_SUSPEND`, is reported to a streaming
   observer, and advances the cursor, but does not replace or wrap the original `Resume` error. It
-  appends nothing when the runtime returns the reference at which the journal is still `COLD`. A
-  caller retrying with `expected_last_seq` MUST read the new head. Ineligible paths, including
-  stateless Substrate and overrides, retain the `RT-7` compute guard.
+  appends nothing when the runtime returns the reference at which `compute_state` (`SES-8`) is still
+  `COLD`. A caller retrying with `expected_last_seq` MUST read the new head. Ineligible paths,
+  including stateless Substrate and overrides, retain the `RT-7` compute guard.
 - `OPS-20`: `ResumeRequest.boot` is deprecated and ignored.
 - `OPS-29`: `ResumeRequest.expected_last_seq` has explicit presence. When unset, `Resume` performs
   no caller-supplied cursor check; the source-binding check in `OPS-19` still applies after

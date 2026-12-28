@@ -15,6 +15,7 @@ import (
 	"github.com/agent-primitives/sessions/controller"
 	"github.com/agent-primitives/sessions/eventlog"
 	"github.com/agent-primitives/sessions/harness/echoagent"
+	"github.com/agent-primitives/sessions/sqlitelog"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -442,6 +443,55 @@ func TestUntrackedResumeRetainsFenceBeforeDialFailure(t *testing.T) {
 	}
 	if _, err := base.Append(head, peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
 		t.Fatalf("peer append lost its retained fence: %v", err)
+	}
+}
+
+// Closing a parked approval leaves the stored compute_state LIVE (SES-8) although no compute ran. A
+// failed Resume that suspends the compute again must record SUSPEND then, even for a repeated ref, and
+// only then have nothing to add on the next failure.
+func TestFailedResumeAfterClosedApprovalRecordsCold(t *testing.T) {
+	store, err := sqlitelog.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	log := store.Session("s")
+	cause := errors.New("injected dial failure")
+	parked := false
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		if parked {
+			return nil, nil, cause
+		}
+		return approvalHarness{}, func() error { return nil }, nil
+	}))
+	var park *api.ApprovalParkedError
+	if _, err := p.Exec(t.Context(), log, "s", []api.Message{*api.TextMessage("user", "hi")}, 0); !errors.As(err, &park) {
+		t.Fatalf("Exec = %v, want a park", err)
+	}
+	parked = true
+	if _, _, err := controller.CloseApproval(log, park.Ref, api.CallerIdentity{}); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() (api.ComputeState, int64) {
+		info, err := store.SessionInfo("s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.ComputeState, info.LastSeq
+	}
+	state, before := stored()
+	if state != api.ComputeLive {
+		t.Fatalf("compute_state after the close = %v, want the LIVE this test starts from", state)
+	}
+	for attempt := range 2 {
+		snapshots := backend.snapshots
+		if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, cause) || backend.snapshots != snapshots+1 {
+			t.Fatalf("Resume %d = %v snapshots=%d, want the dial failure after a capture", attempt, err, backend.snapshots-snapshots)
+		}
+		if state, head := stored(); state != api.ComputeCold || head != before+1 {
+			t.Fatalf("after Resume %d compute_state=%v head=%d, want COLD with one SUSPEND after %d", attempt, state, head, before)
+		}
 	}
 }
 

@@ -28,6 +28,7 @@ import (
 	"github.com/agent-primitives/sessions/controller"
 	"github.com/agent-primitives/sessions/eventlog"
 	"github.com/agent-primitives/sessions/harnesswire"
+	"github.com/agent-primitives/sessions/internal/computestate"
 	"github.com/agent-primitives/sessions/observability"
 )
 
@@ -1032,9 +1033,9 @@ type suspendJournal struct {
 	requireCheckpointSafe bool
 	captured              *bool
 	expectedSnapshotLocal string
-	// skipRecordedCheckpoint is set only by failed-Resume reconciliation. It appends nothing when the
-	// journal is still COLD at the ref Snapshot returned, so retries on a runtime that repeats its ref
-	// do not grow the journal. An ordinary Suspend always records SUSPEND.
+	// skipRecordedCheckpoint is set only by failed-Resume reconciliation. It appends nothing when
+	// compute_state is still COLD at the ref Snapshot returned, so retries on a runtime that repeats
+	// its ref do not grow the journal. An ordinary Suspend always records SUSPEND.
 	skipRecordedCheckpoint bool
 	// beforeCapture and afterCapture, when set, run around the Snapshot call. An error from
 	// afterCapture refuses the result whether or not a SUSPEND would be appended.
@@ -1147,7 +1148,10 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 		}
 	}
 	if journal != nil && journal.skipRecordedCheckpoint {
-		if current, cold := currentOwnedSuspend(recs, sessionUID); cold && current == ref {
+		// currentOwnedSuspend looks past a CloseApproval receipt, but the stored compute_state does not
+		// (SES-8): it reads LIVE until another SUSPEND.
+		current, cold := currentOwnedSuspend(recs, sessionUID)
+		if cold && current == ref && computestate.Of(recs) == api.ComputeCold {
 			return ref, nil
 		}
 	}

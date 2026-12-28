@@ -1,0 +1,865 @@
+package placement
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"math"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/agent-primitives/sessions/api"
+	v1 "github.com/agent-primitives/sessions/api/genpb"
+	"github.com/agent-primitives/sessions/controller"
+	"github.com/agent-primitives/sessions/eventlog"
+	"github.com/agent-primitives/sessions/harness/echoagent"
+	"github.com/agent-primitives/sessions/sqlitelog"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
+)
+
+func TestFailedResumeSourceMatchesTypedJournalValues(t *testing.T) {
+	log := eventlog.New()
+	fence := log.NewFence()
+	call := api.ToolCall{ID: "c", Tool: "read", Args: map[string]any{"count": int(3)}}
+	events := []api.Event{
+		{Kind: api.EventToolCall, ToolCall: &call},
+		{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleSuspend,
+			Snapshot: &api.SnapshotRef{Local: "s", ExternalURI: "snapshot"}}},
+	}
+	for _, event := range events {
+		if _, err := log.Append(log.Head(), fence, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	records := log.Read(1)
+	source, ok := failedResumeReconcileSource(records, "s", api.RuntimeCapabilities{MemorySnapshot: true})
+	if !ok || !sourceHeadsMatch(records, source.sourceHead, source.expectedHead) {
+		t.Fatal("typed JSON value disabled unchanged reconciliation evidence")
+	}
+	_, wire, err := source.readUnchanged(eventlog.AsStore(log))
+	if err != nil {
+		t.Fatalf("unchanged typed journal = %v", err)
+	}
+	records[0].Event.ToolCall.Args["count"] = int(4)
+	journal := &reconcileChangingStore{Store: eventlog.AsStore(log), records: records}
+	if err := requireSameJournal(journal, wire); !IsJournalVerificationFailure(err) {
+		t.Fatalf("changed typed JSON value = %v, want trusted refusal", err)
+	}
+}
+
+type reconcileChangingStore struct {
+	eventlog.Store
+	records []eventlog.Record
+}
+
+type exactChangingStore struct {
+	eventlog.Store
+	records []*v1.LogRecord
+}
+
+func (s *exactChangingStore) ReadProto(from int64) ([]*v1.LogRecord, error) {
+	var records []*v1.LogRecord
+	for _, record := range s.records {
+		if record.GetSeq() >= from {
+			records = append(records, proto.Clone(record).(*v1.LogRecord))
+		}
+	}
+	return records, nil
+}
+
+type resumeReadProbe struct {
+	eventlog.Store
+	afterDial bool
+	tampered  bool
+	peer      func()
+}
+
+// The probes keep the optional fence methods so that a test expecting no Snapshot fails if only their
+// absence would have prevented it.
+func (s *resumeReadProbe) CurrentFence() (int64, error) { return s.Store.(fenceClaimer).CurrentFence() }
+
+func (s *resumeReadProbe) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	return s.Store.(fenceClaimer).NewFenceIfCurrent(expectedLastSeq, fence)
+}
+
+func (s *resumeReadProbe) Read(from int64) ([]eventlog.Record, error) {
+	if s.afterDial && from == 1 {
+		if s.peer != nil {
+			peer := s.peer
+			s.peer = nil
+			peer()
+		}
+		records, err := s.Store.Read(from)
+		if err == nil && s.tampered && len(records) > 0 {
+			records[0].Hash = "tampered"
+			s.tampered = false
+		}
+		return records, err
+	}
+	return s.Store.Read(from)
+}
+
+type appendProbe struct {
+	eventlog.Store
+	errorErr error
+}
+
+func (s *appendProbe) CurrentFence() (int64, error) { return s.Store.(fenceClaimer).CurrentFence() }
+
+func (s *appendProbe) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	return s.Store.(fenceClaimer).NewFenceIfCurrent(expectedLastSeq, fence)
+}
+
+func (s *appendProbe) Append(head, fence int64, event api.Event) (eventlog.Record, error) {
+	record, err := s.Store.Append(head, fence, event)
+	if event.Kind == api.EventError {
+		s.errorErr = err
+	}
+	return record, err
+}
+
+type failingResumeHarness struct {
+	echoagent.Harness
+	cause error
+	onRun func()
+	runs  int
+}
+
+func (h *failingResumeHarness) Run(context.Context, *api.Start, api.EventSink) error {
+	h.runs++
+	if h.onRun != nil {
+		h.onRun()
+	}
+	return h.cause
+}
+
+func TestFailedResumeVerificationFailureDoesNotReconcile(t *testing.T) {
+	base := eventlog.New()
+	store := &resumeReadProbe{Store: eventlog.AsStore(base)}
+	seedGuardJournal(t, store, "cold", "echo", "")
+	trace := new([]string)
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		store.afterDial, store.tampered = true, true
+		return echoagent.Harness{}, func() error { return nil }, nil
+	}))
+	err := p.Resume(t.Context(), store, "s")
+	if !errors.Is(err, controller.ErrJournalTampered) || !IsJournalVerificationFailure(err) || backend.snapshots != 0 {
+		t.Fatalf("Resume=%v snapshots=%d, want trusted refusal without reconciliation", err, backend.snapshots)
+	}
+}
+
+func TestFailedResumeHiddenFencedErrorAppendDoesNotReconcile(t *testing.T) {
+	base := eventlog.New()
+	store := &appendProbe{Store: eventlog.AsStore(base)}
+	seedGuardJournal(t, store, "pending", "echo", "")
+	trace := new([]string)
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
+	cause := errors.New("harness failed")
+	harness := &failingResumeHarness{cause: cause, onRun: func() { base.NewFence() }}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return harness, func() error { return nil }, nil
+	}))
+	err := p.Resume(t.Context(), store, "s")
+	if err != cause || !errors.Is(store.errorErr, eventlog.ErrFenced) || backend.snapshots != 0 {
+		t.Fatalf("Resume=%v hidden append=%v snapshots=%d", err, store.errorErr, backend.snapshots)
+	}
+}
+
+// A recovery that journaled its own ERROR left the session LIVE, so reconciliation records SUSPEND
+// even though the runtime returns the ref of the checkpoint the Resume started from.
+func TestFailedResumeAfterRecoveryRecordsSuspendForSameRef(t *testing.T) {
+	base := eventlog.New()
+	log := eventlog.AsStore(base)
+	seedGuardJournal(t, log, "pending", "echo", "")
+	before := base.Head()
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+	cause := errors.New("harness failed")
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return &failingResumeHarness{cause: cause}, func() error { return nil }, nil
+	}))
+	if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, cause) {
+		t.Fatalf("Resume = %v, want the harness failure", err)
+	}
+	added := base.Read(before + 1)
+	if len(added) != 2 || added[0].Event.Kind != api.EventError || !reflect.DeepEqual(added[1].Event, suspendEvent) {
+		t.Fatalf("records after the failed Resume = %+v, want ERROR then SUSPEND", added)
+	}
+	if state := ownershipState(base.Read(1)); state != api.ComputeCold {
+		t.Fatalf("journal records %v, want COLD", state)
+	}
+}
+
+func TestFailedResumeControllerReadRejectsPeerMovementBeforeEffects(t *testing.T) {
+	base := eventlog.New()
+	store := &resumeReadProbe{Store: eventlog.AsStore(base)}
+	seedGuardJournal(t, store, "cold", "echo", "")
+	appendGuardEvents(t, store, turnStart("pending", "echo"))
+	records, err := store.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, bound := failedResumeReconcileSource(records, "s", api.RuntimeCapabilities{})
+	if !bound || source.canReconcile() {
+		t.Fatalf("source bound=%t reconcile=%t, want bound but compensation-ineligible", bound, source.canReconcile())
+	}
+	trace := new([]string)
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
+	harness := &failingResumeHarness{}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		store.afterDial = true
+		store.peer = func() {
+			fence := base.NewFence()
+			_, _ = base.Append(base.Head(), fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}})
+		}
+		return harness, func() error { return nil }, nil
+	}))
+	err = p.Resume(t.Context(), store, "s")
+	if !errors.Is(err, eventlog.ErrConflict) || harness.runs != 0 || backend.snapshots != 0 {
+		t.Fatalf("Resume=%v runs=%d snapshots=%d, want pre-effect conflict", err, harness.runs, backend.snapshots)
+	}
+}
+
+// content_hash covers neither a record's fence nor its unknown protobuf fields. A fence changed since
+// the source was read refuses the capture; either one changed during the capture refuses publication.
+func TestFailedResumeEvidenceDetectsEnvelopeMutation(t *testing.T) {
+	base := eventlog.New()
+	seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+	records := base.Read(1)
+	store := &exactChangingStore{Store: eventlog.AsStore(base)}
+	for _, record := range records {
+		store.records = append(store.records, eventlog.RecordToProto(record))
+	}
+	source, _ := failedResumeReconcileSource(records, "s", api.RuntimeCapabilities{})
+	_, wire, err := source.readUnchanged(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := store.records[0]
+	changeFence := func(record *v1.LogRecord) { record.Fence++ }
+	addUnknown := func(record *v1.LogRecord) {
+		unknown := protowire.AppendTag(nil, 99, protowire.VarintType)
+		record.ProtoReflect().SetUnknown(protowire.AppendVarint(unknown, 1))
+	}
+	for name, mutate := range map[string]func(*v1.LogRecord){"fence": changeFence, "unknown field": addUnknown} {
+		store.records[0] = proto.Clone(original).(*v1.LogRecord)
+		mutate(store.records[0])
+		if err := requireSameJournal(store, wire); !IsJournalVerificationFailure(err) {
+			t.Fatalf("%s changed during capture = %v, want trusted refusal", name, err)
+		}
+	}
+	store.records[0] = proto.Clone(original).(*v1.LogRecord)
+	changeFence(store.records[0])
+	if _, _, err := source.readUnchanged(store); !IsJournalVerificationFailure(err) {
+		t.Fatalf("fence changed since the source read = %v, want trusted refusal", err)
+	}
+
+	store.records[0] = original
+	if _, err := base.Append(base.Head(), base.NewFence(), suspendEvent); err != nil {
+		t.Fatal(err)
+	}
+	store.records = append(store.records, eventlog.RecordToProto(base.Read(base.Head())[0]))
+	if err := requireSameJournal(store, wire); !errors.Is(err, eventlog.ErrConflict) || IsJournalVerificationFailure(err) {
+		t.Fatalf("peer append during capture = %v, want ordinary conflict", err)
+	}
+}
+
+func TestFailedResumeSourceClassifiesSameSequenceHashChange(t *testing.T) {
+	base := eventlog.New()
+	seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+	records := base.Read(1)
+	source, bound := failedResumeReconcileSource(records, "s", api.RuntimeCapabilities{})
+	if !bound {
+		t.Fatal("cold source was not bound")
+	}
+	changed := append([]eventlog.Record(nil), records...)
+	changed[len(changed)-1].Hash = "changed"
+	journal := &reconcileChangingStore{Store: eventlog.AsStore(base), records: changed}
+	if err := source.bind(changed); !IsJournalVerificationFailure(err) {
+		t.Fatalf("bind = %v, want trusted journal-verification failure", err)
+	}
+	if err := source.requireUnchanged(journal); !IsJournalVerificationFailure(err) {
+		t.Fatalf("requireUnchanged = %v, want trusted journal-verification failure", err)
+	}
+
+	fence := base.NewFence()
+	if _, err := base.Append(base.Head(), fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.requireUnchanged(eventlog.AsStore(base)); !errors.Is(err, eventlog.ErrConflict) || IsJournalVerificationFailure(err) {
+		t.Fatalf("advanced source = %v, want ordinary conflict", err)
+	}
+}
+
+func (s *reconcileChangingStore) Read(from int64) ([]eventlog.Record, error) {
+	var records []eventlog.Record
+	for _, record := range s.records {
+		if record.Seq >= from {
+			records = append(records, record)
+		}
+	}
+	return records, nil
+}
+
+func TestFailedResumeOverrideDoesNotReconcileAnotherBackendCheckpoint(t *testing.T) {
+	log := eventlog.AsStore(eventlog.New())
+	fence, err := log.NewFence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(0, fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{
+		Kind: api.LifecycleSuspend, Snapshot: &api.SnapshotRef{Local: "s"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	trace := new([]string)
+	backend := snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}
+	cause := errors.New("injected override dial failure")
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return nil, nil, cause
+	}))
+	err = p.Resume(t.Context(), log, "s", func(c *resumeConfig) { c.override = true })
+	if !errors.Is(err, cause) || backend.snapshots != 0 {
+		t.Fatalf("Resume = %v snapshots=%d, want override failure without compensation", err, backend.snapshots)
+	}
+	if want := []string{"restore"}; !reflect.DeepEqual(*trace, want) {
+		t.Fatalf("runtime calls = %v, want %v", *trace, want)
+	}
+}
+
+func TestFailedResumeReconcilesExactRestoredIncarnation(t *testing.T) {
+	log := eventlog.AsStore(eventlog.New())
+	fence, err := log.NewFence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(0, fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{
+		Kind: api.LifecycleSuspend, Snapshot: &api.SnapshotRef{Local: "s"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	trace := new([]string)
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
+	cause := errors.New("injected dial failure")
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return nil, nil, cause
+	}))
+	err = p.Resume(t.Context(), log, "s")
+	if !errors.Is(err, cause) || errors.Is(err, ErrComputeLeftRunning) {
+		t.Fatalf("Resume = %v, want original error after reconciliation", err)
+	}
+	if got := backend.lastSnapshotID; got != "resource-s" {
+		t.Fatalf("Snapshot incarnation = %q, want restored %q", got, "resource-s")
+	}
+}
+
+func TestFailedResumeRefusesSnapshotOwnedByRestoredResource(t *testing.T) {
+	log := eventlog.AsStore(eventlog.New())
+	fence, err := log.NewFence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(0, fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{
+		Kind: api.LifecycleSuspend, Snapshot: &api.SnapshotRef{Local: "s"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	trace := new([]string)
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace}}}
+	cause := errors.New("injected dial failure")
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return nil, nil, cause
+	}))
+	records, err := log.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = p.Resume(t.Context(), log, "s")
+	if !errors.Is(err, cause) || errors.Is(err, ErrComputeLeftRunning) {
+		t.Fatalf("Resume = %v, want original error after refusing mismatched snapshot ref", err)
+	}
+	after, err := log.Read(1)
+	if err != nil || !reflect.DeepEqual(after, records) {
+		t.Fatalf("mismatched snapshot ref changed journal: records=%v err=%v", after, err)
+	}
+}
+
+type sharedSnapshotBackend struct{ snapshotBackend }
+
+func (*sharedSnapshotBackend) CleanupKey() string                           { return "test-shared" }
+func (*sharedSnapshotBackend) ReleaseSession(context.Context, string) error { return nil }
+
+func TestFailedResumeDedicatedBackendRequiresPhysicalIdentity(t *testing.T) {
+	log := eventlog.AsStore(eventlog.New())
+	fence, err := log.NewFence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(0, fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{
+		Kind: api.LifecycleSuspend, Snapshot: &api.SnapshotRef{Local: "s"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	trace := new([]string)
+	backend := &ownedBackend{allocationBackend: &allocationBackend{trace: trace}, key: "dedicated"}
+	cause := errors.New("injected dial failure")
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return nil, nil, cause
+	}))
+	err = p.Resume(t.Context(), log, "s")
+	if !errors.Is(err, cause) || backend.snapshots != 0 {
+		t.Fatalf("Resume = %v snapshots=%d, want no compensation without physical identity", err, backend.snapshots)
+	}
+}
+
+func TestUntrackedResumeRetainsFenceBeforeDialFailure(t *testing.T) {
+	base := eventlog.New()
+	log := eventlog.AsStore(base)
+	fence := base.NewFence()
+	if _, err := base.Append(0, fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{
+		Kind: api.LifecycleSuspend, Snapshot: &api.SnapshotRef{Local: "s"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	trace := new([]string)
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
+	peerFence := int64(0)
+	cause := errors.New("injected dial failure")
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		peerFence = base.NewFence()
+		return nil, nil, cause
+	}))
+	err := p.Resume(t.Context(), log, "s")
+	if !errors.Is(err, cause) || backend.snapshots != 0 {
+		t.Fatalf("Resume = %v snapshots=%d, want no capture once a peer has fenced", err, backend.snapshots)
+	}
+	head := base.Head()
+	if head != 1 {
+		t.Fatalf("stale compensation changed head to %d", head)
+	}
+	if _, err := base.Append(head, peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+		t.Fatalf("peer append lost its retained fence: %v", err)
+	}
+}
+
+// Closing a parked approval leaves the stored compute_state LIVE (SES-8) although no compute ran. A
+// failed Resume that suspends the compute again must record SUSPEND then, even for a repeated ref, and
+// only then have nothing to add on the next failure.
+func TestFailedResumeAfterClosedApprovalRecordsCold(t *testing.T) {
+	store, err := sqlitelog.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	log := store.Session("s")
+	cause := errors.New("injected dial failure")
+	parked := false
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		if parked {
+			return nil, nil, cause
+		}
+		return approvalHarness{}, func() error { return nil }, nil
+	}))
+	var park *api.ApprovalParkedError
+	if _, err := p.Exec(t.Context(), log, "s", []api.Message{*api.TextMessage("user", "hi")}, 0); !errors.As(err, &park) {
+		t.Fatalf("Exec = %v, want a park", err)
+	}
+	parked = true
+	if _, _, err := controller.CloseApproval(log, park.Ref, api.CallerIdentity{}); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() (api.ComputeState, int64) {
+		info, err := store.SessionInfo("s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.ComputeState, info.LastSeq
+	}
+	state, before := stored()
+	if state != api.ComputeLive {
+		t.Fatalf("compute_state after the close = %v, want the LIVE this test starts from", state)
+	}
+	for attempt := range 2 {
+		snapshots := backend.snapshots
+		if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, cause) || backend.snapshots != snapshots+1 {
+			t.Fatalf("Resume %d = %v snapshots=%d, want the dial failure after a capture", attempt, err, backend.snapshots-snapshots)
+		}
+		if state, head := stored(); state != api.ComputeCold || head != before+1 {
+			t.Fatalf("after Resume %d compute_state=%v head=%d, want COLD with one SUSPEND after %d", attempt, state, head, before)
+		}
+	}
+}
+
+type snapshotHookBackend struct {
+	sharedSnapshotBackend
+	onSnapshot func()
+}
+
+func (b *snapshotHookBackend) Snapshot(ctx context.Context, inc api.Incarnation, kind api.SnapshotKind) (api.SnapshotRef, error) {
+	ref, err := b.sharedSnapshotBackend.Snapshot(ctx, inc, kind)
+	b.onSnapshot()
+	return ref, err
+}
+
+// A runtime that repeats its ref needs no new SUSPEND only if nothing changed during the capture. A
+// peer that wrote or fenced meanwhile leaves cold compute the journal does not describe, which must be
+// logged as unreconciled although there was no append to refuse.
+func TestFailedResumeRepeatedRefStillChecksPeerDuringCapture(t *testing.T) {
+	for name, tc := range map[string]struct {
+		peer func(*eventlog.Log) error
+		warn bool
+	}{
+		"unchanged": {peer: func(*eventlog.Log) error { return nil }},
+		"peer fence": {warn: true, peer: func(log *eventlog.Log) error {
+			log.NewFence()
+			return nil
+		}},
+		"peer resume": {warn: true, peer: func(log *eventlog.Log) error {
+			_, err := log.Append(log.Head(), log.NewFence(), api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}})
+			return err
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := eventlog.New()
+			seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+			var want []eventlog.Record
+			backend := &snapshotHookBackend{
+				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}},
+				onSnapshot: func() {
+					if err := tc.peer(base); err != nil {
+						t.Error(err)
+					}
+					want = base.Read(1)
+				},
+			}
+			cause := errors.New("injected dial failure")
+			var logs bytes.Buffer
+			p := New(backend, echoagent.Model, WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
+				WithDialer(func(api.Incarnation) (api.Harness, func() error, error) { return nil, nil, cause }))
+			if err := p.Resume(t.Context(), eventlog.AsStore(base), "s"); !errors.Is(err, cause) || backend.snapshots != 1 {
+				t.Fatalf("Resume = %v snapshots=%d, want the dial failure after one capture", err, backend.snapshots)
+			}
+			if got := strings.Contains(logs.String(), "could not record SUSPEND"); got != tc.warn {
+				t.Fatalf("unreconciled warning = %t, want %t; logs:\n%s", got, tc.warn, logs.String())
+			}
+			if got := base.Read(1); !reflect.DeepEqual(got, want) {
+				t.Fatalf("reconciliation changed the journal: %+v", got)
+			}
+		})
+	}
+}
+
+// A Store without the optional fence methods cannot show who holds the compute, so a failed Resume
+// captures nothing. It must not mint for a capture it will not take either: a peer would be fenced out.
+func TestFailedResumeUnverifiableFenceDoesNotReconcile(t *testing.T) {
+	base := eventlog.New()
+	log := struct{ eventlog.Store }{eventlog.AsStore(base)}
+	seedGuardJournal(t, log, "cold", "echo", "")
+	before := base.Read(1)
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+	cause := errors.New("injected dial failure")
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return nil, nil, cause
+	}))
+	if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, cause) || backend.snapshots != 0 || !reflect.DeepEqual(base.Read(1), before) {
+		t.Fatalf("Resume = %v snapshots=%d, want the failure alone", err, backend.snapshots)
+	}
+	if next, want := base.NewFence(), before[len(before)-1].Fence+1; next != want {
+		t.Fatalf("next fence = %d, want %d: the failed dial minted one", next, want)
+	}
+}
+
+type restoreHookBackend struct {
+	sharedSnapshotBackend
+	onRestore func()
+}
+
+func (b *restoreHookBackend) Restore(ctx context.Context, ref api.SnapshotRef) (api.Incarnation, error) {
+	in, err := b.sharedSnapshotBackend.Restore(ctx, ref)
+	b.onRestore()
+	return in, err
+}
+
+// A peer that fences while this Resume restores may own the compute, so a later failure captures
+// nothing. If this Resume never reaches its turn, the peer's fence stays current too.
+func TestFailedResumeDoesNotReconcileAfterPeerFenceDuringRestore(t *testing.T) {
+	for name, tc := range map[string]struct {
+		live, checked, runs bool
+		peerFence           bool
+		want                int
+	}{
+		"no peer":                            {want: 1},
+		"dial fails":                         {peerFence: true},
+		"dial fails, checked":                {peerFence: true, checked: true},
+		"turn fails":                         {peerFence: true, runs: true},
+		"turn fails, checked":                {peerFence: true, runs: true, checked: true},
+		"turn fails, live harness":           {peerFence: true, runs: true, live: true},
+		"turn fails, live harness, no peer":  {runs: true, live: true, want: 1},
+		"dial fails after an unused fence":   {want: 1},
+		"checked dial fails without a peer":  {checked: true, want: 1},
+		"checked turn fails without a peer":  {checked: true, runs: true, want: 1},
+		"checked live turn fails, with peer": {peerFence: true, checked: true, runs: true, live: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := eventlog.New()
+			log := eventlog.AsStore(base)
+			state := "cold"
+			if tc.runs {
+				state = "pending"
+			}
+			seedGuardJournal(t, log, state, "echo", "")
+			if name == "dial fails after an unused fence" {
+				base.NewFence()
+			}
+			head := base.Head()
+			peerFence := int64(0)
+			backend := &restoreHookBackend{
+				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s", live: tc.live}}},
+				onRestore: func() {
+					if tc.peerFence {
+						peerFence = base.NewFence()
+					}
+				},
+			}
+			cause := errors.New("injected failure")
+			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				if tc.runs {
+					return &failingResumeHarness{cause: cause}, func() error { return nil }, nil
+				}
+				return nil, nil, cause
+			}))
+			var opts []ResumeOption
+			if tc.checked {
+				opts = append(opts, func(c *resumeConfig) { c.expectedLastSeq = &head })
+			}
+			if err := p.Resume(t.Context(), log, "s", opts...); !errors.Is(err, cause) || backend.snapshots != tc.want {
+				t.Fatalf("Resume = %v snapshots=%d, want the injected failure and %d", err, backend.snapshots, tc.want)
+			}
+			if tc.peerFence && !tc.runs {
+				if _, err := base.Append(head, peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+					t.Fatalf("peer append after the failed dial = %v, want its fence still current", err)
+				}
+			}
+		})
+	}
+}
+
+// A Resume that gave up its claim to a peer's fence still supersedes that peer once it reaches its own
+// turn, as any later Resume does, and commits.
+func TestResumeCommitsAfterPeerFenceDuringRestore(t *testing.T) {
+	for name, tc := range map[string]struct{ live, checked bool }{
+		"ordinary": {}, "checked": {checked: true}, "live harness": {live: true}, "checked live harness": {live: true, checked: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := eventlog.New()
+			seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+			head := base.Head()
+			peerFence := int64(0)
+			backend := &restoreHookBackend{
+				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s", live: tc.live}}},
+				onRestore:             func() { peerFence = base.NewFence() },
+			}
+			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				return echoagent.Harness{}, func() error { return nil }, nil
+			}))
+			var opts []ResumeOption
+			if tc.checked {
+				opts = append(opts, func(c *resumeConfig) { c.expectedLastSeq = &head })
+			}
+			if err := p.Resume(t.Context(), eventlog.AsStore(base), "s", opts...); err != nil || backend.snapshots != 0 {
+				t.Fatalf("Resume = %v snapshots=%d, want success", err, backend.snapshots)
+			}
+			added := base.Read(head + 1)
+			if len(added) != 1 || added[0].Event.Kind != api.EventLifecycle || added[0].Event.Lifecycle.Kind != api.LifecycleResume || added[0].Fence <= peerFence {
+				t.Fatalf("records = %+v, want RESUME under a fence newer than the peer's %d", added, peerFence)
+			}
+		})
+	}
+}
+
+// Every path that restored this session's own checkpoint refuses a moved journal before it mints the
+// turn's fence, whether or not it could have claimed one after Restore.
+func TestRefusedResumeLeavesPeerFenceCurrent(t *testing.T) {
+	for name, tc := range map[string]struct{ live, checked, plain, override bool }{
+		"ordinary":                   {},
+		"checked":                    {checked: true},
+		"live harness":               {live: true},
+		"checked live harness":       {live: true, checked: true},
+		"no conditional mint":        {plain: true},
+		"checked, no conditional":    {plain: true, checked: true},
+		"override":                   {override: true},
+		"live, no conditional mint":  {live: true, plain: true},
+		"checked override":           {override: true, checked: true},
+		"checked live, no condition": {live: true, checked: true, plain: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := eventlog.New()
+			log := eventlog.AsStore(base)
+			seedGuardJournal(t, log, "cold", "echo", "")
+			if tc.plain {
+				log = struct{ eventlog.Store }{log}
+			}
+			head, peerFence := base.Head(), int64(0)
+			backend := &restoreHookBackend{
+				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s", live: tc.live}}},
+				onRestore: func() {
+					peerFence = base.NewFence()
+					if _, err := base.Append(head, peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+						t.Error(err)
+					}
+				},
+			}
+			harness := &failingResumeHarness{cause: errors.New("must not run")}
+			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				return harness, func() error { return nil }, nil
+			}))
+			opts := []ResumeOption{func(c *resumeConfig) {
+				c.override = tc.override
+				if tc.checked {
+					c.expectedLastSeq = &head
+				}
+			}}
+			err := p.Resume(t.Context(), log, "s", opts...)
+			if !errors.Is(err, eventlog.ErrConflict) || harness.runs != 0 || backend.snapshots != 0 {
+				t.Fatalf("Resume = %v runs=%d snapshots=%d, want ErrConflict alone", err, harness.runs, backend.snapshots)
+			}
+			if tc.checked && !strings.Contains(err.Error(), "expected_last_seq") {
+				t.Fatalf("checked Resume = %v, want both cursor values", err)
+			}
+			if _, err := base.Append(head+1, peerFence, suspendEvent); err != nil {
+				t.Fatalf("peer append after the refused Resume = %v, want its fence still current", err)
+			}
+		})
+	}
+}
+
+// Between the source check and the fallback mint, a peer that commits still refuses this Resume without
+// being fenced out, and one that only fences is superseded.
+func TestResumeFallbackMintIsBoundToSource(t *testing.T) {
+	for _, commits := range []bool{true, false} {
+		t.Run(map[bool]string{true: "peer commits", false: "peer only fences"}[commits], func(t *testing.T) {
+			base := eventlog.New()
+			seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+			head, peerFence, mints := base.Head(), int64(0), 0
+			log := &fenceHookStore{Store: eventlog.AsStore(base), beforeMint: func() {
+				if mints++; mints != 2 { // the first is the claim after Restore, refused by the peer's fence
+					return
+				}
+				if !commits {
+					peerFence = base.NewFence()
+				} else if _, err := base.Append(head, peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+					t.Error(err)
+				}
+			}}
+			backend := &restoreHookBackend{
+				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}},
+				onRestore:             func() { peerFence = base.NewFence() },
+			}
+			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				return echoagent.Harness{}, func() error { return nil }, nil
+			}))
+			err := p.Resume(t.Context(), log, "s")
+			if mints < 2 {
+				t.Fatalf("conditional mints = %d, want the claim and the fallback", mints)
+			}
+			if !commits {
+				last := base.Read(base.Head())[0]
+				if err != nil || last.Event.Kind != api.EventLifecycle || last.Event.Lifecycle.Kind != api.LifecycleResume || last.Fence <= peerFence {
+					t.Fatalf("Resume = %v last=%+v, want RESUME over the peer's fence %d", err, last, peerFence)
+				}
+				return
+			}
+			if !errors.Is(err, eventlog.ErrConflict) {
+				t.Fatalf("Resume = %v, want ErrConflict", err)
+			}
+			if _, err := base.Append(base.Head(), peerFence, suspendEvent); err != nil {
+				t.Fatalf("peer append after the refused Resume = %v, want its fence still current", err)
+			}
+		})
+	}
+}
+
+type fenceHookStore struct {
+	eventlog.Store
+	beforeRead, beforeMint func()
+}
+
+func (s *fenceHookStore) CurrentFence() (int64, error) {
+	if s.beforeRead != nil {
+		s.beforeRead()
+	}
+	return s.Store.(fenceClaimer).CurrentFence()
+}
+
+func (s *fenceHookStore) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	if s.beforeMint != nil {
+		s.beforeMint()
+	}
+	return s.Store.(fenceClaimer).NewFenceIfCurrent(expectedLastSeq, fence)
+}
+
+// A peer can hold the very fence this Resume starts from. If it commits before this Resume mints, the
+// moved head is all that shows it, and a failed dial must leave its fence current.
+func TestFailedResumeDoesNotFenceOutPeerThatCommitted(t *testing.T) {
+	for _, when := range []string{"before the fence read", "just before the mint"} {
+		t.Run(when, func(t *testing.T) {
+			base := eventlog.New()
+			seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+			peerFence := base.NewFence()
+			commit := func() {
+				if _, err := base.Append(base.Head(), peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+					t.Error(err)
+				}
+			}
+			log := &fenceHookStore{Store: eventlog.AsStore(base)}
+			if when == "before the fence read" {
+				log.beforeRead = commit
+			} else {
+				log.beforeMint = commit
+			}
+			backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+			cause := errors.New("injected dial failure")
+			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				return nil, nil, cause
+			}))
+			if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, cause) || backend.snapshots != 0 {
+				t.Fatalf("Resume = %v snapshots=%d, want the dial failure alone", err, backend.snapshots)
+			}
+			if _, err := base.Append(base.Head(), peerFence, suspendEvent); err != nil {
+				t.Fatalf("peer append after the failed dial = %v, want its fence still current", err)
+			}
+		})
+	}
+}
+
+func TestFailedResumeSourceAllowsOwnedLocalOnlyCheckpoint(t *testing.T) {
+	log := eventlog.New()
+	fence := log.NewFence()
+	if _, err := log.Append(0, fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{
+		Kind: api.LifecycleSuspend, Snapshot: &api.SnapshotRef{Local: "s"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	source, bound := failedResumeReconcileSource(log.Read(1), "s", api.RuntimeCapabilities{})
+	if !bound || !source.canReconcile() {
+		t.Fatalf("source = %+v bound=%t, want local-only checkpoint eligible", source, bound)
+	}
+}
+
+func TestVerifyProtoRecordsPreservesCanonicalizationError(t *testing.T) {
+	value, err := structpb.NewValue(math.NaN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := []*v1.LogRecord{{Seq: 1, Event: &v1.Event{Kind: v1.EventKind_EVENT_TOOL_CALL,
+		Body: &v1.Event_Tool{Tool: &v1.ToolCall{Args: &structpb.Struct{Fields: map[string]*structpb.Value{"nan": value}}}}}}}
+	err = verifyProtoRecords(records)
+	if err == nil || errors.Is(err, eventlog.ErrTampered) {
+		t.Fatalf("verifyProtoRecords = %v, want non-tampering canonicalization error", err)
+	}
+}

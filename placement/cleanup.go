@@ -44,10 +44,17 @@ func cleanupOperation(operation string) api.CleanupOperation {
 	}
 }
 
-func (p *Placer) allocate(ctx context.Context, log eventlog.Store, sessionUID, operation string, effect func() (api.Incarnation, error)) (api.Incarnation, error) {
+// allocate runs effect, the runtime call, between recording the attempt and confirming it.
+// afterEffect, when set, sees effect's result before the confirmation, which can fail.
+func (p *Placer) allocate(ctx context.Context, log eventlog.Store, sessionUID, operation string,
+	effect func() (api.Incarnation, error), afterEffect func(api.Incarnation, error),
+) (api.Incarnation, error) {
 	recorder, tracked := log.(allocationRecorder)
 	if !tracked {
 		in, err := effect()
+		if afterEffect != nil {
+			afterEffect(in, err)
+		}
 		return in, allocationStartError(ctx, err)
 	}
 	key := ""
@@ -72,6 +79,9 @@ func (p *Placer) allocate(ctx context.Context, log eventlog.Store, sessionUID, o
 		return api.Incarnation{}, allocationStartError(ctx, fmt.Errorf("placement: begin %s allocation: %w", operation, err))
 	}
 	in, effectErr := effect()
+	if afterEffect != nil {
+		afterEffect(in, effectErr)
+	}
 	// Legacy handle cleanup keeps its existing success-only confirmation. Identity-bearing cleanup
 	// must also confirm a UID returned with an error, because the control-plane effect may have landed.
 	if effectErr != nil && !owned {

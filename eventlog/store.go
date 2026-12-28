@@ -51,8 +51,12 @@ type storeAdapter struct{ l *Log }
 func (a storeAdapter) Append(expectedLastSeq, fence int64, ev api.Event) (Record, error) {
 	return a.l.Append(expectedLastSeq, fence, ev)
 }
-func (a storeAdapter) Head() (int64, error)                 { return a.l.Head(), nil }
-func (a storeAdapter) NewFence() (int64, error)             { return a.l.NewFence(), nil }
+func (a storeAdapter) Head() (int64, error)         { return a.l.Head(), nil }
+func (a storeAdapter) NewFence() (int64, error)     { return a.l.NewFence(), nil }
+func (a storeAdapter) CurrentFence() (int64, error) { return a.l.CurrentFence(), nil }
+func (a storeAdapter) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	return a.l.NewFenceIfCurrent(expectedLastSeq, fence)
+}
 func (a storeAdapter) Read(fromSeq int64) ([]Record, error) { return a.l.Read(fromSeq), nil }
 func (a storeAdapter) Verify() error                        { return a.l.Verify() }
 

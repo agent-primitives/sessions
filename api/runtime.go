@@ -115,7 +115,9 @@ type Runtime interface {
 	// it must refuse, with ErrMemoryStateLost and before recapturing, compute that holds another
 	// checkpoint (see Incarnation.RecordedCheckpoint). Waiting does not make an unrecorded capture
 	// valid. This quarantines a physical capture whose journal append lost a race after Snapshot
-	// returned.
+	// returned. The host can also call Snapshot after Restore succeeded but Resume later failed, to
+	// return the exact restored compute to a recorded cold state; the same identity and checkpoint
+	// rules apply.
 	Snapshot(ctx context.Context, in Incarnation, kind SnapshotKind) (SnapshotRef, error)
 
 	// Restore brings an incarnation back from a snapshot and returns a nonempty ID.

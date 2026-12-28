@@ -43,8 +43,8 @@ type forwardingStore struct {
 }
 
 // opaqueLog has only the eventlog.SessionJournal methods, CheckWritable forwarded among them: it
-// hides *sqlitelog.Log and the optional BeginAllocation, ConfirmAllocation and ReadProto methods,
-// as a minimal journal would.
+// hides *sqlitelog.Log and the optional BeginAllocation, ConfirmAllocation, ReadProto, CurrentFence
+// and NewFenceIfCurrent methods, as a minimal journal would.
 type opaqueLog struct{ eventlog.SessionJournal }
 
 func (f *forwardingStore) log(l eventlog.SessionJournal) eventlog.SessionJournal {

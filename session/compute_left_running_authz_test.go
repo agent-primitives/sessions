@@ -160,8 +160,12 @@ func TestComputeLeftRunningSurvivesAuthorizationSanitizing(t *testing.T) {
 				if status.Code(err) != codes.Internal {
 					t.Fatalf("%s = %v, want INTERNAL", op, err)
 				}
-				if released, want := counted.releases.Load()-releasesBefore, map[bool]int32{true: 1}[tc.releasable]; released != want {
-					t.Fatalf("%s released %d times, want %d", op, released, want)
+				wantRelease := map[bool]int32{true: 1}[tc.releasable]
+				if tc.releasable && strings.HasPrefix(op, "resume") {
+					wantRelease = 0 // failed Resume reconciles the owned local checkpoint with SUSPEND
+				}
+				if released := counted.releases.Load() - releasesBefore; released != wantRelease {
+					t.Fatalf("%s released %d times, want %d", op, released, wantRelease)
 				}
 				msg := status.Convert(err).Message()
 				if tc.authorized {
@@ -175,7 +179,8 @@ func TestComputeLeftRunningSurvivesAuthorizationSanitizing(t *testing.T) {
 					}
 					return
 				}
-				if !strings.Contains(msg, confirmCanary) || strings.Contains(msg, left) == tc.releasable {
+				wantLeft := !tc.releasable
+				if !strings.Contains(msg, confirmCanary) || strings.Contains(msg, left) != wantLeft {
 					t.Fatalf("%s message = %q, want the cause, reporting compute left running only when unreleasable", op, msg)
 				}
 			})

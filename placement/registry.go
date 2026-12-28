@@ -380,8 +380,9 @@ func WithResolvedHarnessCheck(check func(name string) error) RegistryResumeOptio
 // one exception is the repair of an override turn on a runtime with memory snapshots: its harness
 // is described first, and a REQUIRES_MEMORY_SNAPSHOT one is refused (ErrStatefulOverride).
 // Decided recovery delegates to the Placer: a new gate commits SUSPEND and returns park, while
-// ordinary success records RESUME. Repair/handoff failures retain their actual cause, wrapped in
-// *ComputeLeftRunningError when the Placer leaves restored compute running (RT-7).
+// ordinary success records RESUME. Repair/handoff failures retain their actual cause. A failed
+// Restore continuation may append a compensating SUSPEND; when it cannot safely do so and leaves
+// restored compute running, the cause is wrapped in *ComputeLeftRunningError (RT-7).
 // Contention through this Registry wins over stale invocation errors. Legacy markerless and
 // completed journals retain sessionDefaultName (empty = registry default).
 func (r *Registry) Resume(ctx context.Context, log eventlog.Store, sessionUID, sessionDefaultName string, opts ...RegistryResumeOption) error {

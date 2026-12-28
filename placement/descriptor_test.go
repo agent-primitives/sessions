@@ -3,6 +3,7 @@ package placement_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sync/atomic"
 	"testing"
 
@@ -100,6 +101,46 @@ func TestDescriptorIDEmptyIsNotChecked(t *testing.T) {
 	}
 }
 
+func TestFailedLocalResumeDoesNotDuplicateSuspend(t *testing.T) {
+	store, err := sqlitelog.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	log := store.Session("s")
+	owner := newLocalPlacer(t, echoagent.Harness{})
+	if _, err := owner.Exec(t.Context(), log, "s", []api.Message{*api.TextMessage("user", "hi")}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Suspend(t.Context(), log, "s"); err != nil {
+		t.Fatal(err)
+	}
+	before := suspendRecords(t, log)
+
+	cause := errors.New("injected dial failure")
+	backend := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = backend.Close() })
+	host := placement.New(backend, echoagent.Model, placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return nil, nil, cause
+	}))
+	registry, err := placement.NewRegistry("echo", map[string]*placement.Placer{"echo": host})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := log.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := registry.Resume(t.Context(), log, "s", "echo", placement.WithResumeExpectedLastSeq(expected)); !errors.Is(err, cause) {
+			t.Fatalf("Resume = %v, want dial failure", err)
+		}
+	}
+	if after := suspendRecords(t, log); !reflect.DeepEqual(after, before) {
+		t.Fatalf("failed local Resumes changed records: %d -> %d", len(before), len(after))
+	}
+}
+
 // idHarness is echo reporting another descriptor id.
 type idHarness struct {
 	echoagent.Harness
@@ -133,5 +174,40 @@ func TestDescriptorIDCheckedOnTheTurnsConnection(t *testing.T) {
 	}
 	if head, _ := log.Head(); head != 0 {
 		t.Fatalf("a refused exec wrote to the log: head %d", head)
+	}
+}
+
+func TestLiveDescriptorResumeRechecksBeforeFence(t *testing.T) {
+	store, err := sqlitelog.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	log := store.Session("s")
+	owner := newLocalPlacer(t, echoagent.Harness{})
+	if _, err := owner.Exec(t.Context(), log, "s", []api.Message{*api.TextMessage("user", "hi")}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Suspend(t.Context(), log, "s"); err != nil {
+		t.Fatal(err)
+	}
+	before := suspendRecords(t, log)
+
+	inner := local.New(echoagent.Harness{})
+	t.Cleanup(func() { _ = inner.Close() })
+	journal := &checkpointApprovalLog{Store: log}
+	host := placement.New(liveLocal{inner}, echoagent.Model,
+		placement.WithDescriptorID("echo"),
+		placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+			return idHarness{id: "impostor"}, func() error { return nil }, nil
+		}))
+	if err := host.Resume(t.Context(), journal, "s"); !errors.Is(err, placement.ErrDescriptorMismatch) {
+		t.Fatalf("Resume = %v, want ErrDescriptorMismatch", err)
+	}
+	if journal.fences != 0 {
+		t.Fatalf("Resume minted %d fence(s) before the live descriptor check", journal.fences)
+	}
+	if after := suspendRecords(t, log); !reflect.DeepEqual(after, before) {
+		t.Fatal("descriptor refusal changed the journal")
 	}
 }

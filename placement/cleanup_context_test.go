@@ -54,7 +54,7 @@ func TestAllocationContextFailureBoundaries(t *testing.T) {
 					cancel(tc.cancelCause)
 				}
 				return api.Incarnation{ID: "instance"}, tc.effectErr
-			})
+			}, nil)
 			if errors.Is(err, ErrAdmissionInterrupted) != tc.interrupted {
 				t.Fatalf("allocation=%v: interrupted=%v", err, tc.interrupted)
 			}

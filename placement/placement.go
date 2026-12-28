@@ -28,6 +28,7 @@ import (
 	"github.com/agent-primitives/sessions/controller"
 	"github.com/agent-primitives/sessions/eventlog"
 	"github.com/agent-primitives/sessions/harnesswire"
+	"github.com/agent-primitives/sessions/internal/computestate"
 	"github.com/agent-primitives/sessions/observability"
 )
 
@@ -256,7 +257,8 @@ type resumeConfig struct {
 }
 
 // WithResumeObserver reports newly committed recovery records and streaming chunks, including
-// SUSPEND on a second approval park. It does not re-emit previously recorded effects.
+// SUSPEND on a second approval park or after a failed restored Resume is reconciled. It does not
+// re-emit previously recorded effects.
 func WithResumeObserver(o controller.Observer) ResumeOption {
 	return func(c *resumeConfig) { c.observer = o }
 }
@@ -493,7 +495,7 @@ func (p *Placer) Exec(ctx context.Context, log eventlog.Store, sessionUID string
 			guard.arm(in)
 		}
 		return in, err
-	})
+	}, nil)
 	if err != nil {
 		createFinished(err, "error_kind", "runtime_create_failed")
 		return inc, err
@@ -1025,7 +1027,20 @@ type suspendCursor struct {
 
 type suspendJournal struct {
 	// records were verified before Registry.Suspend used approval evidence to choose a Placer.
-	records []eventlog.Record
+	records               []eventlog.Record
+	incarnationID         string
+	computeInstance       string
+	requireCheckpointSafe bool
+	captured              *bool
+	expectedSnapshotLocal string
+	// skipRecordedCheckpoint is set only by failed-Resume reconciliation. It appends nothing when
+	// compute_state is still COLD at the ref Snapshot returned, so retries on a runtime that repeats
+	// its ref do not grow the journal. An ordinary Suspend always records SUSPEND.
+	skipRecordedCheckpoint bool
+	// beforeCapture and afterCapture, when set, run around the Snapshot call. An error from
+	// afterCapture refuses the result whether or not a SUSPEND would be appended.
+	beforeCapture func() error
+	afterCapture  func() error
 }
 
 func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID string, cursor *suspendCursor, journal *suspendJournal) (ref api.SnapshotRef, err error) {
@@ -1067,7 +1082,7 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 			return api.SnapshotRef{}, describeErr
 		}
 		memoryCheckpoint = desc.Capabilities.Resumability == api.ResumabilityRequiresMemorySnapshot
-		if memoryCheckpoint {
+		if memoryCheckpoint || journal != nil && journal.requireCheckpointSafe {
 			if checkpointErr := controller.ValidateCheckpointState(recs); checkpointErr != nil {
 				return api.SnapshotRef{}, markJournalVerificationFailure(checkpointErr)
 			}
@@ -1099,7 +1114,19 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	// Pass the checkpoint the journal last recorded too, so the backend refuses compute holding a
 	// snapshot the journal never recorded (one an earlier Snapshot refused) instead of capturing it.
 	instance, _ := controller.LatestComputeInstance(recs, p.ranHere)
-	inc := api.Incarnation{ID: sessionUID, ComputeInstance: instance, RecordedCheckpoint: recordedCheckpoint(recs, sessionUID)}
+	if journal != nil && journal.computeInstance != "" {
+		instance = journal.computeInstance
+	}
+	incarnationID := sessionUID
+	if journal != nil && journal.incarnationID != "" {
+		incarnationID = journal.incarnationID
+	}
+	inc := api.Incarnation{ID: incarnationID, ComputeInstance: instance, RecordedCheckpoint: recordedCheckpoint(recs, sessionUID)}
+	if journal != nil && journal.beforeCapture != nil {
+		if err := journal.beforeCapture(); err != nil {
+			return api.SnapshotRef{}, err
+		}
+	}
 	ref, err = p.backend.Snapshot(ctx, inc, api.SnapshotExternal)
 	if err != nil {
 		// Public Suspend classifies cancellation at the runtime boundary so a later journal failure
@@ -1108,6 +1135,25 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 			err = callerContextError(ctx, err)
 		}
 		return api.SnapshotRef{}, err
+	}
+	if journal != nil && journal.captured != nil {
+		*journal.captured = true
+	}
+	if journal != nil && journal.expectedSnapshotLocal != "" && ref.Local != journal.expectedSnapshotLocal {
+		return api.SnapshotRef{}, fmt.Errorf("%w: runtime returned snapshot for %q, want session %q", api.ErrInvalidCheckpoint, ref.Local, journal.expectedSnapshotLocal)
+	}
+	if journal != nil && journal.afterCapture != nil {
+		if err := journal.afterCapture(); err != nil {
+			return api.SnapshotRef{}, err
+		}
+	}
+	if journal != nil && journal.skipRecordedCheckpoint {
+		// currentOwnedSuspend looks past a CloseApproval receipt, but the stored compute_state does not
+		// (SES-8): it reads LIVE until another SUSPEND.
+		current, cold := currentOwnedSuspend(recs, sessionUID)
+		if cold && current == ref && computestate.Of(recs) == api.ComputeCold {
+			return ref, nil
+		}
 	}
 	if cursor == nil && (memoryCheckpoint || journal != nil) {
 		// Fence only after capture. A peer that observes the actor transitioning can return busy
@@ -1177,9 +1223,10 @@ func (p *Placer) handoffPark(ctx context.Context, log eventlog.Store, sessionUID
 // Resume restores the recorded SnapshotRef (or the session handle when no owned SUSPEND exists),
 // mints a new fence, re-drives the turn and records RESUME on ordinary success. A new gate instead
 // closes the dial, snapshots and commits SUSPEND under that recovery fence, returning a typed park
-// without RESUME. Repair/handoff failures return their actual cause. A failure after Restore
-// returned compute that is then left running, not released, wraps that cause in
-// *ComputeLeftRunningError (RT-7).
+// without RESUME. Repair/handoff failures return their actual cause. After restoring this session's
+// own durable checkpoint, a later failure best-effort snapshots the actor again and records a fresh
+// SUSPEND while preserving that cause. When reconciliation is unsafe, loses a race, or fails before
+// capture, compute left running follows *ComputeLeftRunningError (RT-7).
 func (p *Placer) Resume(ctx context.Context, log eventlog.Store, sessionUID string, opts ...ResumeOption) error {
 	var cfg resumeConfig
 	for _, o := range opts {
@@ -1317,6 +1364,14 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		}
 	}
 	ref := lastSuspendRef(recs, sessionUID)
+	reconcileSource, sourceBound := failedResumeReconcileSource(recs, sessionUID, p.backend.Capabilities())
+	// Reconciliation needs a fence before it is known whether this Resume will reach its turn. Only a
+	// store that can mint one conditionally may do that; any other keeps the single mint after the dial.
+	fences, claimable := log.(fenceClaimer)
+	canReconcile := sourceBound && reconcileSource.canReconcile() && !cfg.override && claimable
+	if _, shared := p.backend.(api.CleanupRuntime); !shared {
+		reconcileSource.requirePhysicalID = true
+	}
 	sourceFinished(nil, "memory_snapshot", ref.Memory)
 	guard := &computeGuard{p: p, log: log, sessionUID: sessionUID, override: cfg.override}
 	if len(recs) > 0 {
@@ -1325,18 +1380,56 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if err := p.refuseDuringCheckpoint(sessionUID); err != nil {
 		return err
 	}
+	reconcileFence, fenceBefore := int64(0), int64(0)
+	var reconcileFenceErr error
+	fenceAfterRecheck := false
+	if live, ok := p.backend.(LiveDescriber); ok {
+		fenceAfterRecheck = live.DescribesLiveHarness()
+	}
 	if cfg.expectedLastSeq != nil {
 		// Refuse known movement before waking compute. This is not yet the turn's writer fence:
 		// a Fork can finish during Restore, before openHarness registers this turn.
-		if _, err := p.resumeFence(log, sessionUID, cfg.expectedLastSeq); err != nil {
+		if fenceBefore, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq); err != nil {
 			return err
+		}
+	} else if canReconcile {
+		if fenceBefore, err = fences.CurrentFence(); err != nil {
+			return err
+		}
+	}
+	// claimFence sets reconcileFence, or gives up reconciliation when a peer may hold the compute.
+	claimFence := func() (err error) {
+		reconcileFence, err = p.claimResumeFence(log, fences, sessionUID, fenceBefore, reconcileSource.head(), cfg.expectedLastSeq)
+		canReconcile = err == nil && reconcileFence != 0
+		return err
+	}
+	operationCtx := ctx
+	harnessClosed := true
+	var harnessCloseErr error
+	checkpointAttempted := false
+	reconcileBlocked := false
+	resumeObserver := cfg.observer
+	resumeObserver.OnRecord = func(record eventlog.Record) {
+		if sourceBound && !reconcileSource.observe(record) {
+			reconcileBlocked = true
+		}
+		if cfg.observer.OnRecord != nil {
+			cfg.observer.OnRecord(record)
 		}
 	}
 	// A backend that can tell instances apart reads the one this harness's turns last ran on (or the
 	// clone a fork child's FORK marker recorded, before its first turn). It can refuse a replacement
 	// before resume and classify permanent loss after a failure. Each callback reads the journal
 	// when the backend decides, so a turn another host journals between those checks is seen.
-	defer guard.settle(ctx, &err)
+	defer guard.settle(operationCtx, &err)
+	defer func() {
+		if err == nil || !guard.armed || !canReconcile || checkpointAttempted || reconcileBlocked ||
+			isReconcileContention(err) || IsJournalVerificationFailure(err) ||
+			!harnessClosed || harnessCloseErr != nil {
+			return
+		}
+		p.reconcileFailedResume(operationCtx, log, sessionUID, reconcileSource, cfg.observer, guard, fences, reconcileFence)
+	}()
 	inc, err = p.allocate(ctx, log, sessionUID, "restore", func() (in api.Incarnation, err error) {
 		defer func() {
 			if err == nil {
@@ -1354,9 +1447,22 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			})
 		}
 		return p.backend.Restore(ctx, ref)
+	}, func(restored api.Incarnation, effectErr error) {
+		if effectErr == nil && canReconcile {
+			if reconcileSource.requirePhysicalID && restored.ComputeInstance == "" {
+				canReconcile = false
+				return
+			}
+			if !fenceAfterRecheck {
+				reconcileFenceErr = claimFence()
+			}
+		}
 	})
 	if err != nil {
 		return err
+	}
+	if reconcileFenceErr != nil {
+		return reconcileFenceErr
 	}
 	_, dialFinished := observability.BeginDebug(ctx, p.logger, "placement", "dial_harness",
 		"session_uid", sessionUID,
@@ -1364,41 +1470,71 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		"runtime", inc.Runtime,
 		"transport", addressTransport(inc.Address),
 	)
-	operationCtx := ctx
 	ctx, live, err := p.openHarness(ctx, sessionUID, inc)
 	if err != nil {
 		dialFinished(err, "error_kind", "harness_dial_failed")
 		return err
 	}
 	dialFinished(nil)
+	harnessClosed = false
 	defer func() {
 		// Ordinary cleanup logs close failures without replacing the turn outcome.
-		_ = p.releaseHarness(ctx, sessionUID, inc.ID, live)
+		harnessCloseErr = p.releaseHarness(ctx, sessionUID, inc.ID, live)
+		harnessClosed = true
 	}()
 	har := live.harness
 	closeInvocation := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return p.releaseHarness(ctx, sessionUID, inc.ID, live)
+		harnessCloseErr = p.releaseHarness(ctx, sessionUID, inc.ID, live)
+		harnessClosed = true
+		return harnessCloseErr
 	}
 	if err := p.recheck(ctx, sessionUID, har, cfg.override); err != nil {
 		return err
 	}
-	// Retake the writer fence after the connected-harness check, before any harness/model/tool
-	// redrive.
+	// Keep the fence claimed after Restore: minting another here would silently supersede a peer that
+	// took over while this operation connected to the harness. A LiveDescriber backend claims it only
+	// now, because its recheck above precedes the fence. Without a claim, this Resume has reached its
+	// turn and supersedes older writers as any Resume does, but no longer suspends the compute. One
+	// bound to a source that moved is about to refuse, so it must not fence out the writer that moved it.
 	_, fenceFinished := observability.BeginDebug(ctx, p.logger, "placement", "mint_fence", "session_uid", sessionUID)
-	fence, err := p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
+	if canReconcile && fenceAfterRecheck {
+		if err := claimFence(); err != nil {
+			fenceFinished(err, "error_kind", "new_fence_failed")
+			return err
+		}
+	}
+	fence := reconcileFence
+	switch {
+	case canReconcile:
+		if err = checkResumeHead(log, cfg.expectedLastSeq); err != nil {
+			reconcileBlocked = true
+			fenceFinished(err, "error_kind", placementErrorKind(err))
+			return err
+		}
+	case sourceBound:
+		fence, err = p.boundResumeFence(log, fences, sessionUID, reconcileSource, cfg.expectedLastSeq)
+	default:
+		fence, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
+	}
 	if err != nil {
 		fenceFinished(err, "error_kind", "new_fence_failed")
 		return err
 	}
 	fenceFinished(nil)
 	inc.FenceToken = fence
+	if sourceBound {
+		if err := reconcileSource.requireUnchanged(log); err != nil {
+			reconcileBlocked = true
+			return err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return allocationStartError(operationCtx, err)
 	}
-	copts := append(p.controllerOpts(fence, sessionUID, cfg.observer), controller.WithHarness(cfg.harness),
+	copts := append(p.controllerOpts(fence, sessionUID, resumeObserver), controller.WithHarness(cfg.harness),
 		p.computeInstance(inc))
 	if desc.Capabilities.Resumability == api.ResumabilityRequiresMemorySnapshot {
 		copts = append(copts, controller.WithResumeJournal(cfg.journal))
@@ -1406,25 +1542,56 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if p.modelPolicy != nil {
 		copts = append(copts, controller.WithModelPolicy(*p.modelPolicy))
 	}
-	c, err := controller.New(log, p.model, copts...)
+	controllerLog := log
+	var recoveryLog *failedResumeStore
+	if sourceBound {
+		recoveryLog = &failedResumeStore{Store: log, source: &reconcileSource}
+		controllerLog = recoveryLog
+	}
+	c, err := controller.New(controllerLog, p.model, copts...)
 	if err != nil {
 		return err
 	}
-	if _, err := c.Resume(ctx, har); err != nil {
+	_, err = c.Resume(ctx, har)
+	if recoveryLog != nil && recoveryLog.contended.Load() {
+		reconcileBlocked = true
+	}
+	if err != nil {
 		var park *api.ApprovalParkedError
 		if errors.As(err, &park) && api.IsParkUnwind(err, park.Ref) {
 			// The park suspends or keeps the compute under the journal's approval gate.
+			checkpointAttempted = true
 			return p.handoffPark(operationCtx, log, sessionUID, fence, park, closeInvocation, cfg.observer, guard)
 		}
 		return controllerError(ctx, markControllerJournalVerificationFailure(c, err))
 	}
-	head, err := log.Head()
-	if err != nil {
-		return err
+	head := int64(0)
+	if sourceBound {
+		if err := reconcileSource.requireUnchanged(log); err != nil {
+			reconcileBlocked = true
+			return err
+		}
+		head = reconcileSource.head()
+		currentHead, err := log.Head()
+		if err != nil {
+			return err
+		}
+		if currentHead != head {
+			reconcileBlocked = true
+			return fmt.Errorf("%w: journal head changed after Restore", eventlog.ErrConflict)
+		}
+	} else {
+		head, err = log.Head()
+		if err != nil {
+			return err
+		}
 	}
 	// RESUME marker under the incarnation's fence (controller.Resume used the same token).
 	_, appendFinished := observability.BeginDebug(ctx, p.logger, "placement", "append_resume_event", "session_uid", sessionUID)
 	record, err := log.Append(head, fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}})
+	if err != nil && (errors.Is(err, eventlog.ErrConflict) || errors.Is(err, eventlog.ErrFenced) || errors.Is(err, eventlog.ErrDeleted)) {
+		reconcileBlocked = true
+	}
 	appendFinished(err, "error_kind", placementErrorKind(err))
 	if err == nil && cfg.observer.OnRecord != nil {
 		cfg.observer.OnRecord(record)

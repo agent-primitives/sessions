@@ -201,6 +201,14 @@ type SessionsClient interface {
 	// gate without END is refused too. Memory-tier admission checks this before Restore or fencing;
 	// the controller checks again against the connected harness and its journal read. No refusal
 	// appends ERROR/END/RESUME. Completed turns still permit compute restoration without Run.
+	// If restoration from this session's own checkpoint succeeds but a later step fails, the host
+	// may best-effort snapshot that exact compute again and append SUSPEND while returning the
+	// original error. A committed SUSPEND advances last_seq, so a checked retry must refresh
+	// expected_last_seq. Custom Runtime implementations can therefore receive Snapshot after a
+	// failed Resume; the normal compute-instance and recorded-checkpoint requirements still apply.
+	// After restoring an owned checkpoint, peer journal movement is ABORTED even when
+	// expected_last_seq is absent: RESUME is bound to the checkpoint actually restored, not a later
+	// head. This source check is not a cross-host execution lease.
 	// Unfinished legacy recovery must Describe the harness to determine its resumability tier.
 	Resume(ctx context.Context, in *ResumeRequest, opts ...grpc.CallOption) (*Session, error)
 	// Branch a session at a sequence into 1..128 children (ForkRequest.count).
@@ -531,6 +539,14 @@ type SessionsServer interface {
 	// gate without END is refused too. Memory-tier admission checks this before Restore or fencing;
 	// the controller checks again against the connected harness and its journal read. No refusal
 	// appends ERROR/END/RESUME. Completed turns still permit compute restoration without Run.
+	// If restoration from this session's own checkpoint succeeds but a later step fails, the host
+	// may best-effort snapshot that exact compute again and append SUSPEND while returning the
+	// original error. A committed SUSPEND advances last_seq, so a checked retry must refresh
+	// expected_last_seq. Custom Runtime implementations can therefore receive Snapshot after a
+	// failed Resume; the normal compute-instance and recorded-checkpoint requirements still apply.
+	// After restoring an owned checkpoint, peer journal movement is ABORTED even when
+	// expected_last_seq is absent: RESUME is bound to the checkpoint actually restored, not a later
+	// head. This source check is not a cross-host execution lease.
 	// Unfinished legacy recovery must Describe the harness to determine its resumability tier.
 	Resume(context.Context, *ResumeRequest) (*Session, error)
 	// Branch a session at a sequence into 1..128 children (ForkRequest.count).

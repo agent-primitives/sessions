@@ -26,7 +26,23 @@ type resumeChangingJournal struct {
 	records []eventlog.Record
 }
 
-func (s *resumeChangingJournal) Read(int64) ([]eventlog.Record, error) { return s.records, nil }
+func (s *resumeChangingJournal) CurrentFence() (int64, error) {
+	return fencesOf(s.Store).CurrentFence()
+}
+
+func (s *resumeChangingJournal) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	return fencesOf(s.Store).NewFenceIfCurrent(expectedLastSeq, fence)
+}
+
+func (s *resumeChangingJournal) Read(from int64) ([]eventlog.Record, error) {
+	var records []eventlog.Record
+	for _, record := range s.records {
+		if record.Seq >= from {
+			records = append(records, record)
+		}
+	}
+	return records, nil
+}
 
 func TestMemoryResumeRevalidatesAfterRestore(t *testing.T) {
 	for _, representation := range []string{"native", "int", "big.Int"} {

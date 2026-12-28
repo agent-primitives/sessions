@@ -92,6 +92,29 @@ func (l *Log) NewFence() int64 {
 	return l.fence
 }
 
+// CurrentFence returns the latest token minted (0 before the first) without minting one.
+func (l *Log) CurrentFence() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.fence
+}
+
+// NewFenceIfCurrent mints as NewFence does, but only while expectedLastSeq is the head and fence is
+// the current token. Otherwise it returns ErrConflict or ErrFenced, as Append would, and changes
+// nothing, so whoever moved them can still Append.
+func (l *Log) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if expectedLastSeq != l.headLocked() {
+		return 0, ErrConflict
+	}
+	if fence != l.fence {
+		return 0, ErrFenced
+	}
+	l.fence++
+	return l.fence, nil
+}
+
 // Append commits ev as the next record iff expectedLastSeq == head (CAS) and fence is
 // current. It assigns Seq and links the hash-chain. The caller must not rely on ev.Seq.
 func (l *Log) Append(expectedLastSeq, fence int64, ev api.Event) (Record, error) {

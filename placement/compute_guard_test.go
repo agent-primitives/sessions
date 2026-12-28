@@ -54,7 +54,8 @@ type guardLog struct {
 	// onConfirm runs after the runtime returned compute, before the ledger confirm.
 	onConfirm  func()
 	confirmErr error
-	// onFence runs inside NewFence after the fence is minted: a checkpoint or cancel in the window.
+	// onFence runs inside NewFence and NewFenceIfCurrent after the fence is minted: a checkpoint or
+	// cancel in the window.
 	onFence  func()
 	fenceErr error
 	readErr  error
@@ -73,11 +74,17 @@ func (l *guardLog) ConfirmAllocation(ctx context.Context, attempt string, in api
 	return l.Log.ConfirmAllocation(ctx, attempt, in)
 }
 
-func (l *guardLog) NewFence() (int64, error) {
+func (l *guardLog) NewFence() (int64, error) { return l.mint(l.Log.NewFence) }
+
+func (l *guardLog) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	return l.mint(func() (int64, error) { return l.Log.NewFenceIfCurrent(expectedLastSeq, fence) })
+}
+
+func (l *guardLog) mint(newFence func() (int64, error)) (int64, error) {
 	if l.fenceErr != nil {
 		return 0, l.fenceErr
 	}
-	fence, err := l.Log.NewFence()
+	fence, err := newFence()
 	if l.onFence != nil {
 		l.onFence()
 	}
@@ -296,8 +303,14 @@ func (e *guardEnv) closeParkedApproval(handoffErr error, approved bool) {
 // allocates from.
 type snapshotBackend struct{ *allocationBackend }
 
-func (snapshotBackend) Snapshot(_ context.Context, inc api.Incarnation, _ api.SnapshotKind) (api.SnapshotRef, error) {
-	return api.SnapshotRef{Local: inc.ID}, nil
+func (b snapshotBackend) Snapshot(_ context.Context, inc api.Incarnation, _ api.SnapshotKind) (api.SnapshotRef, error) {
+	b.snapshots++
+	b.lastSnapshotID = inc.ID
+	local := b.snapshotLocal
+	if local == "" {
+		local = inc.ID
+	}
+	return api.SnapshotRef{Local: local}, nil
 }
 
 func (e *guardEnv) dialErr(err error) {

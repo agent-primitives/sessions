@@ -525,11 +525,21 @@ reads the catalog that registration writes; the reference daemon does.
   MAY also implement `ReadProto(from_seq)`, returning the records of `LOG-16` with their stored
   protobuf events. The reference host's `Replay` uses it when present (§6.6); otherwise it
   converts the `Read` records, which keep the stored hashes but not field presence, so an audit
-  client cannot detect presence-only tampering.
+  client cannot detect presence-only tampering. A journal MAY also implement both `CurrentFence()`
+  and `NewFenceIfCurrent(expected_last_seq, fence)`. `CurrentFence` MUST return the session's
+  current fence, including one minted by another host sharing the store, and mints and writes
+  nothing. `NewFenceIfCurrent` MUST mint as `NewFence` does (`LOG-11`) if `expected_last_seq` is the
+  head and `fence` is the current fence. Otherwise it MUST return the conflict or fenced error
+  `Append` would (`LOG-7`, `LOG-12`) and change nothing. The comparisons and the mint are one atomic
+  step. Both return an error wrapping `eventlog.ErrDeleted` for a deleted session. The reference
+  host uses them in a `Resume` from the session's own checkpoint (`OPS-19`): to snapshot the compute
+  again after a failure, and to mint the turn's fence only if the journal has not moved. Without
+  them it never takes that snapshot or mints a fence for it, the compute follows `RT-7`, and a write
+  between the source check and the mint can still be fenced out by a `Resume` that is then refused.
 - No conformance test runs a second store. `session/store_test.go` drives the reference host
-  through a wrapper that exposes only these interfaces, with and without the optional allocation
-  and `ReadProto` methods, and commits a deletion between each operation's lookup and its guarded
-  work (§16.2).
+  through a wrapper that exposes only these interfaces, with and without the optional allocation,
+  `ReadProto` and conditional fence methods, and commits a deletion between each operation's lookup
+  and its guarded work (§16.2).
 
 ## 7. Provenance chain and canonical encoding
 
@@ -1527,25 +1537,63 @@ records only.
 - `OPS-19`: `Resume` MUST, in order: admit the harness (§13.2), restore from this session's own
   latest `SUSPEND` snapshot reference (one inherited from a parent is skipped; with none, it uses
   `{local: uid}`), open the harness client, mint a fence, run recovery (§8.6), and append
-  `LIFECYCLE_RESUME` at the current head. A cursor-checked `Resume` (`OPS-29`) also mints an
-  early fence after admission and before restore.
+  `LIFECYCLE_RESUME`. A path eligible for the reconciliation below instead tries to mint the turn's
+  fence right after restore, before it opens the harness client; for a backend that reports a live
+  harness (`RT-4g`) it does so after the `RT-3` check. That mint is conditional
+  (`NewFenceIfCurrent`, `STORE-7`): it succeeds only if neither the session's fence nor its head has
+  moved since just before restore, because a peer that moved either can hold the compute and must be
+  able to finish if this call goes no further. When it does not succeed, the call gives up the
+  reconciliation and mints the turn's fence once its harness client is open, as other paths do. A
+  cursor-checked `Resume` (`OPS-29`) also mints an early fence after admission and before restore.
+  When Resume restored this session's own checkpoint, the append is bound to the verified source
+  plus records that recovery itself committed: peer movement after Restore is `ABORTED` even without
+  `expected_last_seq`, and the caller must retry from a fresh read. Such a call checks that source
+  before it mints the turn's fence, and mints only against the source's head where the journal
+  implements `NewFenceIfCurrent`, so that a call about to be refused does not fence out the writer
+  that moved the journal. A peer that has only fenced is superseded. Other successful Resume paths
+  append at the current head.
+  If a non-override path restores this session's current owned checkpoint, and `Restore` reports a
+  nonempty `Incarnation.ComputeInstance` or the backend is a non-memory-capable
+  `api.CleanupRuntime`, a later failure makes the reference host close the harness connection and
+  best-effort snapshot the exact restored compute again on a bounded context, detached from caller
+  cancellation. It does so only while the journal still verifies to the head and fences that
+  recovery left, still records that checkpoint as the session's latest, and remains safe for a
+  memory checkpoint (`OPS-3`). Immediately before the snapshot it also confirms, without minting,
+  that the turn's fence is still the session's current one (`CurrentFence`, `STORE-7`), because a
+  newer `Resume` can hold the compute before it appends any record. When the fence is superseded or
+  the journal has no such methods, it does not snapshot. Fences do not make this exclusive. A peer
+  that restored the compute but has not fenced yet, or that fences between that check and the
+  snapshot, can still have its compute captured, and a peer whose fence was already outstanding
+  before this call's restore is superseded, as by any later `Resume`. Such a peer's own append then
+  fails with `ABORTED`, unless it fenced after that check. The host publishes only if the journal
+  did not change during the capture (compared as stored protobuf records where the store exposes
+  them), and the append still refuses a superseded fence (`LOG-12`).
+  A committed reconciliation appends a fresh `LIFECYCLE_SUSPEND`, is reported to a streaming
+  observer, and advances the cursor, but does not replace or wrap the original `Resume` error. It
+  appends nothing when the runtime returns the reference at which `compute_state` (`SES-8`) is still
+  `COLD`. A caller retrying with `expected_last_seq` MUST read the new head. Ineligible paths,
+  including stateless Substrate and overrides, retain the `RT-7` compute guard.
 - `OPS-20`: `ResumeRequest.boot` is deprecated and ignored.
 - `OPS-29`: `ResumeRequest.expected_last_seq` has explicit presence. When unset, `Resume` performs
-  no cursor check. When set (0 asserts an empty journal), the host MUST compare it with the journal
-  head and fail with `ABORTED` on a mismatch; the reference host's message names both values. The
-  comparison runs at each of these points that the call reaches:
+  no caller-supplied cursor check; the source-binding check in `OPS-19` still applies after
+  restoring an owned checkpoint. When set (0 asserts an empty journal), the host MUST compare it
+  with the journal head and fail with `ABORTED` on a mismatch; the reference host's message names
+  both values. The comparison runs at each of these points that the call reaches:
   - under the session guard, before approval inspection, harness resolution, and invocation
     validation, so a moved head is reported ahead of `EXE-24`, `EXE-26`, and routing errors;
   - after the fence minted for an approval repair (`APR-13`), before the missing
     `APPROVAL_REQUEST` is appended; an undecided approval whose request is committed needs no
     fence and gets only the first check;
   - after an early fence minted after admission and before restore;
-  - after the turn's regular fence, minted once the harness client is open, before the harness
-    runs.
+  - after the turn's regular fence, once the harness client is open and before the harness runs.
+    Where `OPS-19` tries to mint that fence right after restore, the head is also compared there,
+    before the client is opened. A call bound to its source (`OPS-19`) also compares the head before
+    it mints that fence, and a mismatch there mints none.
 - A refusal at the first check mints no fence and performs no runtime IO. A refusal after a fence
   leaves that fence minted, so older writers are superseded (`LOG-12`) even though `Resume` refused.
-  A refusal at the last check may already have restored compute, but the harness does not run and
-  nothing is appended.
+  A refusal after restore leaves the restored compute to `RT-7`: the harness does not run, and
+  because a moved head is evidence of another writer, the reconciliation in `OPS-19` is skipped and
+  no `LIFECYCLE_SUSPEND` is appended.
 - `expected_last_seq` is not an execution lease and does not make tool execution exactly-once: it
   cannot cancel effects already in flight, and a later writer can still supersede the `Resume`.
 - Approval cases are in §10.4.
@@ -2170,8 +2218,17 @@ The reference host takes it as `placement.Backend` in
   not call `Stop` when a later step of `Exec` or `Resume` fails after `Create` or `Restore`
   succeeded (the allocation confirm, the dial, the `RT-3` check, the fence, the run, an approval
   park's handoff before its `LIFECYCLE_SUSPEND` commits, or the `LIFECYCLE_RESUME` append).
-  Instead it reads the journal and verifies its hash chain (`CHAIN-12`) to decide who owns the
-  compute:
+  An eligible failed `Resume` under `OPS-19` first tries bounded reconciliation. Stateless
+  Substrate, which reports no `ComputeInstance` and implements `api.ResourceCleanupRuntime` rather
+  than `api.CleanupRuntime`, and all override recovery paths proceed directly to the compute guard.
+  A reconciliation attempt disarms the handling below only after the compensating
+  `LIFECYCLE_SUSPEND` commits or `OPS-19` needs none, or after `Snapshot` returned success and
+  therefore made the compute cold but publication failed. For a memory-tier harness the latter is an
+  unrecorded checkpoint quarantined by `RT-4b`; a stateless backend may later attach and reconstruct
+  from the journal.
+  The host logs fixed operational metadata and returns the original `Resume` error. If
+  reconciliation is skipped or fails before capture, the host reads the journal and verifies its
+  hash chain (`CHAIN-12`) to decide who owns the compute:
   - The journal owns it: the journal as the host reads it after the failure leaves the compute
     `LIVE`, what left it `LIVE` ran on the harness the call runs on, and the runtime returned no
     replacement. `LIVE` here is the host's own fold of the records: it follows `SES-8`, except that

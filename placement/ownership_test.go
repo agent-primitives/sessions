@@ -57,7 +57,12 @@ type allocationBackend struct {
 	live    bool
 	// computeInstance is the Incarnation.ComputeInstance every allocation returns.
 	computeInstance string
+	snapshots       int
+	lastSnapshotID  string
+	snapshotLocal   string
 }
+
+var errAllocationSnapshotUnsupported = errors.New("test backend snapshot unsupported")
 
 func (b *allocationBackend) Describe(ctx context.Context) (api.Descriptor, error) {
 	b.describes++
@@ -80,6 +85,11 @@ func (b *allocationBackend) Create(_ context.Context, spec *api.SessionSpec) (ap
 }
 func (b *allocationBackend) Restore(_ context.Context, ref api.SnapshotRef) (api.Incarnation, error) {
 	return b.allocate(ref.Local, "restore")
+}
+func (b *allocationBackend) Snapshot(_ context.Context, inc api.Incarnation, _ api.SnapshotKind) (api.SnapshotRef, error) {
+	b.snapshots++
+	b.lastSnapshotID = inc.ID
+	return api.SnapshotRef{}, errAllocationSnapshotUnsupported
 }
 func (b *allocationBackend) Fork(_ context.Context, _ api.SnapshotRef, opts api.ForkOpts) (api.Incarnation, error) {
 	b.forks++

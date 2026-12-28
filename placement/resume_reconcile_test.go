@@ -208,6 +208,33 @@ func TestFailedResumeEvidenceDetectsEnvelopeMutation(t *testing.T) {
 	}
 }
 
+func TestFailedResumeSourceClassifiesSameSequenceHashChange(t *testing.T) {
+	base := eventlog.New()
+	seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+	records := base.Read(1)
+	source, bound := failedResumeReconcileSource(records, "s", api.RuntimeCapabilities{})
+	if !bound {
+		t.Fatal("cold source was not bound")
+	}
+	changed := append([]eventlog.Record(nil), records...)
+	changed[len(changed)-1].Hash = "changed"
+	journal := &reconcileChangingStore{Store: eventlog.AsStore(base), records: changed}
+	if err := source.capture(journal); !IsJournalVerificationFailure(err) {
+		t.Fatalf("capture = %v, want trusted journal-verification failure", err)
+	}
+	if err := source.requireUnchanged(journal); !IsJournalVerificationFailure(err) {
+		t.Fatalf("requireUnchanged = %v, want trusted journal-verification failure", err)
+	}
+
+	fence := base.NewFence()
+	if _, err := base.Append(base.Head(), fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.requireUnchanged(eventlog.AsStore(base)); !errors.Is(err, eventlog.ErrConflict) || IsJournalVerificationFailure(err) {
+		t.Fatalf("advanced source = %v, want ordinary conflict", err)
+	}
+}
+
 func (s *reconcileChangingStore) Read(from int64) ([]eventlog.Record, error) {
 	var records []eventlog.Record
 	for _, record := range s.records {

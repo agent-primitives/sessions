@@ -109,7 +109,10 @@ func (s failedResumeSource) requireUnchanged(log eventlog.Store) error {
 	if err != nil {
 		return err
 	}
-	if len(records) != 1 || records[0].Seq != head || records[0].Hash != s.expectedHead.hash {
+	if len(records) == 1 && records[0].Seq == head && records[0].Hash != s.expectedHead.hash {
+		return recoveryEvidenceChanged()
+	}
+	if len(records) != 1 || records[0].Seq != head {
 		return fmt.Errorf("%w: journal source changed after Restore", eventlog.ErrConflict)
 	}
 	return nil
@@ -140,6 +143,9 @@ func (s *failedResumeSource) capture(log eventlog.Store) error {
 		for i, record := range records {
 			evidence.records[i] = proto.Clone(eventlog.RecordToProto(record)).(*v1.LogRecord)
 		}
+	}
+	if len(records) > 0 && records[len(records)-1].Seq == s.expectedHead.seq && records[len(records)-1].Hash != s.expectedHead.hash {
+		return recoveryEvidenceChanged()
 	}
 	if !sourceHeadsMatch(records, s.sourceHead, s.expectedHead) {
 		return fmt.Errorf("%w: journal source changed before Restore", eventlog.ErrConflict)

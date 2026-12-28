@@ -533,6 +533,28 @@ func (l *Log) newFence(db fenceQuerier) (int64, error) {
 	return fence, err
 }
 
+// CheckFence reports, without minting or writing, whether Append would refuse fence: ErrDeleted for
+// a deleted session, ErrFenced once a newer token than fence has been minted, nil otherwise. The
+// answer can be stale when it returns, so Append still decides.
+func (l *Log) CheckFence(fence int64) error {
+	var current int64
+	var state string
+	err := l.store.db.QueryRow(
+		`SELECT fence, deletion_state FROM sessions WHERE session = ?`, l.session,
+	).Scan(&current, &state)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil // Append treats a session with no row as fence 0
+	case err != nil:
+		return fmt.Errorf("sqlitelog: check fence session %q: %w", l.session, err)
+	case api.DeletionState(state) != api.DeletionActive:
+		return fmt.Errorf("sqlitelog: session %q: %w", l.session, eventlog.ErrDeleted)
+	case fence < current:
+		return eventlog.ErrFenced
+	}
+	return nil
+}
+
 // Append commits ev as the next record iff expectedLastSeq == head (single-writer CAS) and fence
 // is current, inside one transaction. It assigns seq, computes content_hash once via canon, and
 // stores it alongside the wire-encoded event.

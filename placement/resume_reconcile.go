@@ -43,6 +43,12 @@ type protoRecordReader interface {
 	ReadProto(int64) ([]*v1.LogRecord, error)
 }
 
+// fenceChecker is the optional Store method that reports whether a fence is still current, without
+// minting one: a mint would supersede the very peer the check looks for.
+type fenceChecker interface {
+	CheckFence(fence int64) error
+}
+
 func failedResumeReconcileSource(records []eventlog.Record, sessionUID string,
 	capabilities api.RuntimeCapabilities,
 ) (failedResumeSource, bool) {
@@ -348,7 +354,8 @@ func (p *Placer) reconcileFailedResume(ctx context.Context, log eventlog.Store, 
 		finish(err, "error_kind", placementErrorKind(err), "reconciled", false)
 		return
 	}
-	if fence == 0 {
+	fences, ok := log.(fenceChecker)
+	if fence == 0 || !ok {
 		finish(nil, "reconciled", false, "reason", "fence_unavailable")
 		return
 	}
@@ -361,7 +368,10 @@ func (p *Placer) reconcileFailedResume(ctx context.Context, log eventlog.Store, 
 		captured:               &captured,
 		expectedSnapshotLocal:  sessionUID,
 		skipRecordedCheckpoint: true,
-		beforePublish:          func() error { return requireSameJournal(log, wire) },
+		// A newer Resume may hold this compute and have written nothing yet, so an unchanged head does
+		// not show that the compute is still this operation's to suspend.
+		beforeCapture: func() error { return fences.CheckFence(fence) },
+		beforePublish: func() error { return requireSameJournal(log, wire) },
 	})
 	finish(err, "error_kind", placementErrorKind(err), "captured", captured, "reconciled", err == nil)
 	if err == nil || captured {

@@ -53,6 +53,7 @@ func (a storeAdapter) Append(expectedLastSeq, fence int64, ev api.Event) (Record
 }
 func (a storeAdapter) Head() (int64, error)                 { return a.l.Head(), nil }
 func (a storeAdapter) NewFence() (int64, error)             { return a.l.NewFence(), nil }
+func (a storeAdapter) CheckFence(fence int64) error         { return a.l.CheckFence(fence) }
 func (a storeAdapter) Read(fromSeq int64) ([]Record, error) { return a.l.Read(fromSeq), nil }
 func (a storeAdapter) Verify() error                        { return a.l.Verify() }
 

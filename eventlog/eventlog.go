@@ -92,6 +92,17 @@ func (l *Log) NewFence() int64 {
 	return l.fence
 }
 
+// CheckFence returns ErrFenced if a newer token than fence has been minted, as Append would, and
+// nil otherwise. It mints nothing.
+func (l *Log) CheckFence(fence int64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if fence < l.fence {
+		return ErrFenced
+	}
+	return nil
+}
+
 // Append commits ev as the next record iff expectedLastSeq == head (CAS) and fence is
 // current. It assigns Seq and links the hash-chain. The caller must not rely on ev.Seq.
 func (l *Log) Append(expectedLastSeq, fence int64, ev api.Event) (Record, error) {

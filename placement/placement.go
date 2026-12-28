@@ -1036,7 +1036,9 @@ type suspendJournal struct {
 	// journal is still COLD at the ref Snapshot returned, so retries on a runtime that repeats its ref
 	// do not grow the journal. An ordinary Suspend always records SUSPEND.
 	skipRecordedCheckpoint bool
-	beforePublish          func() error
+	// beforeCapture and beforePublish, when set, refuse the Snapshot call and the SUSPEND append.
+	beforeCapture func() error
+	beforePublish func() error
 }
 
 func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID string, cursor *suspendCursor, journal *suspendJournal) (ref api.SnapshotRef, err error) {
@@ -1118,6 +1120,11 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 		incarnationID = journal.incarnationID
 	}
 	inc := api.Incarnation{ID: incarnationID, ComputeInstance: instance, RecordedCheckpoint: recordedCheckpoint(recs, sessionUID)}
+	if journal != nil && journal.beforeCapture != nil {
+		if err := journal.beforeCapture(); err != nil {
+			return api.SnapshotRef{}, err
+		}
+	}
 	ref, err = p.backend.Snapshot(ctx, inc, api.SnapshotExternal)
 	if err != nil {
 		// Public Suspend classifies cancellation at the runtime boundary so a later journal failure

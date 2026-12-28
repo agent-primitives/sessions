@@ -7,6 +7,8 @@ category: Compatibility
   checkpoint at which the journal is still `COLD`. A custom Runtime can receive this post-`Restore`
   `Snapshot` only on a non-override path when it reports `ComputeInstance`, or when it is a
   non-memory-capable `api.CleanupRuntime`. Stateless Substrate and override recovery remain on the
-  compute-guard path. Resume from an owned checkpoint also returns `ABORTED` on peer journal
-  movement after Restore even when `expected_last_seq` was omitted, instead of claiming the later
-  head without restoring it.
+  compute-guard path. A custom journal must implement the new optional `CheckFence(fence)` for this
+  `Snapshot` to run, and a wrapper around `*sqlitelog.Log` must forward it; without it a failed
+  `Resume` keeps the compute-guard behavior. Resume from an owned checkpoint also returns `ABORTED`
+  on peer journal movement after Restore even when `expected_last_seq` was omitted, instead of
+  claiming the later head without restoring it.

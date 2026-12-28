@@ -58,6 +58,15 @@ func TestFencing(t *testing.T) {
 	if _, err := l.Append(1, f2, out("b")); err != nil {
 		t.Fatalf("append with current fence f2: %v", err)
 	}
+	if err := l.CheckFence(f1); err != ErrFenced {
+		t.Fatalf("CheckFence(superseded) = %v, want ErrFenced", err)
+	}
+	if err := l.CheckFence(f2); err != nil {
+		t.Fatalf("CheckFence(current) = %v", err)
+	}
+	if next := l.NewFence(); next != f2+1 {
+		t.Fatalf("fence after checks = %d, want %d: CheckFence must not mint", next, f2+1)
+	}
 }
 
 // §7: the hash-chain links every record and is tamper-evident.

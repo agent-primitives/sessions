@@ -26,6 +26,10 @@ type resumeChangingJournal struct {
 	records []eventlog.Record
 }
 
+func (s *resumeChangingJournal) CheckFence(fence int64) error {
+	return forwardCheckFence(s.Store, fence)
+}
+
 func (s *resumeChangingJournal) Read(from int64) ([]eventlog.Record, error) {
 	var records []eventlog.Record
 	for _, record := range s.records {

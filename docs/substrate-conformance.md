@@ -1219,24 +1219,30 @@ An `Exec` after `Placer.Suspend` does not require an explicit `Placer.Resume`: `
 SUSPENDED actor, which restores its own snapshot, then the controller records the new execution. This path preserves
 the actor's captured state but does not append a RESUME lifecycle marker.
 
-`Placer.Resume` restores compute before dialing the harness, minting a fence, recovering any interrupted
-turn, and appending RESUME. If a step after `Restore` fails, the actor may already be RUNNING while the
+`Placer.Resume` restores compute before dialing the harness, recovering any interrupted turn, and
+appending RESUME. If a step after `Restore` fails, the actor may already be RUNNING while the
 journal's last lifecycle marker is still SUSPEND. Reconciliation applies only to a non-override
 Resume from this session's current owned checkpoint when `Restore` reports a physical
-`ComputeInstance`, or the backend is a non-memory-capable `api.CleanupRuntime`. The host then closes
-the harness and best-effort suspends the exact restored actor again on a detached, bounded context.
-It publishes a fresh SUSPEND only while the verified journal is unchanged and memory checkpoint
-admission remains safe, and returns the original Resume error either way. Stateless Substrate
-reports no `ComputeInstance` and implements `api.ResourceCleanupRuntime`, not `api.CleanupRuntime`;
-it and override recovery skip reconciliation and use the compute guard's release/report behavior.
-The new SUSPEND advances the cursor, so a checked retry must read the new head. A peer write, an
-unsafe incomplete memory turn, a replacement actor, a close failure, or a failed checkpoint leaves
-the existing compute-guard release/report behavior in place. If capture succeeds but publication
-fails, the actor is cold on an unrecorded checkpoint. Memory-tier operations fail closed rather than
-adopting it; a stateless `Exec` can attach and reconstruct from the journal. This reconciliation
-does not roll back effects from a failed interrupted turn. It is not a cross-host lease: a peer can
-still race the non-atomic runtime capture and journal append, in which case fencing and CAS refuse
-the stale publication but cannot undo the physical capture.
+`ComputeInstance`, or the backend is a non-memory-capable `api.CleanupRuntime`. On such a path the
+turn's fence is minted right after `Restore`, before the dial. When a later step fails, the host
+closes the harness and best-effort suspends the exact restored actor again on a detached, bounded
+context. Immediately before that suspend it confirms that its fence is still the current one: a
+newer Resume on another host may already be using the actor without having written a record. If the
+fence was superseded, or the journal cannot tell, the actor is left alone. The host publishes a
+fresh SUSPEND only while the verified journal is unchanged and memory checkpoint admission remains
+safe, and returns the original Resume error either way.
+
+Stateless Substrate reports no `ComputeInstance` and implements `api.ResourceCleanupRuntime`, not
+`api.CleanupRuntime`; it and override recovery skip reconciliation and use the compute guard's
+release/report behavior. The new SUSPEND advances the cursor, so a checked retry must read the new
+head. A peer write, a newer fence, an unsafe incomplete memory turn, a replacement actor, a close
+failure, or a failed checkpoint leaves the existing compute-guard release/report behavior in place.
+If capture succeeds but publication fails, the actor is cold on an unrecorded checkpoint.
+Memory-tier operations fail closed rather than adopting it; a stateless `Exec` can attach and
+reconstruct from the journal. This reconciliation does not roll back effects from a failed
+interrupted turn. It is not a cross-host lease: a peer that fences between the check and the capture
+can still have its actor suspended. Fencing and CAS then refuse the stale publication but cannot
+undo the physical capture.
 
 ## The transport: harnesswire through atenet-router
 

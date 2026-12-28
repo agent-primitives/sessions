@@ -416,8 +416,8 @@ func TestUntrackedResumeRetainsFenceBeforeDialFailure(t *testing.T) {
 		return nil, nil, cause
 	}))
 	err := p.Resume(t.Context(), log, "s")
-	if !errors.Is(err, cause) || backend.snapshots != 1 {
-		t.Fatalf("Resume = %v snapshots=%d, want one capture rejected by the retained fence", err, backend.snapshots)
+	if !errors.Is(err, cause) || backend.snapshots != 0 {
+		t.Fatalf("Resume = %v snapshots=%d, want no capture once a peer has fenced", err, backend.snapshots)
 	}
 	head := base.Head()
 	if head != 1 {
@@ -425,6 +425,22 @@ func TestUntrackedResumeRetainsFenceBeforeDialFailure(t *testing.T) {
 	}
 	if _, err := base.Append(head, peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
 		t.Fatalf("peer append lost its retained fence: %v", err)
+	}
+}
+
+// A Store without CheckFence cannot show that no peer has fenced, so nothing is captured.
+func TestFailedResumeUnverifiableFenceDoesNotReconcile(t *testing.T) {
+	base := eventlog.New()
+	log := struct{ eventlog.Store }{eventlog.AsStore(base)}
+	seedGuardJournal(t, log, "cold", "echo", "")
+	before := base.Head()
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+	cause := errors.New("injected dial failure")
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return nil, nil, cause
+	}))
+	if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, cause) || backend.snapshots != 0 || base.Head() != before {
+		t.Fatalf("Resume = %v snapshots=%d head=%d, want the failure alone at head %d", err, backend.snapshots, base.Head(), before)
 	}
 }
 

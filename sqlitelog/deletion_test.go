@@ -338,6 +338,50 @@ func TestCheckWritableUnknownActiveAndReadFailure(t *testing.T) {
 	}
 }
 
+// CheckFence answers for a fence another handle superseded or a deletion revoked, and changes nothing.
+func TestCheckFenceSeesOtherHandlesWithoutMinting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fence.db")
+	s, peer := deletionStore(t, path), deletionStore(t, path)
+	log := s.Session("s")
+	if err := log.CheckFence(0); err != nil {
+		t.Fatalf("unknown session = %v, want Append's answer (current fence 0)", err)
+	}
+	if _, err := s.SessionInfo("s"); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("CheckFence created metadata: %v", err)
+	}
+	old, err := log.NewFence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := log.CheckFence(old); err != nil {
+		t.Fatalf("current fence = %v", err)
+	}
+	current, err := peer.Session("s").NewFence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := captureDeletion(t, s, "s")
+	if err := log.CheckFence(old); !errors.Is(err, eventlog.ErrFenced) {
+		t.Fatalf("fence superseded by another handle = %v, want ErrFenced", err)
+	}
+	if err := log.CheckFence(current); err != nil {
+		t.Fatalf("peer's current fence = %v", err)
+	}
+	assertDeletionUnchanged(t, s, "s", before)
+	if _, err := peer.DeleteSession(t.Context(), "s"); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.CheckFence(current); !errors.Is(err, eventlog.ErrDeleted) {
+		t.Fatalf("deleted session = %v, want ErrDeleted", err)
+	}
+	if _, err := s.db.Exec(`DROP TABLE sessions`); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.CheckFence(current); err == nil || errors.Is(err, eventlog.ErrFenced) || errors.Is(err, eventlog.ErrDeleted) {
+		t.Fatalf("failed read = %v, want its own error", err)
+	}
+}
+
 func TestDeleteSessionRollsBackEveryPhase(t *testing.T) {
 	for _, tc := range []struct{ name, setup, phase string }{
 		{"event", `CREATE TRIGGER fail_delete BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'delete event fault'); END;`, "append"},

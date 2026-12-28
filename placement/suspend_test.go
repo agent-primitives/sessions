@@ -1229,6 +1229,13 @@ type suspendFailStore struct {
 	err       error
 }
 
+func (s suspendFailStore) CheckFence(fence int64) error { return forwardCheckFence(s.Store, fence) }
+
+// forwardCheckFence is what a Store wrapper does to keep failed-Resume reconciliation available.
+func forwardCheckFence(log eventlog.Store, fence int64) error {
+	return log.(interface{ CheckFence(int64) error }).CheckFence(fence)
+}
+
 func (s suspendFailStore) NewFence() (int64, error) {
 	if s.operation == "fence" {
 		return 0, s.err

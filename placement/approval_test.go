@@ -124,6 +124,8 @@ type approvalFaultLog struct {
 	beforeSuspend func()
 }
 
+func (l *approvalFaultLog) CheckFence(fence int64) error { return forwardCheckFence(l.Store, fence) }
+
 func (l *approvalFaultLog) NewFence() (int64, error) { l.fences++; return l.Store.NewFence() }
 func (l *approvalFaultLog) Append(head, fence int64, ev api.Event) (eventlog.Record, error) {
 	if l.beforeSuspend != nil && ev.Kind == api.EventLifecycle && ev.Lifecycle.Kind == api.LifecycleSuspend {

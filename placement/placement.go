@@ -1036,9 +1036,10 @@ type suspendJournal struct {
 	// journal is still COLD at the ref Snapshot returned, so retries on a runtime that repeats its ref
 	// do not grow the journal. An ordinary Suspend always records SUSPEND.
 	skipRecordedCheckpoint bool
-	// beforeCapture and beforePublish, when set, refuse the Snapshot call and the SUSPEND append.
+	// beforeCapture and afterCapture, when set, run around the Snapshot call. An error from
+	// afterCapture refuses the result whether or not a SUSPEND would be appended.
 	beforeCapture func() error
-	beforePublish func() error
+	afterCapture  func() error
 }
 
 func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID string, cursor *suspendCursor, journal *suspendJournal) (ref api.SnapshotRef, err error) {
@@ -1140,6 +1141,11 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	if journal != nil && journal.expectedSnapshotLocal != "" && ref.Local != journal.expectedSnapshotLocal {
 		return api.SnapshotRef{}, fmt.Errorf("%w: runtime returned snapshot for %q, want session %q", api.ErrInvalidCheckpoint, ref.Local, journal.expectedSnapshotLocal)
 	}
+	if journal != nil && journal.afterCapture != nil {
+		if err := journal.afterCapture(); err != nil {
+			return api.SnapshotRef{}, err
+		}
+	}
 	if journal != nil && journal.skipRecordedCheckpoint {
 		if current, cold := currentOwnedSuspend(recs, sessionUID); cold && current == ref {
 			return ref, nil
@@ -1159,11 +1165,6 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 		}
 		if currentHead != head {
 			return api.SnapshotRef{}, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend captured compute", eventlog.ErrConflict, head, currentHead)
-		}
-	}
-	if journal != nil && journal.beforePublish != nil {
-		if err := journal.beforePublish(); err != nil {
-			return api.SnapshotRef{}, err
 		}
 	}
 	_, appendFinished := observability.BeginDebug(ctx, p.logger, "placement", "append_suspend_event", "session_uid", sessionUID)

@@ -140,7 +140,7 @@ func (s failedResumeSource) bind(records []eventlog.Record) error {
 
 // readUnchanged reads the journal after a failed Resume and refuses one that is not the source plus
 // the records recovery committed: it must verify from genesis to the expected head hash and carry the
-// same fences. wire is the evidence requireSameJournal compares again before publication.
+// same fences. wire is the evidence requireSameJournal compares again after the capture.
 func (s failedResumeSource) readUnchanged(log eventlog.Store) (records []eventlog.Record, wire []byte, err error) {
 	records, wire, err = readVerifiedJournal(log)
 	if err != nil {
@@ -371,7 +371,13 @@ func (p *Placer) reconcileFailedResume(ctx context.Context, log eventlog.Store, 
 		// A newer Resume may hold this compute and have written nothing yet, so an unchanged head does
 		// not show that the compute is still this operation's to suspend.
 		beforeCapture: func() error { return fences.CheckFence(fence) },
-		beforePublish: func() error { return requireSameJournal(log, wire) },
+		afterCapture: func() error {
+			if err := requireSameJournal(log, wire); err != nil {
+				return err
+			}
+			// Append refuses a superseded fence itself, but a repeated ref appends nothing.
+			return fences.CheckFence(fence)
+		},
 	})
 	finish(err, "error_kind", placementErrorKind(err), "captured", captured, "reconciled", err == nil)
 	if err == nil || captured {

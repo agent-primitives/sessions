@@ -494,7 +494,7 @@ func (p *Placer) Exec(ctx context.Context, log eventlog.Store, sessionUID string
 			guard.arm(in)
 		}
 		return in, err
-	})
+	}, nil)
 	if err != nil {
 		createFinished(err, "error_kind", "runtime_create_failed")
 		return inc, err
@@ -1027,13 +1027,16 @@ type suspendCursor struct {
 type suspendJournal struct {
 	// records were verified before Registry.Suspend used approval evidence to choose a Placer.
 	records               []eventlog.Record
-	observer              controller.Observer
 	incarnationID         string
 	computeInstance       string
 	requireCheckpointSafe bool
 	captured              *bool
 	expectedSnapshotLocal string
-	beforePublish         func() error
+	// skipRecordedCheckpoint is set only by failed-Resume reconciliation. It appends nothing when the
+	// journal is still COLD at the ref Snapshot returned, so retries on a runtime that repeats its ref
+	// do not grow the journal. An ordinary Suspend always records SUSPEND.
+	skipRecordedCheckpoint bool
+	beforePublish          func() error
 }
 
 func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID string, cursor *suspendCursor, journal *suspendJournal) (ref api.SnapshotRef, err error) {
@@ -1130,8 +1133,10 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	if journal != nil && journal.expectedSnapshotLocal != "" && ref.Local != journal.expectedSnapshotLocal {
 		return api.SnapshotRef{}, fmt.Errorf("%w: runtime returned snapshot for %q, want session %q", api.ErrInvalidCheckpoint, ref.Local, journal.expectedSnapshotLocal)
 	}
-	if journal != nil && ref == inc.RecordedCheckpoint {
-		return ref, nil
+	if journal != nil && journal.skipRecordedCheckpoint {
+		if current, cold := currentOwnedSuspend(recs, sessionUID); cold && current == ref {
+			return ref, nil
+		}
 	}
 	if cursor == nil && (memoryCheckpoint || journal != nil) {
 		// Fence only after capture. A peer that observes the actor transitioning can return busy
@@ -1161,13 +1166,8 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	} else {
 		var record eventlog.Record
 		record, err = log.Append(head, fence, api.Event{Kind: api.EventLifecycle, Lifecycle: &lc})
-		if err == nil {
-			switch {
-			case cursor != nil && cursor.observer.OnRecord != nil:
-				cursor.observer.OnRecord(record)
-			case journal != nil && journal.observer.OnRecord != nil:
-				journal.observer.OnRecord(record)
-			}
+		if err == nil && cursor != nil && cursor.observer.OnRecord != nil {
+			cursor.observer.OnRecord(record)
 		}
 	}
 	appendFinished(err, "error_kind", placementErrorKind(err))
@@ -1357,12 +1357,6 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	if _, shared := p.backend.(api.CleanupRuntime); !shared {
 		reconcileSource.requirePhysicalID = true
 	}
-	if canReconcile {
-		if err := reconcileSource.capture(log, recs); err != nil {
-			sourceFinished(err, "error_kind", placementErrorKind(err))
-			return err
-		}
-	}
 	sourceFinished(nil, "memory_snapshot", ref.Memory)
 	guard := &computeGuard{p: p, log: log, sessionUID: sessionUID, override: cfg.override}
 	if len(recs) > 0 {
@@ -1477,7 +1471,8 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		return err
 	}
 	// Retain the post-Restore fence for reconciliation-eligible recovery: minting another here would
-	// silently supersede a peer that took over while this operation connected to the harness.
+	// silently supersede a peer that took over while this operation connected to the harness. A
+	// LiveDescriber backend has none yet, because its recheck above precedes the fence.
 	_, fenceFinished := observability.BeginDebug(ctx, p.logger, "placement", "mint_fence", "session_uid", sessionUID)
 	fence := reconcileFence
 	if !canReconcile || reconcileFence == 0 {

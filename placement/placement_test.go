@@ -1797,6 +1797,56 @@ func TestAdmissionKeepsTheCallersDeadline(t *testing.T) {
 	}
 }
 
+// runtime/local and runtime/remote return the same ref from every Snapshot, so a Suspend after a
+// Resume must record SUSPEND although its ref equals the checkpoint the journal already holds.
+func TestRegistrySuspendAfterResumeRecordsSuspend(t *testing.T) {
+	for name, newBackend := range map[string]func(*testing.T) placement.Backend{
+		"local": func(t *testing.T) placement.Backend {
+			b := local.New(echoagent.Harness{})
+			t.Cleanup(func() { _ = b.Close() })
+			return b
+		},
+		"remote": func(t *testing.T) placement.Backend {
+			b := remote.New(startHarnessServer(t, echoagent.Harness{}).addr)
+			t.Cleanup(func() { _ = b.Close() })
+			return b
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := newSuspendStore(t).Session("s")
+			p := placement.New(newBackend(t), echoagent.Model)
+			r, err := placement.NewRegistry("echo", map[string]*placement.Placer{"echo": p})
+			if err != nil {
+				t.Fatal(err)
+			}
+			execSuspendTurn(t, p, log, "s", "hi")
+			first, err := r.Suspend(t.Context(), log, "s", "echo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Resume(t.Context(), log, "s", "echo"); err != nil {
+				t.Fatal(err)
+			}
+			second, err := r.Suspend(t.Context(), log, "s", "echo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if second != first {
+				t.Fatalf("refs = %+v then %+v, want this runtime to repeat its ref", first, second)
+			}
+			var kinds []api.LifecycleKind
+			for _, record := range suspendRecords(t, log) {
+				if record.Event.Kind == api.EventLifecycle {
+					kinds = append(kinds, record.Event.Lifecycle.Kind)
+				}
+			}
+			if want := []api.LifecycleKind{api.LifecycleSuspend, api.LifecycleResume, api.LifecycleSuspend}; !slices.Equal(kinds, want) {
+				t.Fatalf("lifecycle records = %v, want %v", kinds, want)
+			}
+		})
+	}
+}
+
 // liveLocal is the local backend presented as one whose Describe asks a live harness, so the Placer
 // re-checks the harness it dials for the turn (placement.LiveDescriber), as it does for
 // runtime/remote.

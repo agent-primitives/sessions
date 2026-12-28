@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -28,7 +29,9 @@ type failedResumeSource struct {
 	requireCheckpointSafe bool
 	currentCold           bool
 	requirePhysicalID     bool
-	evidence              failedResumeEvidence
+	// fences are those of the source records and of the records this recovery committed. The chain up
+	// to expectedHead covers every other field of a record that this host reads.
+	fences []int64
 }
 
 type resumeSourceHead struct {
@@ -38,13 +41,6 @@ type resumeSourceHead struct {
 
 type protoRecordReader interface {
 	ReadProto(int64) ([]*v1.LogRecord, error)
-}
-
-type failedResumeEvidence struct {
-	wire      []byte
-	count     int
-	exactWire bool
-	captured  bool
 }
 
 func failedResumeReconcileSource(records []eventlog.Record, sessionUID string,
@@ -61,6 +57,10 @@ func failedResumeReconcileSource(records []eventlog.Record, sessionUID string,
 		last := records[len(records)-1]
 		head = resumeSourceHead{seq: last.Seq, hash: last.Hash}
 	}
+	fences := make([]int64, len(records))
+	for i, record := range records {
+		fences[i] = record.Fence
+	}
 	return failedResumeSource{
 		sourceHead:            head,
 		expectedHead:          head,
@@ -68,6 +68,7 @@ func failedResumeReconcileSource(records []eventlog.Record, sessionUID string,
 		requireCheckpointSafe: capabilities.MemorySnapshot,
 		currentCold:           currentCold,
 		requirePhysicalID:     capabilities.MemorySnapshot,
+		fences:                fences,
 	}, true
 }
 
@@ -89,10 +90,8 @@ func (s *failedResumeSource) observe(record eventlog.Record) bool {
 	if record.Seq != s.expectedHead.seq+1 || record.PrevHash != s.expectedHead.hash || record.Hash == "" {
 		return false
 	}
-	if !s.evidence.observe(record) {
-		return false
-	}
 	s.expectedHead = resumeSourceHead{seq: record.Seq, hash: record.Hash}
+	s.fences = append(s.fences, record.Fence)
 	return true
 }
 
@@ -133,118 +132,78 @@ func (s failedResumeSource) bind(records []eventlog.Record) error {
 	return nil
 }
 
-func (s *failedResumeSource) capture(log eventlog.Store, sourceRecords []eventlog.Record) error {
-	records := sourceRecords
-	evidence := failedResumeEvidence{}
+// readUnchanged reads the journal after a failed Resume and refuses one that is not the source plus
+// the records recovery committed: it must verify from genesis to the expected head hash and carry the
+// same fences. wire is the evidence requireSameJournal compares again before publication.
+func (s failedResumeSource) readUnchanged(log eventlog.Store) (records []eventlog.Record, wire []byte, err error) {
+	records, wire, err = readVerifiedJournal(log)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := s.bind(records); err != nil {
+		return nil, nil, err
+	}
+	if !slices.EqualFunc(records, s.fences, func(r eventlog.Record, fence int64) bool { return r.Fence == fence }) {
+		return nil, nil, recoveryEvidenceChanged()
+	}
+	return records, wire, nil
+}
+
+// readVerifiedJournal reads the whole journal and verifies its chain, from the stored protobuf records
+// where the store exposes them. wire is a detached encoding of every record, including what the chain
+// does not cover: the fence and, for stored records, unknown fields.
+func readVerifiedJournal(log eventlog.Store) (records []eventlog.Record, wire []byte, err error) {
+	if err := eventlog.CheckWritable(log); err != nil {
+		return nil, nil, err
+	}
 	var stored []*v1.LogRecord
+	var verifyErr error
 	if reader, ok := log.(protoRecordReader); ok {
-		var err error
-		stored, err = reader.ReadProto(1)
-		if err != nil {
-			return err
+		if stored, err = reader.ReadProto(1); err != nil {
+			return nil, nil, err
 		}
-		evidence.exactWire = true
+		verifyErr = verifyProtoRecords(stored)
 		records = make([]eventlog.Record, len(stored))
 		for i, record := range stored {
 			records[i] = eventlog.RecordFromProto(record)
 		}
 	} else {
+		if records, err = log.Read(1); err != nil {
+			return nil, nil, err
+		}
+		verifyErr = eventlog.VerifyChain("", records)
 		stored = make([]*v1.LogRecord, len(records))
 		for i, record := range records {
 			stored[i] = eventlog.RecordToProto(record)
 		}
 	}
-	if err := s.bind(records); err != nil {
+	if errors.Is(verifyErr, eventlog.ErrTampered) {
+		return nil, nil, markJournalVerificationFailure(fmt.Errorf("%w: %w", controller.ErrJournalTampered, verifyErr))
+	}
+	if verifyErr != nil {
+		return nil, nil, verifyErr
+	}
+	wire, err = marshalResumeEvidence(stored)
+	return records, wire, err
+}
+
+// requireSameJournal refuses a journal that no longer encodes to wire.
+func requireSameJournal(log eventlog.Store, wire []byte) error {
+	_, current, err := readVerifiedJournal(log)
+	switch {
+	case err != nil:
 		return err
+	case bytes.Equal(current, wire):
+		return nil
+	case bytes.HasPrefix(current, wire):
+		return fmt.Errorf("%w: journal advanced during reconciliation", eventlog.ErrConflict)
+	default:
+		return recoveryEvidenceChanged()
 	}
-	wire, err := marshalResumeEvidence(stored)
-	if err != nil {
-		return err
-	}
-	evidence.wire = wire
-	evidence.count = len(stored)
-	evidence.captured = true
-	s.evidence = evidence
-	return nil
 }
 
-func (e *failedResumeEvidence) observe(record eventlog.Record) bool {
-	if !e.captured {
-		return true
-	}
-	wire, err := appendResumeEvidence(e.wire, eventlog.RecordToProto(record))
-	if err != nil {
-		return false
-	}
-	e.wire = wire
-	e.count++
-	return true
-}
-
-func (e failedResumeEvidence) readUnchanged(log eventlog.Store, verify bool) ([]eventlog.Record, error) {
-	if !e.captured {
-		return nil, errors.New("placement: recovery journal evidence was not captured")
-	}
-	if err := eventlog.CheckWritable(log); err != nil {
-		return nil, err
-	}
-	var records []*v1.LogRecord
-	var domain []eventlog.Record
-	if e.exactWire {
-		reader, ok := log.(protoRecordReader)
-		if !ok {
-			return nil, errors.New("placement: exact recovery journal reader disappeared")
-		}
-		var err error
-		records, err = reader.ReadProto(1)
-		if err != nil {
-			return nil, err
-		}
-		if verify {
-			if err := verifyProtoRecords(records); err != nil {
-				if errors.Is(err, eventlog.ErrTampered) {
-					return nil, markJournalVerificationFailure(fmt.Errorf("%w: %w", controller.ErrJournalTampered, err))
-				}
-				return nil, err
-			}
-		}
-		domain = make([]eventlog.Record, len(records))
-		for i, record := range records {
-			domain[i] = eventlog.RecordFromProto(record)
-		}
-	} else {
-		var err error
-		domain, err = log.Read(1)
-		if err != nil {
-			return nil, err
-		}
-		if verify {
-			if err := eventlog.VerifyChain("", domain); err != nil {
-				if errors.Is(err, eventlog.ErrTampered) {
-					return nil, markJournalVerificationFailure(fmt.Errorf("%w: %w", controller.ErrJournalTampered, err))
-				}
-				return nil, err
-			}
-		}
-		records = make([]*v1.LogRecord, len(domain))
-		for i, record := range domain {
-			records[i] = eventlog.RecordToProto(record)
-		}
-	}
-	prefix := min(len(records), e.count)
-	wire, err := marshalResumeEvidence(records[:prefix])
-	if err != nil {
-		return nil, err
-	}
-	if len(records) < e.count || !bytes.Equal(e.wire, wire) {
-		return nil, recoveryEvidenceChanged()
-	}
-	if len(records) > e.count {
-		return nil, fmt.Errorf("%w: journal advanced during recovery", eventlog.ErrConflict)
-	}
-	return domain, nil
-}
-
+// marshalResumeEvidence length-prefixes each record, so one journal's encoding is a prefix of
+// another's only when its records are.
 func marshalResumeEvidence(records []*v1.LogRecord) ([]byte, error) {
 	size := len(records) * 8
 	for _, record := range records {
@@ -252,29 +211,17 @@ func marshalResumeEvidence(records []*v1.LogRecord) ([]byte, error) {
 	}
 	wire := make([]byte, 0, size)
 	for _, record := range records {
+		wire = binary.BigEndian.AppendUint64(wire, uint64(proto.Size(record)))
 		var err error
-		wire, err = appendResumeEvidence(wire, record)
-		if err != nil {
+		if wire, err = (proto.MarshalOptions{Deterministic: true}).MarshalAppend(wire, record); err != nil {
 			return nil, err
 		}
 	}
 	return wire, nil
 }
 
-func appendResumeEvidence(wire []byte, record *v1.LogRecord) ([]byte, error) {
-	var size [8]byte
-	binary.BigEndian.PutUint64(size[:], uint64(proto.Size(record)))
-	wire = append(wire, size[:]...)
-	return (proto.MarshalOptions{Deterministic: true}).MarshalAppend(wire, record)
-}
-
 func recoveryEvidenceChanged() error {
 	return markJournalVerificationFailure(fmt.Errorf("%w: %w: verified recovery evidence changed", controller.ErrJournalTampered, eventlog.ErrTampered))
-}
-
-func (e failedResumeEvidence) requireUnchanged(log eventlog.Store) error {
-	_, err := e.readUnchanged(log, true)
-	return err
 }
 
 // failedResumeStore binds Controller.Resume's read to the source selected before Restore and
@@ -377,7 +324,7 @@ func (p *Placer) reconcileFailedResume(ctx context.Context, log eventlog.Store, 
 	}
 	defer p.sessions.endCheckpoint(sessionUID)
 
-	records, err := source.evidence.readUnchanged(log, true)
+	records, wire, err := source.readUnchanged(log)
 	if err == nil {
 		checkpoint := recordedCheckpoint(records, sessionUID)
 		if checkpoint != source.checkpoint {
@@ -407,13 +354,14 @@ func (p *Placer) reconcileFailedResume(ctx context.Context, log eventlog.Store, 
 	}
 	captured := false
 	_, err = p.suspend(ctx, log, sessionUID, &suspendCursor{head: source.head(), fence: fence, observer: observer}, &suspendJournal{
-		records:               records,
-		incarnationID:         guard.inc.ID,
-		computeInstance:       guard.inc.ComputeInstance,
-		requireCheckpointSafe: source.requireCheckpointSafe,
-		captured:              &captured,
-		expectedSnapshotLocal: sessionUID,
-		beforePublish:         func() error { return source.evidence.requireUnchanged(log) },
+		records:                records,
+		incarnationID:          guard.inc.ID,
+		computeInstance:        guard.inc.ComputeInstance,
+		requireCheckpointSafe:  source.requireCheckpointSafe,
+		captured:               &captured,
+		expectedSnapshotLocal:  sessionUID,
+		skipRecordedCheckpoint: true,
+		beforePublish:          func() error { return requireSameJournal(log, wire) },
 	})
 	finish(err, "error_kind", placementErrorKind(err), "captured", captured, "reconciled", err == nil)
 	if err == nil || captured {

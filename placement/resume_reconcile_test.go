@@ -36,13 +36,14 @@ func TestFailedResumeSourceMatchesTypedJournalValues(t *testing.T) {
 	if !ok || !sourceHeadsMatch(records, source.sourceHead, source.expectedHead) {
 		t.Fatal("typed JSON value disabled unchanged reconciliation evidence")
 	}
-	if err := source.capture(eventlog.AsStore(log), records); err != nil {
-		t.Fatal(err)
+	_, wire, err := source.readUnchanged(eventlog.AsStore(log))
+	if err != nil {
+		t.Fatalf("unchanged typed journal = %v", err)
 	}
 	records[0].Event.ToolCall.Args["count"] = int(4)
 	journal := &reconcileChangingStore{Store: eventlog.AsStore(log), records: records}
-	if err := source.evidence.requireUnchanged(journal); err == nil {
-		t.Fatal("full reconciliation verification accepted changed typed JSON value")
+	if err := requireSameJournal(journal, wire); !IsJournalVerificationFailure(err) {
+		t.Fatalf("changed typed JSON value = %v, want trusted refusal", err)
 	}
 }
 
@@ -151,6 +152,30 @@ func TestFailedResumeHiddenFencedErrorAppendDoesNotReconcile(t *testing.T) {
 	}
 }
 
+// A recovery that journaled its own ERROR left the session LIVE, so reconciliation records SUSPEND
+// even though the runtime returns the ref of the checkpoint the Resume started from.
+func TestFailedResumeAfterRecoveryRecordsSuspendForSameRef(t *testing.T) {
+	base := eventlog.New()
+	log := eventlog.AsStore(base)
+	seedGuardJournal(t, log, "pending", "echo", "")
+	before := base.Head()
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+	cause := errors.New("harness failed")
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return &failingResumeHarness{cause: cause}, func() error { return nil }, nil
+	}))
+	if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, cause) {
+		t.Fatalf("Resume = %v, want the harness failure", err)
+	}
+	added := base.Read(before + 1)
+	if len(added) != 2 || added[0].Event.Kind != api.EventError || !reflect.DeepEqual(added[1].Event, suspendEvent) {
+		t.Fatalf("records after the failed Resume = %+v, want ERROR then SUSPEND", added)
+	}
+	if state := ownershipState(base.Read(1)); state != api.ComputeCold {
+		t.Fatalf("journal records %v, want COLD", state)
+	}
+}
+
 func TestFailedResumeControllerReadRejectsPeerMovementBeforeEffects(t *testing.T) {
 	base := eventlog.New()
 	store := &resumeReadProbe{Store: eventlog.AsStore(base)}
@@ -181,6 +206,8 @@ func TestFailedResumeControllerReadRejectsPeerMovementBeforeEffects(t *testing.T
 	}
 }
 
+// content_hash covers neither a record's fence nor its unknown protobuf fields. A fence changed since
+// the source was read refuses the capture; either one changed during the capture refuses publication.
 func TestFailedResumeEvidenceDetectsEnvelopeMutation(t *testing.T) {
 	base := eventlog.New()
 	seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
@@ -190,21 +217,36 @@ func TestFailedResumeEvidenceDetectsEnvelopeMutation(t *testing.T) {
 		store.records = append(store.records, eventlog.RecordToProto(record))
 	}
 	source, _ := failedResumeReconcileSource(records, "s", api.RuntimeCapabilities{})
-	if err := source.capture(store, records); err != nil {
+	_, wire, err := source.readUnchanged(store)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mutate := range []func(*v1.LogRecord){
-		func(record *v1.LogRecord) { record.Fence++ },
-		func(record *v1.LogRecord) {
-			unknown := protowire.AppendTag(nil, 99, protowire.VarintType)
-			record.ProtoReflect().SetUnknown(protowire.AppendVarint(unknown, 1))
-		},
-	} {
-		store.records[0] = proto.Clone(eventlog.RecordToProto(records[0])).(*v1.LogRecord)
+	original := store.records[0]
+	changeFence := func(record *v1.LogRecord) { record.Fence++ }
+	addUnknown := func(record *v1.LogRecord) {
+		unknown := protowire.AppendTag(nil, 99, protowire.VarintType)
+		record.ProtoReflect().SetUnknown(protowire.AppendVarint(unknown, 1))
+	}
+	for name, mutate := range map[string]func(*v1.LogRecord){"fence": changeFence, "unknown field": addUnknown} {
+		store.records[0] = proto.Clone(original).(*v1.LogRecord)
 		mutate(store.records[0])
-		if _, err := source.evidence.readUnchanged(store, false); !IsJournalVerificationFailure(err) {
-			t.Fatalf("changed exact evidence = %v, want trusted refusal", err)
+		if err := requireSameJournal(store, wire); !IsJournalVerificationFailure(err) {
+			t.Fatalf("%s changed during capture = %v, want trusted refusal", name, err)
 		}
+	}
+	store.records[0] = proto.Clone(original).(*v1.LogRecord)
+	changeFence(store.records[0])
+	if _, _, err := source.readUnchanged(store); !IsJournalVerificationFailure(err) {
+		t.Fatalf("fence changed since the source read = %v, want trusted refusal", err)
+	}
+
+	store.records[0] = original
+	if _, err := base.Append(base.Head(), base.NewFence(), suspendEvent); err != nil {
+		t.Fatal(err)
+	}
+	store.records = append(store.records, eventlog.RecordToProto(base.Read(base.Head())[0]))
+	if err := requireSameJournal(store, wire); !errors.Is(err, eventlog.ErrConflict) || IsJournalVerificationFailure(err) {
+		t.Fatalf("peer append during capture = %v, want ordinary conflict", err)
 	}
 }
 
@@ -219,8 +261,8 @@ func TestFailedResumeSourceClassifiesSameSequenceHashChange(t *testing.T) {
 	changed := append([]eventlog.Record(nil), records...)
 	changed[len(changed)-1].Hash = "changed"
 	journal := &reconcileChangingStore{Store: eventlog.AsStore(base), records: changed}
-	if err := source.capture(journal, changed); !IsJournalVerificationFailure(err) {
-		t.Fatalf("capture = %v, want trusted journal-verification failure", err)
+	if err := source.bind(changed); !IsJournalVerificationFailure(err) {
+		t.Fatalf("bind = %v, want trusted journal-verification failure", err)
 	}
 	if err := source.requireUnchanged(journal); !IsJournalVerificationFailure(err) {
 		t.Fatalf("requireUnchanged = %v, want trusted journal-verification failure", err)

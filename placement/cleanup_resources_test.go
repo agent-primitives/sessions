@@ -102,7 +102,7 @@ func TestAllocateRecordsOwnedPlanAndErrorEvidence(t *testing.T) {
 			_, err := New(backend, nil).allocate(t.Context(), journal, "s", "create", func() (api.Incarnation, error) {
 				trace = append(trace, "effect")
 				return api.Incarnation{ID: "s", Cleanup: evidence}, runtimeErr
-			})
+			}, nil)
 			if !reflect.DeepEqual(trace, tc.wantTrace) || !reflect.DeepEqual(log.plan, tc.wantPlan) {
 				t.Fatalf("trace=%v plan=%+v, want %v %+v", trace, log.plan, tc.wantTrace, tc.wantPlan)
 			}

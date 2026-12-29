@@ -1544,18 +1544,20 @@ records only.
   harness (`RT-4g`) it does so after the `RT-3` check. That mint is conditional
   (`NewFenceIfCurrent`, `STORE-7`): it succeeds only if neither the session's fence nor its head has
   moved since just before restore, because a peer that moved either can hold the compute and must be
-  able to finish if this call goes no further. When it succeeds, the host checks once its harness
-  client is open that this fence is still the current one, and otherwise fails the call with
-  `ABORTED` before recovery runs. When it does not succeed, the call gives up the reconciliation and
-  mints the turn's fence once its harness client is open, as other paths do. A cursor-checked
-  `Resume` (`OPS-29`) also mints an early fence after admission and before restore. When Resume
-  restored this session's own checkpoint, the append is bound to the verified source plus records
-  that recovery itself committed: peer movement after Restore is `ABORTED` even without
-  `expected_last_seq`, and the caller must retry from a fresh read. Such a call checks that source
-  before it mints the turn's fence, and mints only against the source's head where the journal
-  implements the conditional fence methods (`STORE-7`), so that a call about to be refused does not
-  fence out the writer that moved the journal. A peer that has only fenced is superseded. Other
-  successful Resume paths append at the current head.
+  able to finish if this call goes no further. When the mint succeeds, the host checks once its
+  harness client is open that this fence is still the current one. If it is not, the call fails
+  before recovery runs: with `ABORTED`, unless a recheck of the source finds the session deleted
+  (`FAILED_PRECONDITION`, `OPS-34`) or fails verification (`DATA_LOSS`, `CHAIN-12`), which is
+  reported instead. If the fence cannot be read, the call fails with the read's error. When the mint
+  does not succeed, the call gives up the reconciliation and mints the turn's fence once its harness
+  client is open, as other paths do. A cursor-checked `Resume` (`OPS-29`) also mints an early fence
+  after admission and before restore. When Resume restored this session's own checkpoint, the append
+  is bound to the verified source plus records that recovery itself committed: peer movement after
+  Restore is `ABORTED` even without `expected_last_seq`, and the caller must retry from a fresh
+  read. Such a call checks that source before it mints the turn's fence, and mints only against the
+  source's head where the journal implements the conditional fence methods (`STORE-7`), so that a
+  call about to be refused does not fence out the writer that moved the journal. A peer that has
+  only fenced is superseded. Other successful Resume paths append at the current head.
   If a non-override path restores this session's current owned checkpoint, and `Restore` reports a
   nonempty `Incarnation.ComputeInstance` or the backend is a non-memory-capable
   `api.CleanupRuntime`, a later failure makes the reference host close the harness connection and
@@ -2279,7 +2281,9 @@ The reference host takes it as `placement.Backend` in
     conditional fence methods (`STORE-7`), a `Resume` reads the session's fence before restore and
     rereads it before it releases. If the current fence is neither that one nor one the call minted
     since, another owner may hold the compute; if it cannot be read, the owner is unknown. Either
-    way the host releases nothing.
+    way the host releases nothing. The reread does not make the release exclusive: a peer that has
+    restored the compute but not fenced yet, or that fences between the reread and `ReleaseSession`,
+    can still lose it.
 
   In the second and third cases, or when the backend has no `api.CleanupRuntime` or the release
   fails, the error is a `placement.ComputeLeftRunningError` (`placement.ErrComputeLeftRunning`).

@@ -89,10 +89,10 @@ func TestForkRefusesAParentTurnUntilTheLastChildIsCloned(t *testing.T) {
 	}
 }
 
-// A fan-out that fails partway tears its children down, one Stop at a time with a budget each.
+// A fan-out that fails partway releases its children by exact UID, with a budget each.
 // Nothing in the teardown reads the parent, so the parent is released first rather than refused for
 // the length of the teardown.
-func TestForkReleasesTheParentBeforeStoppingTheChildren(t *testing.T) {
+func TestForkReleasesTheParentBeforeReleasingTheChildren(t *testing.T) {
 	hs := startHarnessServer(t, echoagent.Harness{})
 	store, err := sqlitelog.Open(":memory:")
 	if err != nil {
@@ -104,19 +104,19 @@ func TestForkReleasesTheParentBeforeStoppingTheChildren(t *testing.T) {
 	cloneErr := errors.New("clone failed")
 	backend := &routedBackend{address: hs.addr, desc: memDescriptor, forkErr: map[string]error{"s1-child-2": cloneErr}}
 	p := placement.New(backend, echoagent.Model)
-	stops := 0
+	releases := 0
 	var execErr error
-	backend.onStop = func() {
-		stops++
-		if stops == 1 {
+	backend.onRelease = func() {
+		releases++
+		if releases == 1 {
 			execErr = execAtHead(p, log, "s1")
 		}
 	}
 	if err := forkChildren(t, p, log, "s1", 2); !errors.Is(err, cloneErr) {
 		t.Fatalf("fork returned %v, want the clone error", err)
 	}
-	if stops != 1 {
-		t.Fatalf("teardown stopped %d children, want the 1 that was cloned", stops)
+	if releases != 1 {
+		t.Fatalf("teardown released %d children, want the 1 that was cloned", releases)
 	}
 	if execErr != nil {
 		t.Fatalf("turn on the parent during the failed fork's teardown returned %v, want it to run", execErr)

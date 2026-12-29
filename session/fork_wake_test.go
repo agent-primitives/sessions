@@ -13,13 +13,14 @@ import (
 // that clone them.
 // onResume and onGet, when set, run before ResumeActor and GetActor answer, outside the lock.
 type actorControl struct {
-	mu        sync.Mutex
-	status    map[string]substrate.ActorStatus
-	snapshots map[string]string
-	suspends  int
-	onResume  func(actor string)
-	onSuspend func(actor string)
-	onGet     func(actor string)
+	mu          sync.Mutex
+	status      map[string]substrate.ActorStatus
+	snapshots   map[string]string
+	suspends    int
+	onResume    func(actor string)
+	onSuspend   func(actor string)
+	onDeleteUID func(actor string)
+	onGet       func(actor string)
 	// getErr and suspendErr, when set and returning an error, fail GetActor (after onGet ran) and
 	// SuspendActor with it, as a racing delete or another operation holding the actor's lease does.
 	getErr     func(actor string) error
@@ -72,7 +73,7 @@ func (c *actorControl) CreateActor(_ context.Context, a substrate.ActorRef, _ su
 	}
 	c.status[a.Name] = substrate.StatusSuspended
 	c.newUID(a.Name)
-	return substrate.ActorInfo{}, nil
+	return substrate.ActorInfo{UID: c.uids[a.Name]}, nil
 }
 
 func (c *actorControl) ResumeActor(_ context.Context, a substrate.ActorRef) (substrate.ActorInfo, error) {
@@ -132,12 +133,31 @@ func (c *actorControl) SuspendActor(_ context.Context, a substrate.ActorRef) (su
 func (c *actorControl) DeleteActor(_ context.Context, a substrate.ActorRef) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.status, a.Name)
-	delete(c.uids, a.Name)
-	// The snapshot went with the actor: one created again under the name holds none.
-	delete(c.snapshots, a.Name)
-	delete(c.captures, a.Name)
+	c.deleteActor(a.Name)
 	return nil
+}
+
+func (c *actorControl) DeleteActorUID(ctx context.Context, a substrate.ActorRef, uid string) error {
+	if c.onDeleteUID != nil {
+		c.onDeleteUID(a.Name)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if live, ok := c.uids[a.Name]; ok && live != uid {
+		return substrate.ErrActorBusy
+	}
+	c.deleteActor(a.Name)
+	return nil
+}
+
+func (c *actorControl) deleteActor(name string) {
+	delete(c.status, name)
+	delete(c.uids, name)
+	delete(c.snapshots, name)
+	delete(c.captures, name)
 }
 
 func (c *actorControl) GetActor(_ context.Context, a substrate.ActorRef) (substrate.ActorInfo, error) {
@@ -163,11 +183,11 @@ func (c *actorControl) GetActor(_ context.Context, a substrate.ActorRef) (substr
 	return substrate.ActorInfo{Status: st, Worker: "w", Snapshot: c.snapshots[a.Name], SnapshotFidelity: fidelity, NoSnapshotHistory: noHistory, UID: c.uids[a.Name], CaptureLineage: c.lineage(a.Name), NoCapture: c.captures[a.Name] == 0}, nil
 }
 
-func (c *actorControl) TagActor(_ context.Context, a substrate.ActorRef, _ substrate.SnapshotID) (substrate.TagInfo, error) {
+func (c *actorControl) TagActor(_ context.Context, a substrate.ActorRef, tag substrate.SnapshotID) (substrate.TagInfo, error) {
 	if c.onTag != nil {
 		c.onTag(a.Name)
 	}
-	return substrate.TagInfo{}, c.tagErr
+	return substrate.TagInfo{UID: "uid-" + tag.Name}, c.tagErr
 }
 
 func (c *actorControl) CreateActorFromTag(_ context.Context, a substrate.ActorRef, _ substrate.ObjectRef, tag substrate.SnapshotID) (substrate.ActorInfo, error) {
@@ -182,3 +202,10 @@ func (c *actorControl) CreateActorFromTag(_ context.Context, a substrate.ActorRe
 }
 
 func (c *actorControl) DeleteTag(context.Context, substrate.SnapshotID) error { return nil }
+
+func (c *actorControl) DeleteTagUID(ctx context.Context, tag substrate.SnapshotID, uid string) error {
+	if uid != "uid-"+tag.Name {
+		return substrate.ErrActorBusy
+	}
+	return ctx.Err()
+}

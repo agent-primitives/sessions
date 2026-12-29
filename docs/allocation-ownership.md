@@ -52,8 +52,11 @@ Fork, without publishing the child. A journal records plans only through the opt
 it refused as busy without attempting a child resource mutation, the SQLite store drops the hidden
 reservation and its speculative plan. Otherwise, a failed batch keeps its hidden children and
 ownership evidence for a future worker. If the tombstone write fails, the rows stay `ACTIVE` and
-recovery skips them until the reserving Store closes or its process exits. The host attempts to stop children whose
-runtime Fork succeeded, not children whose create outcome is unknown.
+recovery skips them until the reserving Store closes or its process exits. On synchronous failure the
+host can use `api.ResourceReleaseRuntime` for successful children with matching plan and UID evidence
+(after confirmation for tracked logs). A borrower must be deleted or authoritatively absent before
+its dependency is released. Unknown outcomes and backends without exact release stay unresolved;
+there is no fallback to `Stop` and no durable release receipt.
 
 ## Compatibility
 

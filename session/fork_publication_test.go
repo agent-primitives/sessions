@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -319,6 +320,7 @@ func TestRefusedForkRetriesLeaveNoChildRows(t *testing.T) {
 type partialForkResources struct {
 	*local.Backend
 	children []string
+	releases []api.CleanupResource
 	stops    []string
 	crash    bool
 }
@@ -347,6 +349,14 @@ func (b *partialForkResources) Fork(_ context.Context, _ api.SnapshotRef, opts a
 	return api.Incarnation{ID: uid, Cleanup: evidence}, err
 }
 
+func (b *partialForkResources) ReleaseResource(_ context.Context, key string, resource api.CleanupResource) error {
+	if key != b.CleanupKey() {
+		return api.ErrCleanupResource
+	}
+	b.releases = append(b.releases, resource)
+	return nil
+}
+
 func (b *partialForkResources) Stop(_ context.Context, inc api.Incarnation) error {
 	b.stops = append(b.stops, inc.ID)
 	return nil
@@ -369,7 +379,7 @@ func TestForkFailureRetainsHiddenTombstonesAndOwnershipOnReopen(t *testing.T) {
 					t.Fatalf("expected process exit inside second Fork: %v\n%s", err, out)
 				}
 			} else if err != nil {
-				// Inspect the reopened state even if the child's Stop assertion failed.
+				// Inspect the reopened state even if the child's exact-release assertion failed.
 				t.Errorf("fork process: %v\n%s", err, out)
 			}
 			assertReopenedFork(t, path, mode == "crash")
@@ -391,8 +401,13 @@ func forkPublicationChildProcess(t *testing.T, path string, crash bool) {
 	if _, err := svc.Fork(t.Context(), &v1.ForkRequest{Session: forkTestParent, Count: 3, ChildNames: []string{"one", "two", "three"}}); !errors.Is(err, errLostForkReply) {
 		t.Fatalf("Fork = %v, want original runtime failure", err)
 	}
-	if len(backend.children) != 2 || len(backend.stops) != 1 || backend.stops[0] != backend.children[0] {
-		t.Errorf("runtime Fork reached %v, Stop IDs = %v; want two attempts and Stop only on the successful child", backend.children, backend.stops)
+	if len(backend.children) != 2 {
+		t.Fatalf("runtime Fork reached %v; want two attempts", backend.children)
+	}
+	uid := backend.children[0]
+	want := []api.CleanupResource{{Reference: "actor:" + uid, UID: "actor-uid"}, {Reference: "tag:" + uid, Borrower: "actor:" + uid, UID: "tag-uid"}}
+	if !slices.Equal(backend.releases, want) || len(backend.stops) != 0 {
+		t.Errorf("releases=%v want %v; legacy Stop=%v want none", backend.releases, want, backend.stops)
 	}
 }
 

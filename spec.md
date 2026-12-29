@@ -1633,10 +1633,10 @@ records only.
   Startup recovery MUST tombstone only abandoned batches, never a batch owned by a live fork
   writer even if its runtime call is stalled. Tombstones and allocation evidence are retained,
   not published.
-  On a synchronous failure, the host attempts `Runtime.Stop` only for children whose runtime
-  Fork succeeded in this fan-out, regardless of whether the backend records cleanup ownership.
-  Unknown outcomes stay pending; startup recovery never stops children by name. No rollback
-  undoes a committed parent checkpoint. Owned Fork remains unavailable.
+  On synchronous failure the host attempts exact resource release (`RT-4j`) for children whose
+  runtime Fork succeeded, only with matching plan and ownership evidence (confirmed if tracked).
+  No fallback stops children by name, and no release receipt is written. Unknown outcomes stay
+  pending, and no rollback undoes a committed parent checkpoint. Owned Fork remains unavailable.
 - TODO(spike): A stateless fork with `at_seq` above the head records the requested `fork_seq` while
   copying only to the head. Should `at_seq > head` be refused?
 
@@ -2153,9 +2153,8 @@ The reference host takes it as `placement.Backend` in
   `api.ErrComputeBusy` (`ABORTED`), not `api.ErrMemoryStateLost`, since the parent keeps its
   snapshot and a retry clones a new child. A clone the backend cannot show holds none (its client
   does not report it) is refused with `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) instead,
-  since a retry is refused alike. The backend tears the clone down best effort (a clone it
-  cannot, such as one whose lease another caller holds, is logged at `WARN` naming the clone and its
-  tag for an operator to delete), and the host attempts to tombstone the unpublished batch
+  since a retry is refused alike. The backend attempts exact release, logging failures at `WARN`
+  with the unresolved resource identity, and the host attempts to tombstone the unpublished batch
   (`OPS-27`). This reads only fields the journal already has; a backend that does not need it
   ignores it.
 - `RT-4j`: A runtime with dedicated per-session resources MAY implement
@@ -2169,7 +2168,11 @@ The reference host takes it as `placement.Backend` in
   adopts an object it finds by name, and an unknown outcome stays unconfirmed. A success that proves
   no UID (an Exec that re-attaches, a stateless Resume) created nothing the runtime owns: the host
   drops its plan and confirms its session handle instead. Fork records each child's plan without
-  publishing the child, just before that child's runtime `Fork` (§13.4).
+  publishing the child, just before that child's runtime `Fork` (§13.4). A runtime MAY also
+  implement `api.ResourceReleaseRuntime`: `ReleaseResource` accepts the matching cleanup key,
+  planned reference and nonempty provider UID. It MUST act on that exact identity at deletion,
+  not look up or mutate a resource by name alone. Only successful deletion or authoritative
+  absence acknowledges release; a UID conflict or uncertain result leaves the resource unresolved.
 - `RT-4f`: `Describe` returns the harness descriptor the host admits on. It MUST NOT provision
   compute: the host calls it before `Create`, `Restore`, and the fork source step (`RT-1`), in the
   memory-tier override check (`OPS-7`), and when the registry reports a harness's observed
@@ -2199,7 +2202,9 @@ The reference host takes it as `placement.Backend` in
 - Cold is the session's `compute_state`, which the host derives from the journal (`OPS-17`), not
   a runtime `Status`. A backend with per-session compute suspends it in `Snapshot`; a backend with
   none releases nothing, and its `Status` can still report `LIVE` (§13.4).
-- `RT-6`: `Fork` MUST tear down a partially created child on failure. A backend that checks the
+- `RT-6`: `Fork` MUST attempt best-effort rollback of resources it proves it created when the
+  backend can release them safely. It MUST NOT release a dependency while a borrower may remain,
+  including after an unknown create outcome. A backend that checks the
   parent before cloning MUST return an error wrapping `api.ErrSnapshotSuperseded` when it finds the
   parent present but no longer holding the referenced snapshot (resumed, or suspended again with a
   different one). The host maps that error to `ABORTED`, and a retry at the parent's new head is
@@ -2213,9 +2218,9 @@ The reference host takes it as `placement.Backend` in
   the clone replaced under the child's name before its resume, it leaves the replacement in place
   and fails `ABORTED` (`api.ErrComputeBusy`). The host attempts to tombstone the unpublished batch
   (`OPS-27`).
-- `RT-7`: `Stop` is destructive teardown and is not part of suspension. The reference host calls it
-  only to roll back a failed fork fan-out (`OPS-27`), never for `DeleteSession` (`OPS-35`). It does
-  not call `Stop` when a later step of `Exec` or `Resume` fails after `Create` or `Restore`
+- `RT-7`: `Stop` is legacy explicit teardown, not part of suspension. The reference host does
+  not call it for failed forks (`OPS-27`) or `DeleteSession` (`OPS-35`). It does not call `Stop`
+  when a later step of `Exec` or `Resume` fails after `Create` or `Restore`
   succeeded (the allocation confirm, the dial, the `RT-3` check, the fence, the run, an approval
   park's handoff before its `LIFECYCLE_SUSPEND` commits, or the `LIFECYCLE_RESUME` append).
   An eligible failed `Resume` under `OPS-19` first tries bounded reconciliation. Stateless

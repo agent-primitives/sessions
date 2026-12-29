@@ -187,6 +187,15 @@ func (c *suspendControl) DeleteActor(_ context.Context, ref substrate.ActorRef) 
 	return nil
 }
 
+func (c *suspendControl) DeleteActorUID(_ context.Context, ref substrate.ActorRef, uid string) error {
+	c.calls = append(c.calls, "delete-uid:"+ref.Name)
+	if actor, exists := c.actors[ref]; exists && actor.uid != uid {
+		return status.Error(codes.Aborted, "actor UID mismatch")
+	}
+	delete(c.actors, ref)
+	return nil
+}
+
 // newUID mints the UID substrate assigns an actor at creation.
 func (c *suspendControl) newUID() string {
 	c.created++
@@ -235,7 +244,7 @@ func (c *suspendControl) TagActor(_ context.Context, ref substrate.ActorRef, tag
 		return substrate.TagInfo{}, fmt.Errorf("%w: %s", substrate.ErrTagExists, tag.Name)
 	}
 	c.tags[tag] = a.snapshot
-	return substrate.TagInfo{}, nil
+	return substrate.TagInfo{UID: "uid-" + tag.Name}, nil
 }
 
 func (c *suspendControl) CreateActorFromTag(_ context.Context, ref substrate.ActorRef, template substrate.ObjectRef, tag substrate.SnapshotID) (substrate.ActorInfo, error) {
@@ -267,6 +276,15 @@ func (c *suspendControl) DeleteTag(_ context.Context, tag substrate.SnapshotID) 
 	c.calls = append(c.calls, "untag:"+tag.Name)
 	if _, exists := c.tags[tag]; !exists {
 		return status.Error(codes.NotFound, "tag does not exist")
+	}
+	delete(c.tags, tag)
+	return nil
+}
+
+func (c *suspendControl) DeleteTagUID(_ context.Context, tag substrate.SnapshotID, uid string) error {
+	c.calls = append(c.calls, "untag-uid:"+tag.Name)
+	if uid != "uid-"+tag.Name {
+		return status.Error(codes.Aborted, "tag UID mismatch")
 	}
 	delete(c.tags, tag)
 	return nil
@@ -1989,7 +2007,7 @@ func TestForkRefusesACloneCapturedBeforeItsResumeAndJournalsNoChild(t *testing.T
 		t.Fatalf("refusal %q does not name the clone %q", err, cloneUID)
 	}
 	want := []string{"suspend:parent", "tag:parent->fork-child", "clone:child:from=fork-child", "resume:child",
-		"suspend:child", "delete:child", "untag:fork-child"}
+		"delete-uid:child", "untag-uid:fork-child"}
 	if !reflect.DeepEqual(ctl.calls, want) {
 		t.Fatalf("calls=%v want %v", ctl.calls, want)
 	}

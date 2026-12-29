@@ -78,6 +78,13 @@ func (f *faultControl) CreateTag(ctx context.Context, in *atepb.CreateTagRequest
 	return f.lifecycleControl.CreateTag(ctx, in, opts...)
 }
 
+func (f *faultControl) DeleteActor(ctx context.Context, in *atepb.DeleteActorRequest, opts ...grpc.CallOption) (*atepb.Actor, error) {
+	if f.op == "delete" {
+		return nil, f.cause
+	}
+	return f.lifecycleControl.DeleteActor(ctx, in, opts...)
+}
+
 type errorPathHarness struct {
 	echoagent.Harness
 	desc api.Descriptor
@@ -258,7 +265,7 @@ func TestServiceMemoryLossPrecedesComputeRetry(t *testing.T) {
 	}
 }
 
-func TestForkCleanupReadFailureKeepsPrimaryError(t *testing.T) {
+func TestForkExactDeleteFailureKeepsPrimaryError(t *testing.T) {
 	for _, tc := range []struct {
 		code   codes.Code
 		reason string
@@ -270,17 +277,17 @@ func TestForkCleanupReadFailureKeepsPrimaryError(t *testing.T) {
 			svc, _, ctl, logs, uid := errorPathService(t, true)
 			primary, cleanup := peerFailure(t, tc.code), peerFailure(t, codes.Unknown)
 			ctl.op, ctl.cause = "resume", primary
-			ctl.onResumeFailure = func() { ctl.op, ctl.cause = "get", cleanup }
+			ctl.onResumeFailure = func() { ctl.op, ctl.cause = "delete", cleanup }
 			_, err := svc.Fork(t.Context(), &v1.ForkRequest{Session: uid, Count: 1})
 			assertErrorPath(t, err, tc.code, tc.reason, primary, logs)
 			if errors.Is(err, cleanup) {
 				t.Fatal("secondary cleanup error entered the primary cause chain")
 			}
-			if !strings.Contains(err.Error(), "could not be read for cleanup") || !strings.Contains(err.Error(), "were left in place") {
+			if !strings.Contains(err.Error(), "exact cleanup did not release all resources") {
 				t.Fatalf("lost leftover-clone warning: %v", err)
 			}
 			if len(ctl.actors) != 2 || len(ctl.tags) != 1 {
-				t.Fatal("unreadable clone or its tag was removed")
+				t.Fatal("unresolved clone or its tag was removed")
 			}
 		})
 	}

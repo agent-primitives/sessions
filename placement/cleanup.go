@@ -100,6 +100,58 @@ func (p *Placer) allocate(ctx context.Context, log eventlog.Store, sessionUID, o
 	return in, allocationStartError(ctx, effectErr)
 }
 
+// rollbackTimeout bounds exact release for one child of an aborted fan-out.
+const rollbackTimeout = 30 * time.Second
+
+type forkAllocation struct {
+	plan     []api.CleanupResource
+	evidence api.CleanupEvidence
+}
+
+// Each child gets its own detached budget. No release receipt is written; unresolved ownership
+// remains recorded and a teardown failure does not replace the primary fork failure.
+func (p *Placer) rollbackFork(ctx context.Context, key string, children []forkAllocation) {
+	releaser, ok := p.backend.(api.ResourceReleaseRuntime)
+	if !ok || key == "" {
+		return
+	}
+	for _, child := range children {
+		childCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		child.release(childCtx, releaser, key)
+		cancel()
+	}
+}
+
+func (child forkAllocation) release(ctx context.Context, releaser api.ResourceReleaseRuntime, key string) {
+	planned := make(map[string]string, len(child.plan))
+	for _, resource := range child.plan {
+		planned[resource.Reference] = resource.Borrower
+	}
+	observed := make(map[string]api.CleanupResource)
+	for _, resource := range child.evidence.Resources() {
+		if borrower, ok := planned[resource.Reference]; !ok || borrower != resource.Borrower {
+			return
+		}
+		observed[resource.Reference] = resource
+	}
+	// The plan is acyclic. Cache success and failure so shared borrowers are attempted once.
+	results := make(map[string]bool, len(observed))
+	var release func(string) bool
+	release = func(ref string) bool {
+		if result, attempted := results[ref]; attempted {
+			return result
+		}
+		resource, known := observed[ref]
+		result := known && (resource.Borrower == "" || release(resource.Borrower)) &&
+			releaser.ReleaseResource(ctx, key, resource) == nil
+		results[ref] = result
+		return result
+	}
+	for _, resource := range child.plan {
+		release(resource.Reference)
+	}
+}
+
 // confirmable is what placement confirms. A failed call confirms only the UIDs it proved; without
 // the session handle the journal cannot mistake it for a success that created nothing.
 func confirmable(in api.Incarnation, err error) api.Incarnation {

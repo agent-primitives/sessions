@@ -38,8 +38,10 @@ type mockControl struct {
 	afterGet    func(name string)
 	afterCreate func(name string)
 	// resumeErr, when set, fails ResumeActor; getErr fails GetActor.
-	resumeErr error
-	getErr    error
+	resumeErr       error
+	getErr          error
+	exactActorErr   error
+	beforeDeleteUID func(string)
 	// uids is each actor's server-assigned UID, minted the first time the actor exists and dropped
 	// when it is deleted, so an actor created again under a name reports a new one.
 	uids    map[string]string
@@ -247,9 +249,27 @@ func running(worker string) substrate.ActorInfo {
 	return substrate.ActorInfo{Status: substrate.StatusRunning, Worker: worker, SnapshotFidelity: substrate.SnapshotFidelityMemory}
 }
 
-func newBackend(m *mockControl, opts ...substrate.Option) *substrate.Backend {
+func newBackend(m substrate.ControlClient, opts ...substrate.Option) *substrate.Backend {
 	return substrate.New(m, "space", substrate.ObjectRef{Atespace: "tmpl", Name: "echo"},
 		api.Descriptor{ID: "echo", Capabilities: api.Capabilities{Resumability: api.ResumabilityStatelessReplay}}, opts...)
+}
+
+func (m *mockControl) DeleteActorUID(ctx context.Context, ref substrate.ActorRef, uid string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.calls = append(m.calls, "delete-uid:"+ref.Name)
+	if m.beforeDeleteUID != nil {
+		m.beforeDeleteUID(ref.Name)
+	}
+	if m.exactActorErr != nil {
+		return m.exactActorErr
+	}
+	if live, ok := m.uids[ref.Name]; ok && (uid == "" || live != uid) {
+		return substrate.ErrActorBusy
+	}
+	m.delete(ref.Name)
+	return nil
 }
 
 // mockCloner is a control client that ALSO supports substrate's Tag clone APIs. It is a separate
@@ -302,6 +322,17 @@ func (m *mockCloner) DeleteTag(ctx context.Context, tag substrate.SnapshotID) er
 		return err
 	}
 	m.calls = append(m.calls, "untag:"+tag.Name)
+	return nil
+}
+
+func (m *mockCloner) DeleteTagUID(ctx context.Context, tag substrate.SnapshotID, uid string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if uid != "uid-"+tag.Name {
+		return substrate.ErrActorBusy
+	}
+	m.calls = append(m.calls, "untag-uid:"+tag.Name)
 	return nil
 }
 
@@ -1101,7 +1132,7 @@ func TestForkDeletesATagTakenAfterTheParentMoved(t *testing.T) {
 	if !errors.Is(err, substrate.ErrSnapshotSuperseded) || !errors.Is(err, api.ErrSnapshotSuperseded) {
 		t.Fatalf("err=%v want ErrSnapshotSuperseded", err)
 	}
-	want := []string{"get:parent", "tag:parent->fork-child", "get:parent", "untag:fork-child"}
+	want := []string{"get:parent", "tag:parent->fork-child", "get:parent", "untag-uid:fork-child"}
 	if !reflect.DeepEqual(m.calls, want) {
 		t.Fatalf("calls=%v want the stale tag deleted and no child created %v", m.calls, want)
 	}
@@ -1117,7 +1148,7 @@ func TestForkOfADeletedParentIsMemoryStateLost(t *testing.T) {
 		wantCalls []string
 	}{
 		{name: "before the tag", wantCalls: []string{"get:parent"}},
-		{name: "after the tag", afterTag: true, wantCalls: []string{"get:parent", "tag:parent->fork-child", "get:parent", "untag:fork-child"}},
+		{name: "after the tag", afterTag: true, wantCalls: []string{"get:parent", "tag:parent->fork-child", "get:parent", "untag-uid:fork-child"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newClonerWithSuspendedParent()
@@ -1202,9 +1233,8 @@ func TestTwoBackendNeutrality(t *testing.T) {
 	}
 }
 
-// A tag owns a full copy of the parent's snapshot, so a fork that fails after tagging must delete
-// it. Otherwise every failed fork attempt strands one more snapshot copy in object storage.
-func TestFailedCloneReleasesItsTag(t *testing.T) {
+// An unsuccessful clone create may have landed despite its reply. Do not release its tag.
+func TestFailedCloneRetainsItsTag(t *testing.T) {
 	m := newClonerWithSuspendedParent()
 	m.cloneErr = errors.New("template mismatch")
 	_, err := newMemoryBackend(m).Fork(context.Background(),
@@ -1213,9 +1243,9 @@ func TestFailedCloneReleasesItsTag(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected the clone to fail")
 	}
-	want := []string{"get:parent", "tag:parent->fork-child", "get:parent", "untag:fork-child"}
+	want := []string{"get:parent", "tag:parent->fork-child", "get:parent"}
 	if !reflect.DeepEqual(m.calls, want) {
-		t.Fatalf("calls=%v want the tag to be released %v", m.calls, want)
+		t.Fatalf("calls=%v want the tag retained %v", m.calls, want)
 	}
 }
 
@@ -1232,7 +1262,7 @@ func TestFailedTagReleasesTheReservedTag(t *testing.T) {
 	if !errors.Is(err, m.tagErr) || errors.Is(err, api.ErrMemoryStateLost) || errors.Is(err, api.ErrSnapshotSuperseded) {
 		t.Fatalf("err=%v, want the tag error alone", err)
 	}
-	want := []string{"get:parent", "tag:parent->fork-child", "untag:fork-child", "get:parent"}
+	want := []string{"get:parent", "tag:parent->fork-child", "untag-uid:fork-child", "get:parent"}
 	if !reflect.DeepEqual(m.calls, want) {
 		t.Fatalf("calls=%v want the reserved tag released %v", m.calls, want)
 	}
@@ -1267,7 +1297,7 @@ func TestFailedTagRetainsCauseWhenParentIsGoneOrSuperseded(t *testing.T) {
 			if msg := err.Error(); strings.Contains(msg, substrateText) || !strings.Contains(msg, `the tag of parent "parent" failed`) {
 				t.Fatalf("err=%q, want the failed tag of parent named without the tag error's text", msg)
 			}
-			wantCalls := []string{"get:parent", "tag:parent->fork-child", "untag:fork-child", "get:parent"}
+			wantCalls := []string{"get:parent", "tag:parent->fork-child", "untag-uid:fork-child", "get:parent"}
 			if !reflect.DeepEqual(m.calls, wantCalls) {
 				t.Fatalf("calls=%v want %v", m.calls, wantCalls)
 			}
@@ -1318,7 +1348,7 @@ func TestForkRefusalsOmitControlClientText(t *testing.T) {
 			m.resumeErr = fmt.Errorf("%w: space/child: rpc error: code = NotFound desc = %s", substrate.ErrActorNotFound, substrateText)
 			return m.resumeErr
 		}},
-		{name: "clone replaced before its resume", want: api.ErrComputeBusy, setup: func(m *mockCloner) error {
+		{name: "clone replaced before its resume", want: nil, setup: func(m *mockCloner) error {
 			m.afterClone = func(name string) { replace(m, name) }
 			m.resumeErr = errors.New("rpc error: code = Internal desc = " + substrateText)
 			return m.resumeErr
@@ -1330,7 +1360,7 @@ func TestForkRefusalsOmitControlClientText(t *testing.T) {
 			_, err := newMemoryBackend(m).Fork(context.Background(),
 				api.SnapshotRef{Local: "parent", ExternalURI: "snap-parent-1", Memory: true},
 				api.ForkOpts{ChildSessionUID: "child"})
-			if !errors.Is(err, tc.want) || !errors.Is(err, injected) {
+			if (tc.want != nil && !errors.Is(err, tc.want)) || !errors.Is(err, injected) {
 				t.Fatalf("err=%v, want %v retaining %v", err, tc.want, injected)
 			}
 			if strings.Contains(err.Error(), substrateText) {
@@ -1356,7 +1386,7 @@ func TestTagThatAlreadyExistsIsNotDeleted(t *testing.T) {
 	if !errors.Is(err, substrate.ErrTagExists) {
 		t.Fatalf("err=%v want ErrTagExists", err)
 	}
-	if slices.Contains(m.calls, "untag:fork-child") {
+	if slices.Contains(m.calls, "untag:fork-child") || slices.Contains(m.calls, "untag-uid:fork-child") {
 		t.Fatalf("calls=%v deleted a tag this fork did not create", m.calls)
 	}
 }
@@ -1375,7 +1405,7 @@ func TestForkTearsDownACloneThatIsNotRunning(t *testing.T) {
 	}
 	want := []string{
 		"get:parent", "tag:parent->fork-child", "get:parent", "clone:child:from=fork-child", "resume:child",
-		"suspend:child", "delete:child", "untag:fork-child",
+		"delete-uid:child", "untag-uid:fork-child",
 	}
 	if !reflect.DeepEqual(m.calls, want) {
 		t.Fatalf("calls=%v want the stranded clone torn down %v", m.calls, want)
@@ -1405,22 +1435,21 @@ func TestForkRefusesACloneReplacedBeforeItsResume(t *testing.T) {
 		wantLeft   bool // the actor under the child's name is the replacement, untouched
 	}{
 		{name: "replaced, then resumed: refused, replacement left", afterClone: replace,
-			wantCalls: append(slices.Clone(head), "untag:fork-child"), wantBusy: true,
+			wantCalls: append(slices.Clone(head), "delete-uid:child"), wantBusy: true,
 			wantMsg: "replacement may have been woken by this fork's resume and is left running", wantLeft: true},
 		{name: "replaced, then the resume fails: refused, replacement left", afterClone: replace, resumeErr: resumeFailed,
-			wantCalls: append(slices.Clone(head), "get:child", "untag:fork-child"), wantBusy: true, wantErr: resumeFailed,
-			wantMsg: "the replacement was left in place", wantLeft: true},
+			wantCalls: append(slices.Clone(head), "delete-uid:child"), wantErr: resumeFailed,
+			wantMsg: "exact cleanup did not release all resources", wantLeft: true},
 		{name: "deleted: refused, tag released", afterClone: func(m *mockCloner, name string) { m.delete(name) },
-			resumeErr: notFound, wantCalls: append(slices.Clone(head), "get:child", "untag:fork-child"), wantBusy: true,
-			wantErr: notFound, wantMsg: "was deleted between its create and resume"},
+			resumeErr: notFound, wantCalls: append(slices.Clone(head), "delete-uid:child", "untag-uid:fork-child"), wantBusy: true,
+			wantErr: notFound, wantMsg: "resume cloned actor"},
 		{name: "resume fails on the clone: the clone is torn down", resumeErr: resumeFailed,
-			wantCalls: append(slices.Clone(head), "get:child", "suspend:child", "delete:child", "untag:fork-child"), wantErr: resumeFailed},
-		{name: "the cleanup read fails: nothing is touched",
-			afterClone: func(m *mockCloner, _ string) { m.getErr = errRead }, resumeErr: resumeFailed,
-			wantCalls: append(slices.Clone(head), "get:child"), wantErr: resumeFailed, wantMsg: "were left in place"},
-		{name: "a clone reported without a UID is torn down before its resume", noUID: true,
-			wantCalls: []string{"get:parent", "tag:parent->fork-child", "get:parent", "clone:child:from=fork-child",
-				"suspend:child", "delete:child", "untag:fork-child"}, wantMsg: "reported no actor UID"},
+			wantCalls: append(slices.Clone(head), "delete-uid:child", "untag-uid:fork-child"), wantErr: resumeFailed},
+		{name: "the exact delete fails: tag remains blocked",
+			afterClone: func(m *mockCloner, _ string) { m.exactActorErr = errRead }, resumeErr: resumeFailed,
+			wantCalls: append(slices.Clone(head), "delete-uid:child"), wantErr: resumeFailed, wantMsg: "exact cleanup did not release all resources"},
+		{name: "a clone reported without a UID is retained and not resumed", noUID: true,
+			wantCalls: slices.Clone(head[:len(head)-1]), wantMsg: "reported no actor UID"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newClonerWithSuspendedParent()
@@ -1443,7 +1472,7 @@ func TestForkRefusesACloneReplacedBeforeItsResume(t *testing.T) {
 			if !reflect.DeepEqual(m.calls, tc.wantCalls) {
 				t.Errorf("calls=%v want %v", m.calls, tc.wantCalls)
 			}
-			if got := errors.Is(err, substrate.ErrActorBusy) && errors.Is(err, api.ErrComputeBusy); got != tc.wantBusy {
+			if got := errors.Is(err, api.ErrComputeBusy); got != tc.wantBusy {
 				t.Errorf("err=%v: retryable busy=%v want %v", err, got, tc.wantBusy)
 			}
 			if errors.Is(err, api.ErrMemoryStateLost) {
@@ -1460,7 +1489,7 @@ func TestForkRefusesACloneReplacedBeforeItsResume(t *testing.T) {
 					t.Errorf("actor under the child's name has UID %q, want the replacement %q (clone %q) left in place",
 						m.uids["child"], replacementUID, cloneUID)
 				}
-				if !strings.Contains(err.Error(), cloneUID) || !strings.Contains(err.Error(), replacementUID) {
+				if tc.resumeErr == nil && (!strings.Contains(err.Error(), cloneUID) || !strings.Contains(err.Error(), replacementUID)) {
 					t.Errorf("err=%q want it to name the clone %q and the replacement %q", err, cloneUID, replacementUID)
 				}
 			}
@@ -1486,7 +1515,7 @@ func (m *mockControl) delete(name string) {
 // Cleanup bound to that same context would do nothing in exactly that case, so it must be detached.
 func TestForkCleanupSurvivesACancelledCaller(t *testing.T) {
 	m := newClonerWithSuspendedParent()
-	m.cloneErr = errors.New("deadline exceeded")
+	m.resumeErr = errors.New("deadline exceeded")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := newMemoryBackend(m).Fork(ctx,
@@ -1496,7 +1525,7 @@ func TestForkCleanupSurvivesACancelledCaller(t *testing.T) {
 	}
 	// The mock refuses any call carrying a cancelled context, so recording this proves the release
 	// did NOT inherit the caller's context.
-	if !slices.Contains(m.calls, "untag:fork-child") {
+	if !slices.Contains(m.calls, "delete-uid:child") || !slices.Contains(m.calls, "untag-uid:fork-child") {
 		t.Fatalf("cleanup must run on a detached context, calls=%v", m.calls)
 	}
 }
@@ -2548,7 +2577,7 @@ func TestForkRefusesACloneThatLostTheParentRAM(t *testing.T) {
 	if msg := err.Error(); !strings.Contains(msg, "tears the clone down") || strings.Contains(msg, "left running") {
 		t.Fatalf("refusal %q must say the fork tears the clone down", err)
 	}
-	if _, ok := m.actors["child"]; ok || !slices.Contains(m.calls, "untag:fork-child") {
+	if _, ok := m.actors["child"]; ok || !slices.Contains(m.calls, "untag-uid:fork-child") {
 		t.Fatalf("refused clone was not torn down: calls=%v", m.calls)
 	}
 }
@@ -3327,11 +3356,11 @@ func TestForkRefusesACloneThatHoldsItsOwnCapture(t *testing.T) {
 		}},
 		{name: "captured, and the teardown is refused busy", refused: heldText, stuck: true, afterClone: func(m *mockCloner, name string) {
 			captured(m, name)
-			m.suspendErr = fmt.Errorf("%w: rpc error: code = Aborted desc = lease held", substrate.ErrActorBusy)
+			m.exactActorErr = fmt.Errorf("%w: rpc error: code = Aborted desc = lease held", substrate.ErrActorBusy)
 		}},
 		{name: "captured, and the clone is deleted before the teardown", refused: heldText, gone: true, afterClone: func(m *mockCloner, name string) {
 			captured(m, name)
-			m.suspendErr = fmt.Errorf("deleted: %w", substrate.ErrActorNotFound)
+			m.beforeDeleteUID = m.delete
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3417,11 +3446,11 @@ func TestForkRefusesACloneThatHoldsItsOwnCapture(t *testing.T) {
 				t.Fatalf("the log names a snapshot URI: %s", logs)
 			}
 			if tc.stuck {
-				if want := append(slices.Clone(head), "suspend:child"); !reflect.DeepEqual(m.calls, want) {
+				if want := append(slices.Clone(head), "delete-uid:child"); !reflect.DeepEqual(m.calls, want) {
 					t.Fatalf("calls=%v want %v", m.calls, want)
 				}
 				if _, ok := m.actors["child"]; !ok {
-					t.Fatal("the clone is gone although its teardown's suspend was refused")
+					t.Fatal("the clone is gone although its exact deletion was refused")
 				}
 				if !strings.Contains(err.Error(), "the fork creates no child, but tearing the clone down failed") || !strings.Contains(err.Error(), `"fork-child"`) ||
 					!strings.Contains(err.Error(), "(actor_busy)") || strings.Contains(err.Error(), "tears the clone down") {
@@ -3432,19 +3461,15 @@ func TestForkRefusesACloneThatHoldsItsOwnCapture(t *testing.T) {
 				if strings.Contains(err.Error(), "lease held") {
 					t.Fatalf("refusal %q carries the teardown's ControlClient text", err)
 				}
-				if !strings.Contains(logs, `"msg":"failed to tear down a refused fork clone"`) || !strings.Contains(logs, `"tag":"fork-child"`) {
+				if !strings.Contains(logs, `"msg":"failed to release a fork resource"`) || !strings.Contains(logs, `"resource":"child"`) {
 					t.Fatalf("the failed teardown was not logged for operators: %s", logs)
 				}
 				return
 			}
-			if strings.Contains(err.Error(), "tearing the clone down failed") || strings.Contains(logs, "failed to tear down") {
+			if strings.Contains(err.Error(), "tearing the clone down failed") || strings.Contains(logs, "failed to release a fork resource") {
 				t.Fatalf("refusal %q reports a failed teardown: %s", err, logs)
 			}
-			want := append(slices.Clone(head), "suspend:child", "delete:child", "untag:fork-child")
-			if tc.gone {
-				m.delete("child") // what the other caller did; the mock reports NotFound from suspendErr only
-				want = append(slices.Clone(head), "suspend:child", "untag:fork-child")
-			}
+			want := append(slices.Clone(head), "delete-uid:child", "untag-uid:fork-child")
 			if !reflect.DeepEqual(m.calls, want) {
 				t.Fatalf("calls=%v want the clone torn down %v", m.calls, want)
 			}

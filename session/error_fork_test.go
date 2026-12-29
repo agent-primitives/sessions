@@ -25,7 +25,7 @@ type failedForkWithRollback struct {
 	cause             error
 	cancel            context.CancelFunc
 	cancelAtFailure   bool
-	forks, stops      int
+	forks, releases   int
 	cleanupContextErr error
 }
 
@@ -62,14 +62,23 @@ func (b *failedForkWithRollback) Fork(ctx context.Context, ref api.SnapshotRef, 
 		}
 		return api.Incarnation{}, b.cause
 	}
-	return b.Backend.Fork(ctx, ref, opts)
+	in, err := b.Backend.Fork(ctx, ref, opts)
+	if err == nil {
+		in.Cleanup, err = api.NewCleanupEvidence([]api.CleanupResource{{Reference: opts.ChildSessionUID, UID: "first"}})
+	}
+	return in, err
 }
 
-func (b *failedForkWithRollback) Stop(ctx context.Context, in api.Incarnation) error {
-	b.stops++
+func (*failedForkWithRollback) CleanupKey() string { return "test" }
+func (*failedForkWithRollback) CleanupResources(_ api.CleanupOperation, uid string) []api.CleanupResource {
+	return []api.CleanupResource{{Reference: uid}}
+}
+
+func (b *failedForkWithRollback) ReleaseResource(ctx context.Context, _ string, _ api.CleanupResource) error {
+	b.releases++
 	b.cancel()
 	b.cleanupContextErr = ctx.Err()
-	return b.Backend.Stop(ctx, in)
+	return nil
 }
 
 // The first child exists before the second fails. Cancellation during its real rollback
@@ -113,8 +122,8 @@ func TestForkFailureClassificationPrecedesRollback(t *testing.T) {
 					t.Fatalf("primary details=%v", details)
 				}
 			}
-			if backend.forks != 2 || backend.stops != 1 || backend.cleanupContextErr != nil {
-				t.Fatalf("rollback: forks=%d stops=%d context=%v", backend.forks, backend.stops, backend.cleanupContextErr)
+			if backend.forks != 2 || backend.releases != 1 || backend.cleanupContextErr != nil {
+				t.Fatalf("rollback: forks=%d releases=%d context=%v", backend.forks, backend.releases, backend.cleanupContextErr)
 			}
 			if head, err := store.Session("parent").Head(); err != nil || head != 0 {
 				t.Fatalf("failed stateless fork changed parent: head=%d err=%v", head, err)
@@ -156,8 +165,8 @@ func TestForkKeepsPrimaryFailureWhenDeadlineLapsesInTeardown(t *testing.T) {
 					liveAtFailure = ctx.Err() == nil
 					return primary
 				}
-				// The child's teardown suspends it first, and outlasts the caller's deadline.
-				ctl.onSuspend = func(string) { <-ctx.Done() }
+				// The child's exact deletion outlasts the caller's deadline.
+				ctl.onDeleteUID = func(string) { <-ctx.Done() }
 				desc, err := echoagent.Harness{}.Describe(t.Context())
 				if err != nil {
 					t.Fatal(err)

@@ -1085,7 +1085,7 @@ How the session layer uses it:
   that time is refused the same way, before it fences or snapshots anything, so it can neither fail
   the first fork's SUSPEND record nor replace its snapshot; a fork that arrives while a `Suspend`
   runs is refused too. A fan-out that fails partway releases the parent's checkpoint mark before
-  attempting to stop any successfully cloned children.
+  attempting exact release for any successfully cloned children.
 
 Constraints inherited from substrate, enforced or surfaced rather than papered over:
 
@@ -1106,7 +1106,8 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   another host; this check is what catches those.
 - The backend takes one tag per child (`fork-<child-uid>`, atespace-scoped). Each tag owns a full
   copy of the snapshot, and a child borrows its tag's copy until its own first suspend, so the tag
-  lives as long as the child and `Stop` tries to delete it after deleting the child.
+  is retained on failed forks until exact release acknowledges the borrower. Legacy explicit
+  `Stop` is unchanged and is not used for fork rollback.
 - A clone requires the snapshot's **exact source `ActorTemplate`**, and templates with external
   volumes are rejected.
 - A memory clone reflects the parent's RAM **now**, so it can only realize a fork at the log head.
@@ -1122,11 +1123,13 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   UID from `CreateActor`'s response, and `Fork` refuses a `ResumeActor` that reports another one
   with `substrate.ErrActorBusy` (`ABORTED`), since the clone was deleted, and maybe replaced under
   its name, while it was `SUSPENDED`. That replacement may have been woken by this fork's resume
-  and is left running, not suspended or deleted. When the resume fails, the backend reads the
-  child's name before it cleans up: it tears down only the actor with the clone's UID (the resume's
-  error stands), releases just the tag when the name is gone or holds another actor (`ABORTED`
-  too), and touches nothing when the read fails. `Stop` suspends and deletes by name, so an actor
-  created between that read and the delete is not protected.
+  and is left running, not suspended or deleted. When the resume fails, the backend sends the
+  clone UID from creation as a delete precondition, with no cleanup read or suspend. The resume
+  error stands. The tag is retained if the actor delete cannot acknowledge release, including
+  UID mismatch. An uncertain clone create likewise retains its tag. Tag deletion also requires
+  the UID from creation. The adapter acknowledges RPC success or only a direct `NOT_FOUND` with
+  the pinned API's exact `Actor <atespace>/<name> not found` or `Tag <atespace>/<name> not found`
+  message for that request; other errors remain unresolved.
 - A clone the resume reports holding a capture of its own, from another caller that resumed and
   captured it while it was `SUSPENDED`, is `substrate.ErrActorBusy` (`ABORTED`) too, logged at
   `WARN` and torn down the same way; a retry clones a new child
@@ -1134,9 +1137,9 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
 - A control client without the Tag APIs does not satisfy the optional `SnapshotCloner` interface; a
   stateful fork there fails loudly rather than degrading to a lossy replay-fork.
 - Sessions publishes the child batch only after every clone and child journal is ready. On a
-  synchronous fan-out failure, the host calls `Runtime.Stop` by name on a best-effort basis,
-  only for children whose runtime `Fork` succeeded, even when the runtime records actor and tag
-  UIDs. Substrate's `Stop` does not check the actor UID. The host keeps the failed child's
+  synchronous fan-out failure, the host attempts exact release for successful children with
+  matching plan and UID evidence (confirmed if tracked). It releases borrowers before their
+  dependencies, with a detached budget per child and no fallback to `Stop`. The host keeps
   recorded claims and any unresolved attempts for reconciliation. SQLite can discard the
   reservation after a verified first-call busy refusal with no child effects. Otherwise failed
   batches stay hidden and the host attempts to tombstone them. If that write fails, the rows stay
@@ -1156,7 +1159,7 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   no local stream. Suspend likewise refuses overlap with a turn.
   Fork holds shared deletion admission through checkpoint and fan-out. Once all copies are ready,
   Delete can commit before child publication without invalidating the batch. Failed fan-out releases
-  the checkpoint before rollback, allowing new parent turns during the stop attempts.
+  the checkpoint before rollback, allowing new parent turns during exact release.
   Independent Registries or hosts are outside
   this local admission. A fork that mints its fence and then aborts on the re-check still supersedes
   the writer that beat it even though it gives up. Closing that needs a read-only fence

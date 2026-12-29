@@ -273,10 +273,19 @@ func (e CleanupEvidence) Resources() []CleanupResource {
 
 // ResourceCleanupRuntime opts a backend with dedicated resources into identity-bearing cleanup
 // records. CleanupKey identifies the control-plane configuration; CleanupResources returns the
-// complete, UID-empty plan before I/O. Releasing recorded resources is not part of this interface yet.
+// complete, UID-empty plan before I/O.
 type ResourceCleanupRuntime interface {
 	CleanupKey() string
 	CleanupResources(CleanupOperation, string) []CleanupResource
+}
+
+// ResourceReleaseRuntime optionally releases one resource from a cleanup plan by exact provider
+// UID. The caller establishes ownership and honors borrower ordering. Nil acknowledges deletion
+// or authoritative absence on that exact request. Other results leave the resource unresolved;
+// implementations must never fall back to a name-only mutation.
+type ResourceReleaseRuntime interface {
+	ResourceCleanupRuntime
+	ReleaseResource(ctx context.Context, cleanupKey string, resource CleanupResource) error
 }
 
 // SnapshotKind selects local (warm/pause) vs external (cold/suspend) storage.

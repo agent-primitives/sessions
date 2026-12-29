@@ -220,9 +220,10 @@ type SessionsClient interface {
 	// harness, which only forks at the head, first checkpoints the parent once for the whole fan-out
 	// (it suspends, and a SUSPEND event lands on its chain) and clones every child from that
 	// snapshot. If the fan-out then fails, the checkpoint is not rolled back and the parent is not
-	// resumed automatically. A pending approval keeps it parked, and a turn can run on it while the
-	// failed children are stopped. A retry must fork at the new head (at_seq <= 0, or the new head's
-	// seq). Absent an existing checkpoint mark, a REQUIRES_MEMORY_SNAPSHOT Fork returns ABORTED
+	// resumed automatically. A pending approval keeps it parked, and a turn can run on it while
+	// the host attempts exact-UID release of failed batch resources it can prove it owns. A retry
+	// must fork at the new head (at_seq <= 0, or the new head's seq). Absent an existing checkpoint
+	// mark, a REQUIRES_MEMORY_SNAPSHOT Fork returns ABORTED
 	// (SESSION_BUSY) when a locally active parent turn or its pre-journal preparation holds operation
 	// admission, without canceling it; if the latest turn is incomplete and recovery may run it again,
 	// Fork returns FAILED_PRECONDITION (CHECKPOINT_INCOMPLETE_TURN) before checkpoint side effects. A
@@ -558,9 +559,10 @@ type SessionsServer interface {
 	// harness, which only forks at the head, first checkpoints the parent once for the whole fan-out
 	// (it suspends, and a SUSPEND event lands on its chain) and clones every child from that
 	// snapshot. If the fan-out then fails, the checkpoint is not rolled back and the parent is not
-	// resumed automatically. A pending approval keeps it parked, and a turn can run on it while the
-	// failed children are stopped. A retry must fork at the new head (at_seq <= 0, or the new head's
-	// seq). Absent an existing checkpoint mark, a REQUIRES_MEMORY_SNAPSHOT Fork returns ABORTED
+	// resumed automatically. A pending approval keeps it parked, and a turn can run on it while
+	// the host attempts exact-UID release of failed batch resources it can prove it owns. A retry
+	// must fork at the new head (at_seq <= 0, or the new head's seq). Absent an existing checkpoint
+	// mark, a REQUIRES_MEMORY_SNAPSHOT Fork returns ABORTED
 	// (SESSION_BUSY) when a locally active parent turn or its pre-journal preparation holds operation
 	// admission, without canceling it; if the latest turn is incomplete and recovery may run it again,
 	// Fork returns FAILED_PRECONDITION (CHECKPOINT_INCOMPLETE_TURN) before checkpoint side effects. A

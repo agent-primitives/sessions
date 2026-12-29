@@ -149,9 +149,19 @@ func (l *lifecycleControl) SuspendActor(_ context.Context, in *atepb.SuspendActo
 func (l *lifecycleControl) DeleteActor(_ context.Context, in *atepb.DeleteActorRequest, _ ...grpc.CallOption) (*atepb.Actor, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.record("delete:" + in.GetActor().GetName())
-	delete(l.actors, in.GetActor().GetName())
-	delete(l.completed, in.GetActor().GetName())
+	name := in.GetActor().GetName()
+	if uid := in.GetOptions().GetUid(); uid != "" {
+		l.record("delete-uid:" + name)
+		if a := l.actors[name]; a == nil {
+			return nil, status.Errorf(codes.NotFound, "Actor %s/%s not found", in.GetActor().GetAtespace(), name)
+		} else if uid != a.GetMetadata().GetUid() {
+			return nil, status.Error(codes.Aborted, "actor UID mismatch")
+		}
+	} else {
+		l.record("delete:" + name)
+	}
+	delete(l.actors, name)
+	delete(l.completed, name)
 	return &atepb.Actor{}, nil
 }
 
@@ -182,14 +192,25 @@ func (l *lifecycleControl) CreateTag(_ context.Context, in *atepb.CreateTagReque
 		return nil, status.Errorf(codes.FailedPrecondition, "Actor %s holds no snapshot", tg.GetSourceActor().GetName())
 	}
 	l.tags[tg.GetMetadata().GetName()] = uri
+	tg.Metadata.Uid = "uid-" + tg.GetMetadata().GetName()
 	return tg, nil
 }
 
 func (l *lifecycleControl) DeleteTag(_ context.Context, in *atepb.DeleteTagRequest, _ ...grpc.CallOption) (*atepb.Tag, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.record("untag:" + in.GetTag().GetName())
-	delete(l.tags, in.GetTag().GetName())
+	name := in.GetTag().GetName()
+	if uid := in.GetOptions().GetUid(); uid != "" {
+		l.record("untag-uid:" + name)
+		if _, ok := l.tags[name]; !ok {
+			return nil, status.Errorf(codes.NotFound, "Tag %s/%s not found", in.GetTag().GetAtespace(), name)
+		} else if uid != "uid-"+name {
+			return nil, status.Error(codes.Aborted, "tag UID mismatch")
+		}
+	} else {
+		l.record("untag:" + name)
+	}
+	delete(l.tags, name)
 	return &atepb.Tag{}, nil
 }
 
@@ -709,7 +730,7 @@ func TestForkOfACloneThatHoldsItsOwnCaptureIsRefusedOverTheAdapter(t *testing.T)
 				t.Fatalf("refusal %q must name the clone %q, say %q and not %q, say it is torn down, and name no snapshot URI",
 					err, cloneUID, tc.says, tc.not)
 			}
-			want := []string{"tag:parent->fork-child", "create:child", "resume:child", "suspend:child", "delete:child", "untag:fork-child"}
+			want := []string{"tag:parent->fork-child", "create:child", "resume:child", "delete-uid:child", "untag-uid:fork-child"}
 			if !reflect.DeepEqual(ctl.calls, want) {
 				t.Fatalf("calls=%v\nwant %v", ctl.calls, want)
 			}

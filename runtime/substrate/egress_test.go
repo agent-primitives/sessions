@@ -492,7 +492,7 @@ func TestFailedFreshNilEgressPolicy(t *testing.T) {
 			t.Fatalf("err=%v want the install error", err)
 		}
 		wantCalls(t, c.calls, []string{"get:parent", "tag:parent->fork-child", "get:parent", "clone:child:from=fork-child", "egress:child",
-			"get:child", "suspend:child", "delete:child", "untag:fork-child"})
+			"delete-uid:child", "untag-uid:fork-child"})
 	})
 }
 
@@ -799,7 +799,7 @@ func TestForkCloneInstallsEgressPolicyBeforeResume(t *testing.T) {
 // the host has not recorded the child, so the policy is not this backend's, and the actor under the
 // name may no longer be the clone, which a policy call cannot tell. Nothing is written and nothing
 // is resumed. The clone, if it is still this fork's, is torn down with its policy; a replacement is
-// left as it is and only the tag is released. The refusal is retryable and keeps the client's text
+// left as it is and the UID conflict keeps its tag unresolved. The refusal is retryable and keeps the client's text
 // out.
 func TestForkCloneRefusesAPolicyCreatedFirst(t *testing.T) {
 	head := []string{"get:parent", "tag:parent->fork-child", "get:parent", "clone:child:from=fork-child", "egress:child"}
@@ -816,7 +816,7 @@ func TestForkCloneRefusesAPolicyCreatedFirst(t *testing.T) {
 		if !strings.Contains(err.Error(), "install egress policy on actor space/child: the fork's clone already had a policy") {
 			t.Fatalf("err=%q does not say the clone already had a policy", err)
 		}
-		wantCalls(t, c.calls, append(slices.Clone(head), "get:child", "suspend:child", "delete:child", "untag:fork-child"))
+		wantCalls(t, c.calls, append(slices.Clone(head), "delete-uid:child", "untag-uid:fork-child"))
 	})
 	t.Run("replacement left untouched", func(t *testing.T) {
 		c := newEgressCloner()
@@ -829,10 +829,10 @@ func TestForkCloneRefusesAPolicyCreatedFirst(t *testing.T) {
 			c.beforeCreate = nil
 		}
 		err := forkMemory(newMemoryBackend(c, staticPolicy().option()), context.Background())
-		if !errors.Is(err, substrate.ErrActorBusy) || !errors.Is(err, substrate.ErrEgressPolicyExists) || !strings.Contains(err.Error(), "the replacement was left in place") {
+		if !errors.Is(err, substrate.ErrActorBusy) || !errors.Is(err, substrate.ErrEgressPolicyExists) || !strings.Contains(err.Error(), "exact cleanup did not release all resources") {
 			t.Fatalf("err=%v want ErrActorBusy for a replaced clone, retaining the create's conflict", err)
 		}
-		wantCalls(t, c.calls, append(slices.Clone(head), "get:child", "untag:fork-child"))
+		wantCalls(t, c.calls, append(slices.Clone(head), "delete-uid:child"))
 		if c.uid("child") != replacement || c.statusOf("child") != substrate.StatusSuspended {
 			t.Fatalf("replacement uid=%s status=%v, want %s left SUSPENDED", c.uid("child"), c.statusOf("child"), replacement)
 		}
@@ -870,12 +870,11 @@ func TestForkRefusesAnUninstallablePolicyBeforeTagging(t *testing.T) {
 }
 
 // A failed install on a fork's clone tears the clone down without resuming it: the clone is deleted
-// before its tag is released, since it borrows the tag's snapshot. When the clone cannot be read
-// for cleanup both are left in place; when it is gone only the tag is released and the fork is
-// retryable.
+// before its tag is released, since it borrows the tag's snapshot. An unresolved exact delete
+// blocks the tag; an acknowledgement of absence permits releasing it.
 func TestForkCloneEgressInstallFailure(t *testing.T) {
 	head := []string{"get:parent", "tag:parent->fork-child", "get:parent", "clone:child:from=fork-child", "egress:child"}
-	teardown := []string{"get:child", "suspend:child", "delete:child", "untag:fork-child"}
+	teardown := []string{"delete-uid:child", "untag-uid:fork-child"}
 	denied := errors.New("rpc error: code = PermissionDenied")
 	t.Run("clone torn down", func(t *testing.T) {
 		c := newEgressCloner()
@@ -886,15 +885,15 @@ func TestForkCloneEgressInstallFailure(t *testing.T) {
 		}
 		wantCalls(t, c.calls, append(slices.Clone(head), teardown...))
 	})
-	t.Run("clone unreadable is left in place", func(t *testing.T) {
+	t.Run("unresolved delete leaves its tag in place", func(t *testing.T) {
 		c := newEgressCloner()
 		c.createErr = denied
-		c.beforeCreate = func(string) { c.getErr = errors.New("unavailable") }
+		c.exactActorErr = errors.New("unavailable")
 		err := forkMemory(newMemoryBackend(c, staticPolicy().option()), context.Background())
-		if !errors.Is(err, denied) || !strings.Contains(err.Error(), "were left in place") {
+		if !errors.Is(err, denied) || !strings.Contains(err.Error(), "exact cleanup did not release all resources") {
 			t.Fatalf("err=%v want the install error saying the clone and tag were left", err)
 		}
-		wantCalls(t, c.calls, append(slices.Clone(head), "get:child"))
+		wantCalls(t, c.calls, append(slices.Clone(head), "delete-uid:child"))
 	})
 	t.Run("busy install keeps the client's text out", func(t *testing.T) {
 		c := newEgressCloner()
@@ -910,10 +909,10 @@ func TestForkCloneEgressInstallFailure(t *testing.T) {
 		c := newEgressCloner()
 		c.beforeCreate = func(name string) { c.delete(name) }
 		err := forkMemory(newMemoryBackend(c, staticPolicy().option()), context.Background())
-		if !errors.Is(err, substrate.ErrActorBusy) || !errors.Is(err, substrate.ErrActorNotFound) {
-			t.Fatalf("err=%v want ErrActorBusy wrapping the install's not found", err)
+		if !errors.Is(err, substrate.ErrActorNotFound) {
+			t.Fatalf("err=%v want the install's not found", err)
 		}
-		wantCalls(t, c.calls, append(slices.Clone(head), "get:child", "untag:fork-child"))
+		wantCalls(t, c.calls, append(slices.Clone(head), teardown...))
 	})
 	t.Run("caller cancelled during the install", func(t *testing.T) {
 		c := newEgressCloner()
@@ -924,7 +923,7 @@ func TestForkCloneEgressInstallFailure(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err=%v want context.Canceled", err)
 		}
-		// Suspend, delete and untag refuse a cancelled context, so seeing them proves the cleanup
+		// Both exact deletes refuse a cancelled context, so seeing them proves the cleanup
 		// ran detached from the caller.
 		wantCalls(t, c.calls, append(slices.Clone(head), teardown...))
 	})
@@ -1605,7 +1604,7 @@ func TestFreshNilEgressPolicyClearsAnotherWritersPolicy(t *testing.T) {
 			t.Fatalf("err=%v want ErrActorBusy", err)
 		}
 		wantCalls(t, c.calls, []string{"get:parent", "tag:parent->fork-child", "get:parent", "clone:child:from=fork-child",
-			"egress:child", "get:child", "suspend:child", "delete:child", "untag:fork-child"})
+			"egress:child", "delete-uid:child", "untag-uid:fork-child"})
 	})
 }
 

@@ -1700,7 +1700,7 @@ func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, pare
 		return err
 	}
 	// Validate the entire fan-out before checkpointing or provisioning. A refused target
-	// must not alter its parent or earlier siblings, or trigger rollback Stop.
+	// must not alter its parent or earlier siblings, or trigger rollback.
 	for _, child := range children {
 		if err := eventlog.CheckWritable(child.Log); err != nil {
 			return fmt.Errorf("placement: fork child %q: %w", child.UID, err)
@@ -1741,12 +1741,12 @@ func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, pare
 	}
 	// Roll back only successful children from this fan-out. Failed calls may leave unknown
 	// resources, so keep their recorded claims for reconciliation instead of stopping by name.
-	created := make([]string, 0, len(children))
+	created := make([]forkAllocation, 0, len(children))
 	abort := func(err error) error {
 		// Release the parent first. Nothing in the teardown reads it, and holding the mark through
-		// up to MaxForkChildren × rollbackTimeout of Stops would refuse its turns for that long.
+		// up to MaxForkChildren × rollbackTimeout of releases would refuse its turns for that long.
 		release()
-		p.rollbackFork(ctx, created)
+		p.rollbackFork(ctx, cleanupKey, created)
 		return err
 	}
 	for i, child := range children {
@@ -1778,17 +1778,17 @@ func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, pare
 		}
 		if effectErr != nil {
 			// Classify the runtime failure before rollback, not a later journal refusal. The backend
-			// already tore down what it created for this child.
+			// handles its own best-effort compensation for this child.
 			primary := allocationStartError(ctx, effectErr)
 			if confirmErr != nil {
 				primary = errors.Join(primary, confirmErr)
 			}
 			return abort(primary)
 		}
-		created = append(created, child.UID)
 		if confirmErr != nil {
 			return abort(confirmErr)
 		}
+		created = append(created, forkAllocation{plan: plans[i], evidence: inc.Cleanup})
 		_, copyFinished := observability.BeginDebug(ctx, p.logger, "placement", "copy_fork_log",
 			"parent_session_uid", parentUID,
 			"child_session_uid", child.UID,
@@ -1814,35 +1814,6 @@ func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, pare
 	}
 	return nil
 }
-
-// rollbackFork best-effort destroys the incarnations an aborted fan-out already provisioned. Each
-// child gets its OWN budget: a Stop streams a full RAM+disk image to durable storage, so one shared
-// deadline across a wide fan-out would expire partway and strand the tail — the same failure the
-// detached context exists to prevent, just moved further down the list.
-//
-// The budget is detached from the caller's context because the likeliest cause of a mid-fan-out
-// failure is the caller's deadline expiring, which is precisely when a rollback inheriting that
-// context would reclaim nothing. Errors are ignored: the fork is failing regardless, and a stuck
-// child must not mask the original cause.
-//
-// The cost of per-child budgets is that a wedged control plane parks this goroutine for up to
-// MaxForkChildren × rollbackTimeout. Shared deletion admission stays held through fan-out
-// rollback, but not after the children have their own copies; no database handle is held. An overall
-// cap tight enough to matter would abandon the tail, stranding the workers this exists to reclaim.
-func (p *Placer) rollbackFork(ctx context.Context, childUIDs []string) {
-	for _, uid := range childUIDs {
-		p.stopOrphan(ctx, uid)
-	}
-}
-
-func (p *Placer) stopOrphan(ctx context.Context, uid string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
-	defer cancel()
-	_ = p.backend.Stop(ctx, api.Incarnation{ID: uid})
-}
-
-// rollbackTimeout bounds the best-effort teardown of ONE child of a failed fan-out.
-const rollbackTimeout = 30 * time.Second
 
 // forkSource produces the SnapshotRef the child is forked from, and a release func the caller must
 // call once every child is cloned (it is idempotent, and a no-op for a stateless fork).

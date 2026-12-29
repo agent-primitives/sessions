@@ -1526,15 +1526,18 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	fenceFinished(nil)
 	inc.FenceToken = fence
 	if sourceBound {
-		if err := reconcileSource.requireUnchanged(log); err != nil {
-			reconcileBlocked = true
-			return err
-		}
-	}
-	if canReconcile {
 		// A peer that fenced during the dial may have written nothing yet. Stop before recovery, which
-		// can call the model again before its first append is refused.
-		if err := requireCurrentFence(fences, fence); err != nil {
+		// can call the model again before its first append is refused. Read the fence first but report
+		// the source first, so that a peer that also wrote is always a conflict.
+		var fenceErr error
+		if canReconcile {
+			fenceErr = requireCurrentFence(fences, fence)
+		}
+		err := reconcileSource.requireUnchanged(log)
+		if err == nil {
+			err = fenceErr
+		}
+		if err != nil {
 			reconcileBlocked = true
 			return err
 		}

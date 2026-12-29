@@ -740,6 +740,30 @@ func TestResumeSupersededDuringDialCallsNoModel(t *testing.T) {
 	}
 }
 
+// A peer that fences and writes while this Resume checks its claim is reported as the conflict it is,
+// not as a bare fence.
+func TestResumeReportsPeerWriteBeforePeerFence(t *testing.T) {
+	base := eventlog.New()
+	seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+	head, reads := base.Head(), 0
+	log := &fenceHookStore{Store: eventlog.AsStore(base), beforeRead: func() {
+		if reads++; reads != 2 { // the first read is before Restore, the second checks the claim after the dial
+			return
+		}
+		if _, err := base.Append(head, base.NewFence(), suspendEvent); err != nil {
+			t.Error(err)
+		}
+	}}
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return echoagent.Harness{}, func() error { return nil }, nil
+	}))
+	err := p.Resume(t.Context(), log, "s")
+	if !errors.Is(err, eventlog.ErrConflict) || errors.Is(err, eventlog.ErrFenced) || reads != 2 || backend.snapshots != 0 {
+		t.Fatalf("Resume = %v fence reads=%d snapshots=%d, want ErrConflict alone", err, reads, backend.snapshots)
+	}
+}
+
 type resumeAppendHook struct {
 	fenceHookStore
 	beforeResume func()

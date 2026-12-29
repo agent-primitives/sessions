@@ -1551,9 +1551,9 @@ records only.
   that recovery itself committed: peer movement after Restore is `ABORTED` even without
   `expected_last_seq`, and the caller must retry from a fresh read. Such a call checks that source
   before it mints the turn's fence, and mints only against the source's head where the journal
-  implements `NewFenceIfCurrent`, so that a call about to be refused does not fence out the writer
-  that moved the journal. A peer that has only fenced is superseded. Other successful Resume paths
-  append at the current head.
+  implements the conditional fence methods (`STORE-7`), so that a call about to be refused does not
+  fence out the writer that moved the journal. A peer that has only fenced is superseded. Other
+  successful Resume paths append at the current head.
   If a non-override path restores this session's current owned checkpoint, and `Restore` reports a
   nonempty `Incarnation.ComputeInstance` or the backend is a non-memory-capable
   `api.CleanupRuntime`, a later failure makes the reference host close the harness connection and

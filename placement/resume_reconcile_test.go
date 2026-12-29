@@ -785,6 +785,16 @@ func TestResumeReportsPeerWriteBeforePeerFence(t *testing.T) {
 type sourceFaultStore struct {
 	fenceHookStore
 	headErr, writableErr error
+	changeHash           bool // the next Read returns another hash for the last record
+}
+
+func (s *sourceFaultStore) Read(from int64) ([]eventlog.Record, error) {
+	records, err := s.fenceHookStore.Read(from)
+	if s.changeHash && len(records) > 0 {
+		s.changeHash = false
+		records[len(records)-1].Hash = "changed"
+	}
+	return records, err
 }
 
 func (s *sourceFaultStore) Head() (int64, error) {
@@ -796,14 +806,15 @@ func (s *sourceFaultStore) Head() (int64, error) {
 
 func (s *sourceFaultStore) CheckWritable() error { return s.writableErr }
 
-// Once a peer's fence is seen, a source check that merely fails to read does not hide it, while a
-// deletion still does: it is final. Either way the compute is reported, not released.
-func TestResumeReportsPeerFenceUnlessSourceIsFinal(t *testing.T) {
+// Once a peer's fence is seen, only a peer's write or a deletion is reported instead. Every outcome
+// keeps the compute from being released, since the peer may be using it.
+func TestResumeReportsPeerFenceUnlessPeerWroteOrDeleted(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fault func(*sourceFaultStore)
 		want  error
 	}{
 		"head read fails": {want: eventlog.ErrFenced, fault: func(s *sourceFaultStore) { s.headErr = errors.New("injected head failure") }},
+		"source changed":  {want: eventlog.ErrFenced, fault: func(s *sourceFaultStore) { s.changeHash = true }},
 		"session deleted": {want: eventlog.ErrDeleted, fault: func(s *sourceFaultStore) { s.writableErr = eventlog.ErrDeleted }},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"math"
 	"reflect"
@@ -683,12 +682,26 @@ func TestResumeCommitsAfterPeerFenceDuringRestore(t *testing.T) {
 	}
 }
 
-// A peer that fences while this Resume dials has superseded the fence claimed after Restore. This one
-// must stop before recovery: a turn cut after its MODEL_CALL calls the model again without appending
-// first, for a result that can then not be recorded.
-func TestResumeSupersededDuringDialCallsNoModel(t *testing.T) {
-	for _, peerFences := range []bool{false, true} {
-		t.Run(fmt.Sprintf("peer fences=%t", peerFences), func(t *testing.T) {
+type writableHook struct {
+	fenceHookStore
+	onCheck func()
+}
+
+func (s *writableHook) CheckWritable() error {
+	if hook := s.onCheck; hook != nil {
+		s.onCheck = nil
+		hook()
+	}
+	return nil
+}
+
+// A peer that fences while this Resume dials, or while it then checks its source, has superseded the
+// fence claimed after Restore. This one must stop before recovery: a turn cut after its MODEL_CALL
+// calls the model again without appending first, for a result that can then not be recorded.
+func TestResumeSupersededAfterClaimCallsNoModel(t *testing.T) {
+	for _, when := range []string{"never", "during the dial", "during the source check"} {
+		t.Run("peer fences "+when, func(t *testing.T) {
+			peerFences := when != "never"
 			modelCalls, peerFence := 0, int64(0)
 			backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
 			var onDial func()
@@ -717,10 +730,15 @@ func TestResumeSupersededDuringDialCallsNoModel(t *testing.T) {
 			}
 			before := base.Read(1)
 			modelCalls = 0
-			if peerFences {
-				onDial = func() { peerFence = base.NewFence() }
+			log := &writableHook{fenceHookStore: fenceHookStore{Store: eventlog.AsStore(base)}}
+			fencePeer := func() { peerFence = base.NewFence() }
+			switch when {
+			case "during the dial":
+				onDial = fencePeer
+			case "during the source check":
+				onDial = func() { log.onCheck = fencePeer }
 			}
-			err := p.Resume(t.Context(), eventlog.AsStore(base), "s")
+			err := p.Resume(t.Context(), log, "s")
 			if !peerFences {
 				if err != nil || modelCalls != 1 {
 					t.Fatalf("Resume = %v model calls=%d, want the cut call re-driven once", err, modelCalls)

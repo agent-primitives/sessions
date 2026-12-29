@@ -1526,18 +1526,17 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	fenceFinished(nil)
 	inc.FenceToken = fence
 	if sourceBound {
-		// A peer that fenced during the dial may have written nothing yet. Stop before recovery, which
-		// can call the model again before its first append is refused. Read the fence first but report
-		// a moved, deleted or tampered source first, so that a peer that also wrote is always a
-		// conflict. Any other source error must not hide the peer's fence: the guard would release
-		// its compute.
-		var fenceErr error
-		if canReconcile {
-			fenceErr = requireCurrentFence(fences, fence)
-		}
 		err := reconcileSource.requireUnchanged(log)
-		if fenceErr != nil && !isReconcileContention(err) && !IsJournalVerificationFailure(err) {
-			err = fenceErr
+		if err == nil && canReconcile {
+			// A peer that fenced since the claim may have written nothing yet. Stop before recovery, which
+			// can call the model again before its first append is refused. If the peer has written by now,
+			// or the session was deleted, report that instead.
+			if err = requireCurrentFence(fences, fence); errors.Is(err, eventlog.ErrFenced) {
+				moved := reconcileSource.requireUnchanged(log)
+				if isReconcileContention(moved) || IsJournalVerificationFailure(moved) {
+					err = moved
+				}
+			}
 		}
 		if err != nil {
 			reconcileBlocked = true

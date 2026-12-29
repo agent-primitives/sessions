@@ -166,7 +166,7 @@ func TestFailedResumeHiddenFencedErrorAppendDoesNotReconcile(t *testing.T) {
 		return harness, func() error { return nil }, nil
 	}))
 	err := p.Resume(t.Context(), store, "s")
-	if err != cause || !errors.Is(store.errorErr, eventlog.ErrFenced) || backend.snapshots != 0 {
+	if !errors.Is(err, cause) || !errors.Is(err, ErrComputeLeftRunning) || !errors.Is(store.errorErr, eventlog.ErrFenced) || backend.snapshots != 0 {
 		t.Fatalf("Resume=%v hidden append=%v snapshots=%d", err, store.errorErr, backend.snapshots)
 	}
 }
@@ -845,16 +845,18 @@ func TestResumeReportsPeerFenceWithSourceFault(t *testing.T) {
 	}
 }
 
-// fenceFaultStore fails the numbered fence read, fence mint or RESUME append.
+// fenceFaultStore fails one numbered fence read, or all of them from there on, one numbered fence
+// mint, the RESUME append, or the head read once a peer has fenced during the dial.
 type fenceFaultStore struct {
 	eventlog.Store
-	failRead, failMint, reads, mints int
-	failResume                       bool
-	err                              error
+	failRead, failReadsFrom, failMint int
+	failResume, failHead              bool
+	reads, mints                      int
+	headErr, err                      error
 }
 
 func (s *fenceFaultStore) CurrentFence() (int64, error) {
-	if s.reads++; s.reads == s.failRead {
+	if s.reads++; s.reads == s.failRead || s.failReadsFrom > 0 && s.reads >= s.failReadsFrom {
 		return 0, s.err
 	}
 	return s.Store.(fenceClaimer).CurrentFence()
@@ -867,6 +869,13 @@ func (s *fenceFaultStore) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64
 	return s.Store.(fenceClaimer).NewFenceIfCurrent(expectedLastSeq, fence)
 }
 
+func (s *fenceFaultStore) Head() (int64, error) {
+	if s.headErr != nil {
+		return 0, s.headErr
+	}
+	return s.Store.Head()
+}
+
 func (s *fenceFaultStore) Append(head, fence int64, event api.Event) (eventlog.Record, error) {
 	if s.failResume && event.Kind == api.EventLifecycle && event.Lifecycle.Kind == api.LifecycleResume {
 		return eventlog.Record{}, s.err
@@ -874,39 +883,45 @@ func (s *fenceFaultStore) Append(head, fence int64, event api.Event) (eventlog.R
 	return s.Store.Append(head, fence, event)
 }
 
-// The compute guard releases compute nobody owns. After Restore, a fence call of this Resume that
-// failed, or that found another writer's fence, leaves it reported instead, whatever error the Resume
-// itself failed with. The last rows are the controls that still release.
-func TestFailedResumeReleasesOnlyWithItsOwnFence(t *testing.T) {
-	storage, dial := errors.New("injected storage failure"), errors.New("injected dial failure")
-	const unknown, fenced = "the session's fence could not be read", "a newer writer fenced this operation"
+// The compute guard releases compute nobody owns. A peer that has only fenced shows in no record, so
+// the guard first rereads the fence: unless it is still the last one this Resume read or minted, the
+// compute is reported instead, whatever error the Resume itself failed with.
+func TestFailedResumeRereadsFenceBeforeRelease(t *testing.T) {
+	storage, dial, turn := errors.New("injected storage failure"), errors.New("injected dial failure"), errors.New("injected turn failure")
+	const fenced, unknown = "another writer fenced the session", "the session's fence could not be read"
 	for name, tc := range map[string]struct {
-		peerRestore, peerDial, dialFails, snapshotFails bool
-		log                                             fenceFaultStore
-		cause                                           error
-		cleanup                                         string // "" when the compute is released
+		live, peerRestore, peerDial, peerTurn, dialFails, snapshotFails bool
+		log                                                             fenceFaultStore
+		cause                                                           error
+		cleanup                                                         string // "" when the compute is released
 	}{
-		"claim fails":                          {log: fenceFaultStore{failMint: 1}, cause: storage, cleanup: unknown},
-		"check after the dial fails":           {log: fenceFaultStore{failRead: 2}, cause: storage, cleanup: unknown},
-		"check fails after a peer fenced":      {peerDial: true, log: fenceFaultStore{failRead: 2}, cause: storage, cleanup: unknown},
-		"check before the capture fails":       {dialFails: true, log: fenceFaultStore{failRead: 2}, cause: dial, cleanup: unknown},
-		"read for the fallback mint fails":     {peerRestore: true, log: fenceFaultStore{failRead: 2}, cause: storage, cleanup: unknown},
-		"fallback mint fails":                  {peerRestore: true, log: fenceFaultStore{failMint: 2}, cause: storage, cleanup: unknown},
-		"claim refused, then the dial fails":   {peerRestore: true, dialFails: true, cause: dial, cleanup: fenced},
-		"peer fences during a dial that fails": {peerDial: true, dialFails: true, cause: dial, cleanup: fenced},
+		"claim refused, then the dial fails":         {peerRestore: true, dialFails: true, cause: dial, cleanup: fenced},
+		"live harness, then the dial fails":          {live: true, peerRestore: true, dialFails: true, cause: dial, cleanup: fenced},
+		"peer fences during a dial that fails":       {peerDial: true, dialFails: true, cause: dial, cleanup: fenced},
+		"peer fenced, then the fence check fails":    {peerDial: true, log: fenceFaultStore{failRead: 2}, cause: storage, cleanup: fenced},
+		"peer fenced, then the source check fails":   {peerDial: true, log: fenceFaultStore{failHead: true}, cause: storage, cleanup: fenced},
+		"peer fences during a turn that hides it":    {peerTurn: true, cause: turn, cleanup: fenced},
+		"fence unreadable since the check":           {log: fenceFaultStore{failReadsFrom: 2}, cause: storage, cleanup: unknown},
+		"fence unreadable since the dial failed":     {dialFails: true, log: fenceFaultStore{failReadsFrom: 2}, cause: dial, cleanup: unknown},
+		"claim fails and the fence stays unreadable": {log: fenceFaultStore{failMint: 1, failReadsFrom: 2}, cause: storage, cleanup: unknown},
 
-		"capture fails under its own fence":        {dialFails: true, snapshotFails: true, cause: dial},
-		"append fails after superseding the peer":  {peerRestore: true, log: fenceFaultStore{failResume: true}, cause: storage},
-		"append and capture fail without any peer": {snapshotFails: true, log: fenceFaultStore{failResume: true}, cause: storage},
+		"one fence check fails without a peer":    {log: fenceFaultStore{failRead: 2}, cause: storage},
+		"claim fails without a peer":              {log: fenceFaultStore{failMint: 1}, cause: storage},
+		"capture fails under its own fence":       {dialFails: true, snapshotFails: true, cause: dial},
+		"append fails after superseding the peer": {peerRestore: true, log: fenceFaultStore{failResume: true}, cause: storage},
 	} {
 		t.Run(name, func(t *testing.T) {
 			base := eventlog.New()
-			seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+			state := "cold"
+			if tc.peerTurn {
+				state = "pending"
+			}
+			seedGuardJournal(t, eventlog.AsStore(base), state, "echo", "")
 			log := tc.log
 			log.Store, log.err = eventlog.AsStore(base), storage
 			trace := new([]string)
 			backend := &restoreHookBackend{
-				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}},
+				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s", live: tc.live}}},
 				onRestore: func() {
 					if tc.peerRestore {
 						base.NewFence()
@@ -921,8 +936,14 @@ func TestFailedResumeReleasesOnlyWithItsOwnFence(t *testing.T) {
 				if tc.peerDial {
 					base.NewFence()
 				}
-				if tc.dialFails {
+				if tc.log.failHead {
+					log.headErr = storage
+				}
+				switch {
+				case tc.dialFails:
 					return nil, nil, dial
+				case tc.peerTurn:
+					return &failingResumeHarness{cause: turn, onRun: func() { base.NewFence() }}, func() error { return nil }, nil
 				}
 				return echoagent.Harness{}, func() error { return nil }, nil
 			}))

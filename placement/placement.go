@@ -1367,16 +1367,13 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	reconcileSource, sourceBound := failedResumeReconcileSource(recs, sessionUID, p.backend.Capabilities())
 	// Reconciliation needs a fence before it is known whether this Resume will reach its turn. Only a
 	// store that can mint one conditionally may do that; any other keeps the single mint after the dial.
-	var fences *resumeFences
-	if store, ok := log.(fenceClaimer); ok {
-		fences = &resumeFences{store: store}
-	}
-	canReconcile := sourceBound && reconcileSource.canReconcile() && !cfg.override && fences != nil
+	fences, claimable := log.(fenceClaimer)
+	canReconcile := sourceBound && reconcileSource.canReconcile() && !cfg.override && claimable
 	if _, shared := p.backend.(api.CleanupRuntime); !shared {
 		reconcileSource.requirePhysicalID = true
 	}
 	sourceFinished(nil, "memory_snapshot", ref.Memory)
-	guard := &computeGuard{p: p, log: log, sessionUID: sessionUID, override: cfg.override, fences: fences}
+	guard := &computeGuard{p: p, log: log, sessionUID: sessionUID, override: cfg.override}
 	if len(recs) > 0 {
 		guard.headBefore = recs[len(recs)-1].Seq
 	}
@@ -1395,15 +1392,20 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		if fenceBefore, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq); err != nil {
 			return err
 		}
+		guard.expectFence(fences, fenceBefore)
 	} else if canReconcile {
-		if fenceBefore, err = fences.current(); err != nil {
+		if fenceBefore, err = fences.CurrentFence(); err != nil {
 			return err
 		}
+		guard.expectFence(fences, fenceBefore)
 	}
 	// claimFence sets reconcileFence, or gives up reconciliation when a peer may hold the compute.
 	claimFence := func() (err error) {
 		reconcileFence, err = p.claimResumeFence(log, fences, sessionUID, fenceBefore, reconcileSource.head(), cfg.expectedLastSeq)
 		canReconcile = err == nil && reconcileFence != 0
+		if canReconcile {
+			guard.expectFence(fences, reconcileFence)
+		}
 		return err
 	}
 	operationCtx := ctx
@@ -1431,7 +1433,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			!harnessClosed || harnessCloseErr != nil {
 			return
 		}
-		p.reconcileFailedResume(operationCtx, log, sessionUID, reconcileSource, cfg.observer, guard, reconcileFence)
+		p.reconcileFailedResume(operationCtx, log, sessionUID, reconcileSource, cfg.observer, guard, fences, reconcileFence)
 	}()
 	inc, err = p.allocate(ctx, log, sessionUID, "restore", func() (in api.Incarnation, err error) {
 		defer func() {
@@ -1528,13 +1530,14 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	}
 	fenceFinished(nil)
 	inc.FenceToken = fence
+	guard.expectFence(fences, fence)
 	if sourceBound {
 		err := reconcileSource.requireUnchanged(log)
 		if err == nil && canReconcile {
 			// A peer that fenced since the claim may have written nothing yet. Stop before recovery, which
 			// can call the model again before its first append is refused. If by now the peer has written,
 			// the session was deleted or the source fails verification, report that instead.
-			if err = fences.require(fence); errors.Is(err, eventlog.ErrFenced) {
+			if err = requireCurrentFence(fences, fence); errors.Is(err, eventlog.ErrFenced) {
 				if moved := reconcileSource.requireUnchanged(log); isReconcileContention(moved) || IsJournalVerificationFailure(moved) {
 					err = moved
 				}

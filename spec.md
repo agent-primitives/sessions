@@ -2254,29 +2254,29 @@ The reference host takes it as `placement.Backend` in
     harness's turns, or the session's `FORK` marker, recorded: the run refuses it
     (`api.ErrMemoryStateLost`), and `LIVE` is the replaced instance. The host returns the error
     unchanged.
-  - Another owner may hold it: a record committed during the call, the call failed on a checkpoint
-    in progress, a newer fence, or a deleted session, or a `Resume` under `OPS-19` found after
-    restore that another writer holds the session's fence, even if it then failed on something else.
-    The host releases nothing.
-  - The owner is unknown: the host cannot read the journal or verify its chain, a `CurrentFence` or
-    `NewFenceIfCurrent` call of a `Resume` under `OPS-19` failed after restore, so that a peer that
-    has only fenced would go unseen, the journal ends before the head it had when the call began (a
-    lost tail can leave a prefix that verifies and reads `LIVE`), the journal reads `LIVE` but does
-    not attribute every turn to one harness, or `LIVE` comes from a `LIFECYCLE_RESUME` that may have
-    run on the call's harness or on another one, and the journal does not record which. A journal
-    does not attribute its turns when its chain verifies but it holds a record replay rejects for
-    who wrote it: an `EXECUTION_START` with no `execution_id` or no payload, after other records of
-    its `execution_id`, or naming a harness other than that `execution_id`'s first `EXECUTION_START`
-    (one naming the same harness is not a conflict), a record with no `execution_id` that no legacy
-    writer would have written there, or, right after an unfinished legacy turn (its last record,
-    lifecycle markers aside, is not `END` or `ERROR`), a record with an `execution_id` other than an
-    `EXECUTION_START`. The host then releases nothing unless the runtime returned a replacement, on
-    a host with one harness too. For a `LIFECYCLE_RESUME`, it releases nothing when the call runs on
-    one of those harnesses and the runtime returned no replacement; when it runs on none of them or
-    the runtime returned a replacement, nobody owns the compute.
+  - Another owner may hold it: a record committed during the call, or the call failed on a
+    checkpoint in progress, a newer fence, or a deleted session. The host releases nothing.
+  - The owner is unknown: the host cannot read the journal or verify its chain, the journal ends
+    before the head it had when the call began (a lost tail can leave a prefix that verifies and
+    reads `LIVE`), the journal reads `LIVE` but does not attribute every turn to one harness, or
+    `LIVE` comes from a `LIFECYCLE_RESUME` that may have run on the call's harness or on another
+    one, and the journal does not record which. A journal does not attribute its turns when its
+    chain verifies but it holds a record replay rejects for who wrote it: an `EXECUTION_START` with
+    no `execution_id` or no payload, after other records of its `execution_id`, or naming a harness
+    other than that `execution_id`'s first `EXECUTION_START` (one naming the same harness is not a
+    conflict), a record with no `execution_id` that no legacy writer would have written there, or,
+    right after an unfinished legacy turn (its last record, lifecycle markers aside, is not `END` or
+    `ERROR`), a record with an `execution_id` other than an `EXECUTION_START`. The host then
+    releases nothing unless the runtime returned a replacement, on a host with one harness too. For
+    a `LIFECYCLE_RESUME`, it releases nothing when the call runs on one of those harnesses and the
+    runtime returned no replacement; when it runs on none of them or the runtime returned a
+    replacement, nobody owns the compute.
   - Nobody owns it: the host calls `api.CleanupRuntime.ReleaseSession` for the session, bounded at
-    30s and detached from the caller's cancellation. After a successful release it returns the
-    error unchanged.
+    30s and detached from the caller's cancellation. After a successful release it returns the error
+    unchanged. A peer that has only fenced shows in no record, so a `Resume` first rereads the
+    session's fence if the journal implements the conditional fence methods (`STORE-7`) and the call
+    has read or minted a fence. If that fence is no longer the current one, another owner may hold
+    the compute; if it cannot be read, the owner is unknown. Either way the host releases nothing.
 
   In the second and third cases, or when the backend has no `api.CleanupRuntime` or the release
   fails, the error is a `placement.ComputeLeftRunningError` (`placement.ErrComputeLeftRunning`).

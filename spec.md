@@ -2278,12 +2278,12 @@ The reference host takes it as `placement.Backend` in
   - Nobody owns it: the host calls `api.CleanupRuntime.ReleaseSession` for the session, bounded at
     30s and detached from the caller's cancellation. After a successful release it returns the error
     unchanged. A peer that has only fenced shows in no record, so where the journal implements the
-    conditional fence methods (`STORE-7`), a `Resume` reads the session's fence before restore and
-    rereads it before it releases. If the current fence is neither that one nor one the call minted
-    since, another owner may hold the compute; if it cannot be read, the owner is unknown. Either
-    way the host releases nothing. The reread does not make the release exclusive: a peer that has
-    restored the compute but not fenced yet, or that fences between the reread and `ReleaseSession`,
-    can still lose it.
+    conditional fence methods (`STORE-7`), a `Resume` reads the session's fence before restore,
+    failing with the read's error and restoring nothing if it cannot, and rereads it before it
+    releases. If the current fence is neither that one nor one the call minted since, another owner
+    may hold the compute; if it cannot be read, the owner is unknown. Either way the host releases
+    nothing. The reread does not make the release exclusive: a peer that has restored the compute
+    but not fenced yet, or that fences between the reread and `ReleaseSession`, can still lose it.
 
   In the second and third cases, or when the backend has no `api.CleanupRuntime` or the release
   fails, the error is a `placement.ComputeLeftRunningError` (`placement.ErrComputeLeftRunning`).

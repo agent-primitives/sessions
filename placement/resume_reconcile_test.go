@@ -1052,6 +1052,23 @@ func TestFailedResumeRereadsFenceBeforeRelease(t *testing.T) {
 	}
 }
 
+// The fence read before Restore admits the Resume: when it fails there is no compute to release or
+// report, with or without an owned checkpoint.
+func TestResumeFailedFenceReadBeforeRestoreRestoresNothing(t *testing.T) {
+	for _, state := range []string{"none", "cold"} {
+		t.Run(state, func(t *testing.T) {
+			storage, trace := errors.New("injected storage failure"), new([]string)
+			log := &fenceFaultStore{Store: eventlog.AsStore(eventlog.New()), failRead: 1, err: storage}
+			seedGuardJournal(t, log, state, "echo", "")
+			backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
+			err := New(backend, echoagent.Model).Resume(t.Context(), log, "s")
+			if !errors.Is(err, storage) || errors.Is(err, ErrComputeLeftRunning) || len(*trace) != 0 {
+				t.Fatalf("Resume = %v runtime calls=%v, want the read's error alone", err, *trace)
+			}
+		})
+	}
+}
+
 type mintThenHeadFaultStore struct {
 	fenceFaultStore
 	mints int

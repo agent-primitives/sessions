@@ -28,8 +28,9 @@ var ErrComputeLeftRunning = errors.New("placement: compute instance may still be
 // on this path (RT-7) and did not release the compute either: the backend has no
 // api.CleanupRuntime, the release failed, the journal could not be read or verified (hash chain) or
 // is shorter than it was before the operation, the journal does not record whether the latest
-// resume ran on this harness, or another owner (a writer that committed during the operation, a
-// checkpoint, a newer fence, a deletion) may hold it, so a release could pull it from under them.
+// resume ran on this harness, a Resume could not read the session's fence, or another owner (a
+// writer that committed during the operation, a checkpoint, a newer fence, a deletion) may hold it,
+// so a release could pull it from under them.
 //
 // The error the operation failed with is Cause: errors.Is and errors.As reach it through Unwrap,
 // so its classification (and the gRPC code session.Service maps it to) is unchanged. Cleanup says
@@ -128,8 +129,11 @@ type computeGuard struct {
 	// override is set when the operation runs on a Placer other than the session's own (an
 	// ExecRequest.harness override, or the recovery of a turn recorded on one).
 	override bool
-	armed    bool
-	inc      api.Incarnation
+	// fences is what a Resume learned about other writers from its conditional fence calls, nil when it
+	// makes none.
+	fences *resumeFences
+	armed  bool
+	inc    api.Incarnation
 }
 
 func (g *computeGuard) arm(inc api.Incarnation) { g.armed, g.inc = true, inc }
@@ -184,6 +188,10 @@ func (g *computeGuard) settle(ctx context.Context, errp *error) {
 		g.report(ctx, errp, left)
 		return
 	}
+	var peer error
+	if g.fences != nil {
+		peer = g.fences.peer
+	}
 	switch {
 	case moved:
 		// Another writer (Suspend, Delete, an approval decision, a peer's turn) committed during
@@ -193,10 +201,13 @@ func (g *computeGuard) settle(ctx context.Context, errp *error) {
 		// A checkpoint may still be snapshotting the compute, or may fail before it suspends it, and
 		// only its SUSPEND record would show which.
 		left.Cleanup = errors.New("release skipped: a checkpoint of the session may hold it")
-	case errors.Is(err, eventlog.ErrFenced):
+	case errors.Is(err, eventlog.ErrFenced), errors.Is(peer, eventlog.ErrFenced):
 		left.Cleanup = errors.New("release skipped: a newer writer fenced this operation")
 	case errors.Is(err, eventlog.ErrDeleted):
 		left.Cleanup = errors.New("release skipped: the session is deleted")
+	case peer != nil:
+		// A peer that has only fenced may be using the compute, and the journal cannot show it.
+		left.Cleanup = &fixedTextError{msg: "ownership unknown: the session's fence could not be read", err: peer}
 	default:
 		left.Cleanup = g.release(ctx)
 		if left.Cleanup == nil {

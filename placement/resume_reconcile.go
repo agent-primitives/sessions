@@ -54,19 +54,46 @@ type fenceClaimer interface {
 	NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error)
 }
 
-func requireCurrentFence(fences fenceClaimer, fence int64) error {
-	current, err := fences.CurrentFence()
+// resumeFences is one Resume's use of its Store's fenceClaimer. It keeps what the latest call showed
+// about other writers for the compute guard: the Resume can fail with an unrelated error, and the
+// journal does not show a peer that has only fenced.
+type resumeFences struct {
+	store fenceClaimer
+	// peer is nil while nothing shows another writer, eventlog.ErrFenced or ErrConflict once one was
+	// seen, and any other error when a call failed and so left that unknown. A mint clears it, since
+	// it supersedes whoever held the fence.
+	peer error
+}
+
+func (f *resumeFences) current() (int64, error) {
+	fence, err := f.store.CurrentFence()
+	if err != nil {
+		f.peer = err
+	}
+	return fence, err
+}
+
+// require returns eventlog.ErrFenced unless fence is still the session's current one.
+func (f *resumeFences) require(fence int64) error {
+	current, err := f.current()
 	if err == nil && current != fence {
 		err = eventlog.ErrFenced
+		f.peer = err
 	}
 	return err
+}
+
+func (f *resumeFences) mintIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	minted, err := f.store.NewFenceIfCurrent(expectedLastSeq, fence)
+	f.peer = err
+	return minted, err
 }
 
 // claimResumeFence mints the turn's fence for a Resume that will suspend the compute again if it
 // fails. base and head are the session's fence and head before Restore. If either has moved, a peer
 // may be using the compute, so it mints nothing and returns 0: the peer can still commit, and this
 // Resume must not suspend the compute. A cursor-checked Resume fails on a moved head instead.
-func (p *Placer) claimResumeFence(log eventlog.Store, fences fenceClaimer, sessionUID string, base, head int64, expected *int64) (int64, error) {
+func (p *Placer) claimResumeFence(log eventlog.Store, fences *resumeFences, sessionUID string, base, head int64, expected *int64) (int64, error) {
 	if expected != nil {
 		// As in resumeFence: a Fork must not miss this mint.
 		if err := p.sessions.markCheckpoint(sessionUID); err != nil {
@@ -74,7 +101,7 @@ func (p *Placer) claimResumeFence(log eventlog.Store, fences fenceClaimer, sessi
 		}
 		defer p.sessions.endCheckpoint(sessionUID)
 	}
-	fence, err := fences.NewFenceIfCurrent(head, base)
+	fence, err := fences.mintIfCurrent(head, base)
 	if errors.Is(err, eventlog.ErrConflict) || errors.Is(err, eventlog.ErrFenced) {
 		return 0, checkResumeHead(log, expected)
 	}
@@ -89,7 +116,7 @@ const maxFenceAttempts = 3
 // Restore. It supersedes a peer that has only fenced, as any Resume does. A journal that moved from
 // source refuses this Resume anyway, so that is checked before the mint: the writer that moved it can
 // then go on. A nil fences cannot compare and mint in one step, so a write in between still loses.
-func (p *Placer) boundResumeFence(log eventlog.Store, fences fenceClaimer, sessionUID string, source failedResumeSource, expected *int64) (int64, error) {
+func (p *Placer) boundResumeFence(log eventlog.Store, fences *resumeFences, sessionUID string, source failedResumeSource, expected *int64) (int64, error) {
 	if err := checkResumeHead(log, expected); err != nil {
 		return 0, err
 	}
@@ -107,11 +134,11 @@ func (p *Placer) boundResumeFence(log eventlog.Store, fences fenceClaimer, sessi
 		defer p.sessions.endCheckpoint(sessionUID)
 	}
 	for attempt := 1; ; attempt++ {
-		current, err := fences.CurrentFence()
+		current, err := fences.current()
 		if err != nil {
 			return 0, err
 		}
-		fence, err := fences.NewFenceIfCurrent(source.head(), current)
+		fence, err := fences.mintIfCurrent(source.head(), current)
 		switch {
 		case errors.Is(err, eventlog.ErrFenced) && attempt < maxFenceAttempts:
 			continue // another peer fenced since the read; supersede that one too
@@ -395,7 +422,7 @@ func currentOwnedSuspend(records []eventlog.Record, sessionUID string) (api.Snap
 }
 
 func (p *Placer) reconcileFailedResume(ctx context.Context, log eventlog.Store, sessionUID string,
-	source failedResumeSource, observer controller.Observer, guard *computeGuard, fences fenceClaimer, fence int64,
+	source failedResumeSource, observer controller.Observer, guard *computeGuard, fence int64,
 ) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedResumeReconcileTimeout)
 	defer cancel()
@@ -445,13 +472,13 @@ func (p *Placer) reconcileFailedResume(ctx context.Context, log eventlog.Store, 
 		skipRecordedCheckpoint: true,
 		// A newer Resume may hold this compute and have written nothing yet, so an unchanged head does
 		// not show that the compute is still this operation's to suspend.
-		beforeCapture: func() error { return requireCurrentFence(fences, fence) },
+		beforeCapture: func() error { return guard.fences.require(fence) },
 		afterCapture: func() error {
 			if err := requireSameJournal(log, wire); err != nil {
 				return err
 			}
 			// Append refuses a superseded fence itself, but a repeated ref appends nothing.
-			return requireCurrentFence(fences, fence)
+			return guard.fences.require(fence)
 		},
 	})
 	finish(err, "error_kind", placementErrorKind(err), "captured", captured, "reconciled", err == nil)

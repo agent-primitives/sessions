@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -390,8 +391,11 @@ func TestFailedResumeRefusesSnapshotOwnedByRestoredResource(t *testing.T) {
 
 type sharedSnapshotBackend struct{ snapshotBackend }
 
-func (*sharedSnapshotBackend) CleanupKey() string                           { return "test-shared" }
-func (*sharedSnapshotBackend) ReleaseSession(context.Context, string) error { return nil }
+func (*sharedSnapshotBackend) CleanupKey() string { return "test-shared" }
+func (b *sharedSnapshotBackend) ReleaseSession(context.Context, string) error {
+	*b.trace = append(*b.trace, "release")
+	return nil
+}
 
 func TestFailedResumeDedicatedBackendRequiresPhysicalIdentity(t *testing.T) {
 	log := eventlog.AsStore(eventlog.New())
@@ -807,8 +811,8 @@ func (s *sourceFaultStore) Head() (int64, error) {
 func (s *sourceFaultStore) CheckWritable() error { return s.writableErr }
 
 // Once a peer's fence is seen, a source check that fails to read does not hide it, a deletion is
-// reported instead, and a changed source is reported as a verification failure that still carries the
-// fence. Every outcome keeps the compute from being released, since the peer may be using it.
+// reported instead, and so is a source that fails verification. Every outcome keeps the compute from
+// being released, since the peer may be using it.
 func TestResumeReportsPeerFenceWithSourceFault(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fault        func(*sourceFaultStore)
@@ -816,7 +820,7 @@ func TestResumeReportsPeerFenceWithSourceFault(t *testing.T) {
 		verification bool
 	}{
 		"head read fails": {want: eventlog.ErrFenced, fault: func(s *sourceFaultStore) { s.headErr = errors.New("injected head failure") }},
-		"source changed":  {want: eventlog.ErrFenced, verification: true, fault: func(s *sourceFaultStore) { s.changeHash = true }},
+		"source changed":  {want: controller.ErrJournalTampered, verification: true, fault: func(s *sourceFaultStore) { s.changeHash = true }},
 		"session deleted": {want: eventlog.ErrDeleted, fault: func(s *sourceFaultStore) { s.writableErr = eventlog.ErrDeleted }},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -839,6 +843,112 @@ func TestResumeReportsPeerFenceWithSourceFault(t *testing.T) {
 			}
 		})
 	}
+}
+
+// fenceFaultStore fails the numbered fence read, fence mint or RESUME append.
+type fenceFaultStore struct {
+	eventlog.Store
+	failRead, failMint, reads, mints int
+	failResume                       bool
+	err                              error
+}
+
+func (s *fenceFaultStore) CurrentFence() (int64, error) {
+	if s.reads++; s.reads == s.failRead {
+		return 0, s.err
+	}
+	return s.Store.(fenceClaimer).CurrentFence()
+}
+
+func (s *fenceFaultStore) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	if s.mints++; s.mints == s.failMint {
+		return 0, s.err
+	}
+	return s.Store.(fenceClaimer).NewFenceIfCurrent(expectedLastSeq, fence)
+}
+
+func (s *fenceFaultStore) Append(head, fence int64, event api.Event) (eventlog.Record, error) {
+	if s.failResume && event.Kind == api.EventLifecycle && event.Lifecycle.Kind == api.LifecycleResume {
+		return eventlog.Record{}, s.err
+	}
+	return s.Store.Append(head, fence, event)
+}
+
+// The compute guard releases compute nobody owns. After Restore, a fence call of this Resume that
+// failed, or that found another writer's fence, leaves it reported instead, whatever error the Resume
+// itself failed with. The last rows are the controls that still release.
+func TestFailedResumeReleasesOnlyWithItsOwnFence(t *testing.T) {
+	storage, dial := errors.New("injected storage failure"), errors.New("injected dial failure")
+	const unknown, fenced = "the session's fence could not be read", "a newer writer fenced this operation"
+	for name, tc := range map[string]struct {
+		peerRestore, peerDial, dialFails, snapshotFails bool
+		log                                             fenceFaultStore
+		cause                                           error
+		cleanup                                         string // "" when the compute is released
+	}{
+		"claim fails":                          {log: fenceFaultStore{failMint: 1}, cause: storage, cleanup: unknown},
+		"check after the dial fails":           {log: fenceFaultStore{failRead: 2}, cause: storage, cleanup: unknown},
+		"check fails after a peer fenced":      {peerDial: true, log: fenceFaultStore{failRead: 2}, cause: storage, cleanup: unknown},
+		"check before the capture fails":       {dialFails: true, log: fenceFaultStore{failRead: 2}, cause: dial, cleanup: unknown},
+		"read for the fallback mint fails":     {peerRestore: true, log: fenceFaultStore{failRead: 2}, cause: storage, cleanup: unknown},
+		"fallback mint fails":                  {peerRestore: true, log: fenceFaultStore{failMint: 2}, cause: storage, cleanup: unknown},
+		"claim refused, then the dial fails":   {peerRestore: true, dialFails: true, cause: dial, cleanup: fenced},
+		"peer fences during a dial that fails": {peerDial: true, dialFails: true, cause: dial, cleanup: fenced},
+
+		"capture fails under its own fence":        {dialFails: true, snapshotFails: true, cause: dial},
+		"append fails after superseding the peer":  {peerRestore: true, log: fenceFaultStore{failResume: true}, cause: storage},
+		"append and capture fail without any peer": {snapshotFails: true, log: fenceFaultStore{failResume: true}, cause: storage},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := eventlog.New()
+			seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+			log := tc.log
+			log.Store, log.err = eventlog.AsStore(base), storage
+			trace := new([]string)
+			backend := &restoreHookBackend{
+				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}},
+				onRestore: func() {
+					if tc.peerRestore {
+						base.NewFence()
+					}
+				},
+			}
+			var runtime Backend = backend
+			if tc.snapshotFails {
+				runtime = snapshotFailBackend{backend}
+			}
+			p := New(runtime, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				if tc.peerDial {
+					base.NewFence()
+				}
+				if tc.dialFails {
+					return nil, nil, dial
+				}
+				return echoagent.Harness{}, func() error { return nil }, nil
+			}))
+			err := p.Resume(t.Context(), &log, "s")
+			if !errors.Is(err, tc.cause) || errors.Is(err, eventlog.ErrFenced) {
+				t.Fatalf("Resume = %v, want its own failure %v", err, tc.cause)
+			}
+			released := slices.Contains(*trace, "release")
+			var left *ComputeLeftRunningError
+			if tc.cleanup == "" {
+				if !released || errors.As(err, &left) {
+					t.Fatalf("Resume = %v released=%t, want the compute released", err, released)
+				}
+				return
+			}
+			if released || !errors.As(err, &left) || !strings.Contains(left.Cleanup.Error(), tc.cleanup) {
+				t.Fatalf("Resume = %v released=%t, want the compute reported: %s", err, released, tc.cleanup)
+			}
+		})
+	}
+}
+
+type snapshotFailBackend struct{ *restoreHookBackend }
+
+func (snapshotFailBackend) Snapshot(context.Context, api.Incarnation, api.SnapshotKind) (api.SnapshotRef, error) {
+	return api.SnapshotRef{}, errors.New("injected snapshot failure")
 }
 
 type resumeAppendHook struct {

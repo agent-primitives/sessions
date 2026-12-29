@@ -1530,11 +1530,14 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		if err == nil && canReconcile {
 			// A peer that fenced since the claim may have written nothing yet. Stop before recovery, which
 			// can call the model again before its first append is refused. If the peer has written by now,
-			// or the session was deleted, report that instead; no other error may hide the lost fence,
-			// or the guard would release compute the peer may be using.
+			// or the session was deleted, report that instead. No other error may hide the lost fence, or
+			// the guard would release compute the peer may be using.
 			if err = requireCurrentFence(fences, fence); errors.Is(err, eventlog.ErrFenced) {
-				if moved := reconcileSource.requireUnchanged(log); isReconcileContention(moved) {
+				switch moved := reconcileSource.requireUnchanged(log); {
+				case isReconcileContention(moved):
 					err = moved
+				case IsJournalVerificationFailure(moved):
+					err = markJournalVerificationFailure(fmt.Errorf("%w: %w", moved, err))
 				}
 			}
 		}

@@ -806,15 +806,17 @@ func (s *sourceFaultStore) Head() (int64, error) {
 
 func (s *sourceFaultStore) CheckWritable() error { return s.writableErr }
 
-// Once a peer's fence is seen, only a peer's write or a deletion is reported instead. Every outcome
-// keeps the compute from being released, since the peer may be using it.
-func TestResumeReportsPeerFenceUnlessPeerWroteOrDeleted(t *testing.T) {
+// Once a peer's fence is seen, a source check that fails to read does not hide it, a deletion is
+// reported instead, and a changed source is reported as a verification failure that still carries the
+// fence. Every outcome keeps the compute from being released, since the peer may be using it.
+func TestResumeReportsPeerFenceWithSourceFault(t *testing.T) {
 	for name, tc := range map[string]struct {
-		fault func(*sourceFaultStore)
-		want  error
+		fault        func(*sourceFaultStore)
+		want         error
+		verification bool
 	}{
 		"head read fails": {want: eventlog.ErrFenced, fault: func(s *sourceFaultStore) { s.headErr = errors.New("injected head failure") }},
-		"source changed":  {want: eventlog.ErrFenced, fault: func(s *sourceFaultStore) { s.changeHash = true }},
+		"source changed":  {want: eventlog.ErrFenced, verification: true, fault: func(s *sourceFaultStore) { s.changeHash = true }},
 		"session deleted": {want: eventlog.ErrDeleted, fault: func(s *sourceFaultStore) { s.writableErr = eventlog.ErrDeleted }},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -831,8 +833,9 @@ func TestResumeReportsPeerFenceUnlessPeerWroteOrDeleted(t *testing.T) {
 			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
 				return echoagent.Harness{}, func() error { return nil }, nil
 			}))
-			if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, tc.want) || !errors.Is(err, ErrComputeLeftRunning) {
-				t.Fatalf("Resume = %v, want %v with the compute reported, not released", err, tc.want)
+			err := p.Resume(t.Context(), log, "s")
+			if !errors.Is(err, tc.want) || !errors.Is(err, ErrComputeLeftRunning) || IsJournalVerificationFailure(err) != tc.verification {
+				t.Fatalf("Resume = %v, want %v (verification failure %t) with the compute reported, not released", err, tc.want, tc.verification)
 			}
 		})
 	}

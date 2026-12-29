@@ -764,36 +764,48 @@ func TestResumeReportsPeerWriteBeforePeerFence(t *testing.T) {
 	}
 }
 
-type headFaultStore struct {
+type sourceFaultStore struct {
 	fenceHookStore
-	headErr error
+	headErr, writableErr error
 }
 
-func (s *headFaultStore) Head() (int64, error) {
+func (s *sourceFaultStore) Head() (int64, error) {
 	if s.headErr != nil {
 		return 0, s.headErr
 	}
 	return s.fenceHookStore.Head()
 }
 
-// A source check that fails to read does not hide a peer's fence already seen: the peer may be using
-// the compute, so it is reported, not released.
-func TestResumeReportsPeerFenceOverFailedSourceRead(t *testing.T) {
-	base := eventlog.New()
-	seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
-	reads, log := 0, &headFaultStore{fenceHookStore: fenceHookStore{Store: eventlog.AsStore(base)}}
-	log.beforeRead = func() {
-		if reads++; reads == 2 { // the check after the dial
-			base.NewFence()
-			log.headErr = errors.New("injected head failure")
-		}
-	}
-	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
-	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
-		return echoagent.Harness{}, func() error { return nil }, nil
-	}))
-	if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, eventlog.ErrFenced) || !errors.Is(err, ErrComputeLeftRunning) {
-		t.Fatalf("Resume = %v, want ErrFenced with the compute reported, not released", err)
+func (s *sourceFaultStore) CheckWritable() error { return s.writableErr }
+
+// Once a peer's fence is seen, a source check that merely fails to read does not hide it, while a
+// deletion still does: it is final. Either way the compute is reported, not released.
+func TestResumeReportsPeerFenceUnlessSourceIsFinal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fault func(*sourceFaultStore)
+		want  error
+	}{
+		"head read fails": {want: eventlog.ErrFenced, fault: func(s *sourceFaultStore) { s.headErr = errors.New("injected head failure") }},
+		"session deleted": {want: eventlog.ErrDeleted, fault: func(s *sourceFaultStore) { s.writableErr = eventlog.ErrDeleted }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := eventlog.New()
+			seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+			reads, log := 0, &sourceFaultStore{fenceHookStore: fenceHookStore{Store: eventlog.AsStore(base)}}
+			log.beforeRead = func() {
+				if reads++; reads == 2 { // the check after the dial
+					base.NewFence()
+					tc.fault(log)
+				}
+			}
+			backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				return echoagent.Harness{}, func() error { return nil }, nil
+			}))
+			if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, tc.want) || !errors.Is(err, ErrComputeLeftRunning) {
+				t.Fatalf("Resume = %v, want %v with the compute reported, not released", err, tc.want)
+			}
+		})
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"reflect"
@@ -679,6 +680,94 @@ func TestResumeCommitsAfterPeerFenceDuringRestore(t *testing.T) {
 				t.Fatalf("records = %+v, want RESUME under a fence newer than the peer's %d", added, peerFence)
 			}
 		})
+	}
+}
+
+// A peer that fences while this Resume dials has superseded the fence claimed after Restore. This one
+// must stop before recovery: a turn cut after its MODEL_CALL calls the model again without appending
+// first, for a result that can then not be recorded.
+func TestResumeSupersededDuringDialCallsNoModel(t *testing.T) {
+	for _, peerFences := range []bool{false, true} {
+		t.Run(fmt.Sprintf("peer fences=%t", peerFences), func(t *testing.T) {
+			modelCalls, peerFence := 0, int64(0)
+			backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+			var onDial func()
+			p := New(backend, func(ctx context.Context, req api.ModelRequest) (api.ModelResponse, error) {
+				modelCalls++
+				return echoagent.Model(ctx, req)
+			}, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				if onDial != nil {
+					onDial()
+				}
+				return echoagent.Harness{}, func() error { return nil }, nil
+			}))
+			whole, base := eventlog.New(), eventlog.New()
+			if _, err := p.Exec(t.Context(), eventlog.AsStore(whole), "s", []api.Message{*api.TextMessage("user", "hi")}, 0); err != nil {
+				t.Fatal(err)
+			}
+			cut := whole.Read(1)[:3]
+			if cut[2].Event.Kind != api.EventModelCall {
+				t.Fatalf("record 3 = %v, want MODEL_CALL", cut[2].Event.Kind)
+			}
+			fence := base.NewFence()
+			for _, event := range []api.Event{cut[0].Event, cut[1].Event, cut[2].Event, suspendEvent} {
+				if _, err := base.Append(base.Head(), fence, event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := base.Read(1)
+			modelCalls = 0
+			if peerFences {
+				onDial = func() { peerFence = base.NewFence() }
+			}
+			err := p.Resume(t.Context(), eventlog.AsStore(base), "s")
+			if !peerFences {
+				if err != nil || modelCalls != 1 {
+					t.Fatalf("Resume = %v model calls=%d, want the cut call re-driven once", err, modelCalls)
+				}
+				return
+			}
+			if !errors.Is(err, eventlog.ErrFenced) || modelCalls != 0 || backend.snapshots != 0 {
+				t.Fatalf("Resume = %v model calls=%d snapshots=%d, want ErrFenced alone", err, modelCalls, backend.snapshots)
+			}
+			if !reflect.DeepEqual(base.Read(1), before) {
+				t.Fatal("superseded Resume changed the journal")
+			}
+			if _, err := base.Append(base.Head(), peerFence, suspendEvent); err != nil {
+				t.Fatalf("peer append = %v, want its fence still current", err)
+			}
+		})
+	}
+}
+
+type resumeAppendHook struct {
+	fenceHookStore
+	beforeResume func()
+}
+
+func (s *resumeAppendHook) Append(head, fence int64, event api.Event) (eventlog.Record, error) {
+	if event.Kind == api.EventLifecycle && event.Lifecycle.Kind == api.LifecycleResume {
+		s.beforeResume()
+	}
+	return s.fenceHookStore.Append(head, fence, event)
+}
+
+// A peer that commits after the last source check is refused by the RESUME append itself.
+func TestResumeAppendRefusesPeerAfterSourceCheck(t *testing.T) {
+	base := eventlog.New()
+	seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+	head := base.Head()
+	log := &resumeAppendHook{fenceHookStore: fenceHookStore{Store: eventlog.AsStore(base)}, beforeResume: func() {
+		if _, err := base.Append(head, base.NewFence(), suspendEvent); err != nil {
+			t.Error(err)
+		}
+	}}
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return echoagent.Harness{}, func() error { return nil }, nil
+	}))
+	if err := p.Resume(t.Context(), log, "s"); !errors.Is(err, eventlog.ErrConflict) || backend.snapshots != 0 || base.Head() != head+1 {
+		t.Fatalf("Resume = %v snapshots=%d head=%d, want ErrConflict and only the peer's record", err, backend.snapshots, base.Head())
 	}
 }
 

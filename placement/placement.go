@@ -1531,6 +1531,14 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			return err
 		}
 	}
+	if canReconcile {
+		// A peer that fenced during the dial may have written nothing yet. Stop before recovery, which
+		// can call the model again before its first append is refused.
+		if err := requireCurrentFence(fences, fence); err != nil {
+			reconcileBlocked = true
+			return err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return allocationStartError(operationCtx, err)
 	}
@@ -1572,14 +1580,6 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			return err
 		}
 		head = reconcileSource.head()
-		currentHead, err := log.Head()
-		if err != nil {
-			return err
-		}
-		if currentHead != head {
-			reconcileBlocked = true
-			return fmt.Errorf("%w: journal head changed after Restore", eventlog.ErrConflict)
-		}
 	} else {
 		head, err = log.Head()
 		if err != nil {

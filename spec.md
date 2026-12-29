@@ -1542,11 +1542,13 @@ records only.
   harness (`RT-4g`) it does so after the `RT-3` check. That mint is conditional
   (`NewFenceIfCurrent`, `STORE-7`): it succeeds only if neither the session's fence nor its head has
   moved since just before restore, because a peer that moved either can hold the compute and must be
-  able to finish if this call goes no further. When it does not succeed, the call gives up the
-  reconciliation and mints the turn's fence once its harness client is open, as other paths do. A
-  cursor-checked `Resume` (`OPS-29`) also mints an early fence after admission and before restore.
-  When Resume restored this session's own checkpoint, the append is bound to the verified source
-  plus records that recovery itself committed: peer movement after Restore is `ABORTED` even without
+  able to finish if this call goes no further. When it succeeds, the host checks once its harness
+  client is open that this fence is still the current one, and otherwise fails the call with
+  `ABORTED` before recovery runs. When it does not succeed, the call gives up the reconciliation and
+  mints the turn's fence once its harness client is open, as other paths do. A cursor-checked
+  `Resume` (`OPS-29`) also mints an early fence after admission and before restore. When Resume
+  restored this session's own checkpoint, the append is bound to the verified source plus records
+  that recovery itself committed: peer movement after Restore is `ABORTED` even without
   `expected_last_seq`, and the caller must retry from a fresh read. Such a call checks that source
   before it mints the turn's fence, and mints only against the source's head where the journal
   implements `NewFenceIfCurrent`, so that a call about to be refused does not fence out the writer

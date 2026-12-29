@@ -127,8 +127,10 @@ type Runtime interface {
 
 	// Fork creates a child incarnation. A backend with MemorySnapshot clones ref's captured state so
 	// the child continues from the parent's RAM; a filesystem-only backend returns a fresh incarnation
-	// and relies on the host replaying the child's copied log prefix. Implementations must not leak a
-	// partially-provisioned child: on any failure after the child exists, tear it down before returning.
+	// and relies on the host replaying the child's copied log prefix. On failure, implementations
+	// must attempt best-effort rollback of resources they can prove they created and can safely
+	// release. An uncertain create or release stays unresolved; do not release a dependency while
+	// a borrower may remain.
 	// A backend that finds ref no longer held by the parent returns an error wrapping
 	// ErrSnapshotSuperseded. A busy refusal can use ForkBusyNoEffect only if the implementation
 	// attempted no child resource mutation. The host records the returned ComputeInstance on the

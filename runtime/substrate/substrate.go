@@ -1571,9 +1571,8 @@ func (b *Backend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOp
 			ErrActorBusy, childRef.Atespace, childRef.Name, created.UID, info.UID)
 	}
 	// The clone was created and resumed but is not reported RUNNING, came back without the parent's
-	// RAM, or may hold a capture of its own. Fork returns no handle, so without a teardown the actor
-	// could hold a worker forever under a name nobody upstream still has. Tear it down first, so the
-	// refusal says what the teardown left.
+	// RAM, or may hold a capture of its own. Fork returns no handle, so attempt exact release
+	// before returning a refusal that describes the cleanup result.
 	if info.Status != StatusRunning || info.MemoryNotRestored || !info.NoCapture {
 		outcome := b.forkReleaseOutcome(ctx, childRef, created.UID, tagged.UID)
 		err = b.refuseForkClone(ctx, childRef, created, info, outcome)
@@ -1583,7 +1582,7 @@ func (b *Backend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOp
 	inc, err = b.incarnation(ctx, child, info, forkCloneTornDown)
 	if err != nil {
 		// Not reached: the clone runs, restored its memory and reports its UID (checked above), which
-		// is all incarnation checks. Tear it down all the same, so a check added there cannot leak it.
+		// is all incarnation checks. Attempt exact release in case a check is added there.
 		_ = b.releaseFailedFork(ctx, child, created.UID, tagged.UID, true)
 		b.memoryLostWarned.Delete(child)
 		return partial(child, owned), err
@@ -1900,11 +1899,11 @@ func (b *Backend) incarnation(ctx context.Context, uid string, info ActorInfo, o
 // but its RAM is not the snapshot's, and the journal cannot rebuild it (I4). It names the session
 // and the actor; outcome says what was left behind.
 //
-// Outside a fork's clone, which Fork tears down, the actor keeps its worker and every later turn
-// is refused until the actor itself is deleted (DeleteSession does not stop it; an operator must
-// delete the substrate actor), so the first refusal for each actor UID is also logged at Warn for
-// operators; repeats are not. Stop forgets the session's entry when it deletes the actor, and
-// Fork when it tears the clone down.
+// Fork attempts exact release of a refused clone. Otherwise, the actor keeps its worker and every
+// later turn is refused until the actor itself is deleted (DeleteSession does not stop it; an
+// operator must delete the Substrate actor). The first refusal for each actor UID is logged at Warn;
+// repeats are not. Stop forgets the session's entry when it deletes the actor. Fork clears the
+// entry after reporting this clone refusal.
 func (b *Backend) memoryNotRestored(ctx context.Context, name string, info ActorInfo, outcome string) error {
 	if prev, loaded := b.memoryLostWarned.Swap(name, info.UID); !loaded || prev != info.UID {
 		observability.Logger(ctx, b.logger).WarnContext(ctx, "refused a memory-tier actor that did not restore its memory snapshot",

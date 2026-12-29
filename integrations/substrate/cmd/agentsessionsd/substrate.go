@@ -248,9 +248,8 @@ var ateapiReconnectBackoff = grpc.ConnectParams{
 // of holding it, and the turn or the agentctl call behind it, forever when the caller's context has
 // no deadline (agentctl exec sends none). A caller's earlier deadline still applies. The bound is
 // per call, not per operation, so a backend's follow-up read after a failed call gets its own. It
-// is the daemon's model call timeout (model/openai), above the 30s the substrate backend allows a
-// failed fork's teardown, because SuspendActor and ResumeActor return only once the actor's RAM
-// snapshot is taken or restored.
+// matches the daemon's model call timeout (model/openai) and gives SuspendActor and ResumeActor
+// time to take or restore the actor's RAM snapshot. Failed-fork release has a separate 30s budget.
 var ateapiCallTimeout = 2 * time.Minute
 
 // ateapiDeadline is a unary interceptor that gives every call at most timeout. The ControlClient

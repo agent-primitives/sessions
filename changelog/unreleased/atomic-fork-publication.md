@@ -4,11 +4,16 @@ category: Compatibility
 
 - Fork publishes all children together after every child is ready. Unpublished children are
   omitted from `ListSessions`; `Replay` returns no records, and `GetSession`, `Exec`, `Resume`,
-  `Fork`, and `DeleteSession` treat their UIDs as unknown. Failed or interrupted forks stay hidden;
-  the host attempts to stop children it provisioned before a synchronous failure. The daemon
-  and embedded `agentctl` record deletion intent for abandoned children on startup without
-  reclaiming compute. Admission refusals leave no child records. If the first runtime call certifies a busy refusal without child
-  effects, the SQLite journal drops the reservation instead of adding tombstones.
+  `Fork`, and `DeleteSession` treat their UIDs as unknown. Failed or interrupted forks stay hidden.
+  On synchronous failure, rollback attempts to release Substrate actors and fork tags by exact
+  provider UID, without suspending actors or deleting replacements under the same name. Uncertain
+  outcomes retain ownership evidence, and tags stay when their borrowers may remain. The host
+  no longer calls `Stop` for failed forks; custom runtimes can opt in to host-side rollback with
+  `api.ResourceReleaseRuntime`.
+  `DeleteSession` still records intent only. The daemon and embedded `agentctl` record deletion
+  intent for abandoned children on startup without reclaiming compute. Admission refusals leave
+  no child records. If the first runtime call certifies a busy refusal without child effects, the
+  SQLite journal drops the reservation instead of adding tombstones.
 - Custom `session.SessionStore` implementations must replace `ForkSessionLog` with
   `IsSessionPublished`, `ReserveFork`, `PublishFork`, and `AbortFork`. They can implement
   `DiscardFork` to discard a reservation after a verified no-effect refusal; otherwise the host

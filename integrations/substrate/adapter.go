@@ -6,8 +6,9 @@
 // substrate is one backend that adapts to our interface, not a dependency of the neutral core.
 //
 // Mapping: Create->CreateActor; Resume->ResumeActor; Suspend->SuspendActor; Delete->DeleteActor;
-// Status->GetActor; clone->CreateTag{source_actor}+CreateActor{source_tag}; release->DeleteTag. The
-// interface is frozen our side; this is a pure translation of the generated client.
+// Status->GetActor; clone->CreateTag{source_actor}+CreateActor{source_tag}. Exact release sets
+// DeleteOptions.Uid on DeleteActor or DeleteTag. The core interfaces do not depend on the
+// generated client.
 package ateadapter
 
 import (

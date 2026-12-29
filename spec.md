@@ -2422,9 +2422,9 @@ empty for that later work. Rollout is in §18.
   refused actor is left running and not handed out. A stateful `Fork` checks the clone its
   `ResumeActor` reports against the child's empty checkpoint, so a clone another caller resumed and
   captured before that resume is refused with `substrate.ErrActorBusy` (`ABORTED`) and logged at
-  `WARN`; the clone is torn down best effort (a failed teardown is logged at `WARN` naming what it
-  leaves), the host attempts to tombstone the unpublished batch (`OPS-27`), and a retry clones a
-  new child.
+  `WARN`. The runtime attempts exact-UID release and logs a `WARN` identifying any resource it
+  tries and fails to release. It retains the tag if actor release is unresolved. The host attempts
+  to tombstone the unpublished batch (`OPS-27`), and a retry clones a new child.
   This sees only what the response reports; it is no precondition on the resume. It fails closed: a capture whose `SUSPEND` append
   failed, another host's capture before its append, or a suspend outside sessions is refused too,
   and nothing in sessions recovers the session after it. One window remains: a crash, revert and

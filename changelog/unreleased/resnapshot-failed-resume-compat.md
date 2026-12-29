@@ -14,7 +14,7 @@ category: Compatibility
   `ABORTED` on peer journal movement after Restore even when `expected_last_seq` was omitted,
   instead of claiming the later head without restoring it. On a journal with both methods, that
   refusal does not fence out the peer; without them, a peer that writes between the check and the
-  fence mint still can be. On a journal with both methods, a failed `Resume` that has read or minted
-  a fence also rereads the session's fence before it asks an `api.CleanupRuntime` to release the
-  compute. If another writer has fenced the session, or the fence cannot be read, it releases
-  nothing and returns `placement.ErrComputeLeftRunning` with the original error as its cause.
+  fence mint still can be. On a journal with both methods, a failed `Resume` also rereads the
+  session's fence before it asks an `api.CleanupRuntime` to release the compute. If another writer
+  has fenced the session, or the fence cannot be read, it releases nothing and returns
+  `placement.ErrComputeLeftRunning` with the original error as its cause.

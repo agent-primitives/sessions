@@ -532,10 +532,12 @@ reads the catalog that registration writes; the reference daemon does.
   head and `fence` is the current fence. Otherwise it MUST return the conflict or fenced error
   `Append` would (`LOG-7`, `LOG-12`) and change nothing. The comparisons and the mint are one atomic
   step. Both return an error wrapping `eventlog.ErrDeleted` for a deleted session. The reference
-  host uses them in a `Resume` from the session's own checkpoint (`OPS-19`): to snapshot the compute
-  again after a failure, and to mint the turn's fence only if the journal has not moved. Without
-  them it never takes that snapshot or mints a fence for it, the compute follows `RT-7`, and a write
-  between the source check and the mint can still be fenced out by a `Resume` that is then refused.
+  host uses them in a `Resume` from the session's own checkpoint (`OPS-19`), to snapshot the compute
+  again after a failure and to mint the turn's fence only if the journal has not moved, and in every
+  `Resume` to check that no peer has fenced before it releases compute (`RT-7`). Without them it
+  never takes that snapshot or mints a fence for it, the compute follows `RT-7` without that check,
+  and a write between the source check and the mint can still be fenced out by a `Resume` that is
+  then refused.
 - No conformance test runs a second store. `session/store_test.go` drives the reference host
   through a wrapper that exposes only these interfaces, with and without the optional allocation,
   `ReadProto` and conditional fence methods, and commits a deletion between each operation's lookup
@@ -2273,10 +2275,11 @@ The reference host takes it as `placement.Backend` in
     replacement, nobody owns the compute.
   - Nobody owns it: the host calls `api.CleanupRuntime.ReleaseSession` for the session, bounded at
     30s and detached from the caller's cancellation. After a successful release it returns the error
-    unchanged. A peer that has only fenced shows in no record, so a `Resume` first rereads the
-    session's fence if the journal implements the conditional fence methods (`STORE-7`) and the call
-    has read or minted a fence. If that fence is no longer the current one, another owner may hold
-    the compute; if it cannot be read, the owner is unknown. Either way the host releases nothing.
+    unchanged. A peer that has only fenced shows in no record, so where the journal implements the
+    conditional fence methods (`STORE-7`), a `Resume` reads the session's fence before restore and
+    rereads it before it releases. If the current fence is neither that one nor one the call minted
+    since, another owner may hold the compute; if it cannot be read, the owner is unknown. Either
+    way the host releases nothing.
 
   In the second and third cases, or when the backend has no `api.CleanupRuntime` or the release
   fails, the error is a `placement.ComputeLeftRunningError` (`placement.ErrComputeLeftRunning`).

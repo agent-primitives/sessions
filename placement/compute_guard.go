@@ -129,8 +129,8 @@ type computeGuard struct {
 	// override is set when the operation runs on a Placer other than the session's own (an
 	// ExecRequest.harness override, or the recovery of a turn recorded on one).
 	override bool
-	// fence is the last one the operation read or minted, and fences rereads it before a release. fences
-	// is nil when the operation has none yet or its store cannot read one.
+	// fence is the one a Resume read before Restore or has minted since, and fences rereads it before a
+	// release. fences is nil for an Exec, and when the store cannot read a fence.
 	fences fenceClaimer
 	fence  int64
 	armed  bool

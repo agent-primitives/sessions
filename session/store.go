@@ -40,8 +40,8 @@ import (
 //   - A Resume that fails after restoring compute suspends that compute again only if the journal's
 //     optional CurrentFence and NewFenceIfCurrent methods show that no other writer has fenced the
 //     session meanwhile. NewFenceIfCurrent compares the head and the fence and mints in one step.
-//     Without both methods the compute is released or reported instead, so a journal that wraps
-//     another forwards them.
+//     Without both methods the compute is released or reported instead, and a release cannot check
+//     for a writer that has only fenced, so a journal that wraps another forwards them.
 //   - Trace links between a session's operations go through the store's optional
 //     ExchangeTraceParent and InitTraceParent methods (traceLinkStore); a store without them
 //     still serves every RPC, and its sessions' operations are traced but not linked.

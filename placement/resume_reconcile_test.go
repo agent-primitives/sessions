@@ -966,6 +966,34 @@ func TestFailedResumeRereadsFenceBeforeRelease(t *testing.T) {
 	}
 }
 
+type mintThenHeadFaultStore struct {
+	fenceFaultStore
+	mints int
+}
+
+func (s *mintThenHeadFaultStore) NewFence() (int64, error) {
+	fence, err := s.Store.NewFence()
+	if s.mints++; s.mints == 2 { // the turn's own fence; the first is the early one before Restore
+		s.headErr = s.err
+	}
+	return fence, err
+}
+
+// A cursor-checked Resume that mints the turn's fence and then cannot read the head still knows that
+// fence as its own, so its compute is released.
+func TestFailedResumeKnowsItsOwnFenceAfterFailedHeadRead(t *testing.T) {
+	storage, trace, zero := errors.New("injected head failure"), new([]string), int64(0)
+	log := &mintThenHeadFaultStore{fenceFaultStore: fenceFaultStore{Store: eventlog.AsStore(eventlog.New()), err: storage}}
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return echoagent.Harness{}, func() error { return nil }, nil
+	}))
+	err := p.Resume(t.Context(), log, "s", func(c *resumeConfig) { c.expectedLastSeq = &zero })
+	if !errors.Is(err, storage) || errors.Is(err, ErrComputeLeftRunning) || log.mints != 2 || !slices.Contains(*trace, "release") {
+		t.Fatalf("Resume = %v mints=%d trace=%v, want the head failure and the compute released", err, log.mints, *trace)
+	}
+}
+
 type snapshotFailBackend struct{ *restoreHookBackend }
 
 func (snapshotFailBackend) Snapshot(context.Context, api.Incarnation, api.SnapshotKind) (api.SnapshotRef, error) {

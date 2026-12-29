@@ -1285,7 +1285,8 @@ func (p *Placer) resumeApproval(log eventlog.Store, sessionUID string, state *co
 // resumeFence checks the cursor after fencing older writers. A checked early mint has no harness
 // connection yet, so hold the checkpoint mark until it completes: Fork must not miss that mint and
 // snapshot under a fence it can invalidate. Never hold the mark through Restore or openHarness,
-// which must still be able to open the turn's connection.
+// which must still be able to open the turn's connection. The minted fence is returned with an error of
+// the check too, so that the caller still knows it as its own.
 func (p *Placer) resumeFence(log eventlog.Store, sessionUID string, expected *int64) (int64, error) {
 	if expected != nil {
 		if err := p.sessions.markCheckpoint(sessionUID); err != nil {
@@ -1297,10 +1298,7 @@ func (p *Placer) resumeFence(log eventlog.Store, sessionUID string, expected *in
 	if err != nil {
 		return 0, err
 	}
-	if err := checkResumeHead(log, expected); err != nil {
-		return 0, err
-	}
-	return fence, nil
+	return fence, checkResumeHead(log, expected)
 }
 
 // resume runs the recovery transition with the session guard already held by Placer or Registry.
@@ -1524,13 +1522,15 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	default:
 		fence, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
 	}
+	if fence != 0 {
+		guard.expectFence(fences, fence)
+	}
 	if err != nil {
 		fenceFinished(err, "error_kind", "new_fence_failed")
 		return err
 	}
 	fenceFinished(nil)
 	inc.FenceToken = fence
-	guard.expectFence(fences, fence)
 	if sourceBound {
 		err := reconcileSource.requireUnchanged(log)
 		if err == nil && canReconcile {

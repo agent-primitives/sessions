@@ -216,9 +216,10 @@ func (s failedResumeSource) bind(records []eventlog.Record) error {
 	return nil
 }
 
-// readUnchanged reads the journal after a failed Resume and refuses one that is not the source plus
-// the records recovery committed: it must verify from genesis to the expected head hash and carry the
-// same fences. wire is the evidence requireSameJournal compares again after the capture.
+// readUnchanged reads the journal once a Resume failed or lost its fence, and refuses one that is
+// not the source plus the records recovery committed: it must verify from genesis to the expected
+// head hash and carry the same fences. wire is the evidence requireSameJournal compares again after
+// the capture.
 func (s failedResumeSource) readUnchanged(log eventlog.Store) (records []eventlog.Record, wire []byte, err error) {
 	records, wire, err = readVerifiedJournal(log)
 	if err != nil {

@@ -788,24 +788,25 @@ func TestResumeReportsPeerWriteBeforePeerFence(t *testing.T) {
 
 type sourceFaultStore struct {
 	fenceHookStore
-	headErr, writableErr error
-	changeHash           bool // the next Read returns another hash for the last record
+	readErr, writableErr error // readErr fails only the next Read
+	changeHash           bool  // the next Read returns another hash for the last record
+	corrupt              bool  // every Read returns other content for record 2, under its stored hash
 }
 
 func (s *sourceFaultStore) Read(from int64) ([]eventlog.Record, error) {
+	if err := s.readErr; err != nil {
+		s.readErr = nil
+		return nil, err
+	}
 	records, err := s.fenceHookStore.Read(from)
 	if s.changeHash && len(records) > 0 {
 		s.changeHash = false
 		records[len(records)-1].Hash = "changed"
 	}
-	return records, err
-}
-
-func (s *sourceFaultStore) Head() (int64, error) {
-	if s.headErr != nil {
-		return 0, s.headErr
+	if s.corrupt && from <= 2 {
+		records[2-from].Event.Message = api.TextMessage("user", "corrupted")
 	}
-	return s.fenceHookStore.Head()
+	return records, err
 }
 
 func (s *sourceFaultStore) CheckWritable() error { return s.writableErr }
@@ -819,9 +820,10 @@ func TestResumeReportsPeerFenceWithSourceFault(t *testing.T) {
 		want         error
 		verification bool
 	}{
-		"head read fails": {want: eventlog.ErrFenced, fault: func(s *sourceFaultStore) { s.headErr = errors.New("injected head failure") }},
-		"source changed":  {want: controller.ErrJournalTampered, verification: true, fault: func(s *sourceFaultStore) { s.changeHash = true }},
-		"session deleted": {want: eventlog.ErrDeleted, fault: func(s *sourceFaultStore) { s.writableErr = eventlog.ErrDeleted }},
+		"read fails":             {want: eventlog.ErrFenced, fault: func(s *sourceFaultStore) { s.readErr = errors.New("injected read failure") }},
+		"older record corrupted": {want: controller.ErrJournalTampered, verification: true, fault: func(s *sourceFaultStore) { s.corrupt = true }},
+		"source changed":         {want: controller.ErrJournalTampered, verification: true, fault: func(s *sourceFaultStore) { s.changeHash = true }},
+		"session deleted":        {want: eventlog.ErrDeleted, fault: func(s *sourceFaultStore) { s.writableErr = eventlog.ErrDeleted }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			base := eventlog.New()

@@ -868,7 +868,7 @@ func (s *fenceFaultStore) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64
 		if s.onFailedMint != nil {
 			s.onFailedMint()
 		}
-		return 0, s.err
+		return fence + 1, s.err // the token it proposed, as a store whose commit failed can return
 	}
 	return s.Store.(fenceClaimer).NewFenceIfCurrent(expectedLastSeq, fence)
 }

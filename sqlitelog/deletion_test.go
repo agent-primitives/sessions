@@ -394,6 +394,28 @@ func TestNewFenceIfCurrentRefusesOtherHandlesFence(t *testing.T) {
 	}
 }
 
+// A conditional mint whose commit fails returns no token: another writer can still be given that one.
+func TestNewFenceIfCurrentFailedCommitReturnsNoFence(t *testing.T) {
+	s := deletionStore(t, filepath.Join(t.TempDir(), "fence.db"))
+	log := s.Session("s")
+	fence, err := log.NewFence()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`PRAGMA foreign_keys=ON;
+		CREATE TABLE fence_parent (id INTEGER PRIMARY KEY);
+		CREATE TABLE fence_child (id INTEGER REFERENCES fence_parent(id) DEFERRABLE INITIALLY DEFERRED);
+		CREATE TRIGGER fail_fence AFTER UPDATE ON sessions BEGIN INSERT INTO fence_child VALUES(42); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if minted, err := log.NewFenceIfCurrent(0, fence); err == nil || minted != 0 {
+		t.Fatalf("mint with a failed commit = %d, %v, want 0 and an error", minted, err)
+	}
+	if current, err := log.CurrentFence(); err != nil || current != fence {
+		t.Fatalf("current fence = %d, %v, want %d unchanged", current, err, fence)
+	}
+}
+
 // Of concurrent conditional mints over one fence, across handles, exactly one succeeds.
 func TestNewFenceIfCurrentIsAtomicAcrossHandles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fence.db")

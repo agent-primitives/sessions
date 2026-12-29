@@ -17,4 +17,6 @@ category: Compatibility
   fence mint still can be. On a journal with both methods, a failed `Resume` also rereads the
   session's fence before it asks an `api.CleanupRuntime` to release the compute. If another writer
   has fenced the session, or the fence cannot be read, it releases nothing and returns
-  `placement.ErrComputeLeftRunning` with the original error as its cause.
+  `placement.ErrComputeLeftRunning` with the original error as its cause. The reread is a check, not
+  a lock: a peer that has restored the compute but not fenced yet, or that fences between the reread
+  and the release, can still lose it.

@@ -1247,16 +1247,17 @@ head. A peer write, a newer fence, an unsafe incomplete memory turn, a replaceme
 failure, or a failed checkpoint leaves the actor to the compute guard. On a journal with both
 `CurrentFence` and `NewFenceIfCurrent`, the guard also rereads the session's fence before it
 releases compute through `api.CleanupRuntime`, and only reports the compute if another writer has
-fenced the session or the fence cannot be read. A custom journal or wrapper therefore needs both
-methods for this check too, not only for reconciliation: without them, the guard cannot see a peer
-that has fenced but written nothing. If capture succeeds but publication fails, the actor is cold on
-an unrecorded checkpoint. Memory-tier operations fail closed rather than adopting it; a stateless
-`Exec` can attach and reconstruct from the journal. This reconciliation does not roll back effects
-from a failed interrupted turn. It is not a cross-host lease. A peer that has restored the actor but
-not fenced yet, or that fences between the check and the capture, can still have its actor
-suspended; in the second case fencing and CAS refuse the stale publication but cannot undo the
-physical capture. A peer that fenced before this Resume began is superseded, as by any later Resume,
-and has to retry.
+fenced the session or the fence cannot be read. The reread is a check, not a lock: a peer that has
+restored the compute but not fenced yet, or that fences between the reread and the release, can
+still lose it. A custom journal or wrapper needs both methods for this check too, not only for
+reconciliation: without them, the guard cannot see a peer that has fenced but written nothing. If
+capture succeeds but publication fails, the actor is cold on an unrecorded checkpoint. Memory-tier
+operations fail closed rather than adopting it; a stateless `Exec` can attach and reconstruct from
+the journal. This reconciliation does not roll back effects from a failed interrupted turn. It is
+not a cross-host lease. A peer that has restored the actor but not fenced yet, or that fences
+between the check and the capture, can still have its actor suspended; in the second case fencing
+and CAS refuse the stale publication but cannot undo the physical capture. A peer that fenced before
+this Resume began is superseded, as by any later Resume, and has to retry.
 
 ## The transport: harnesswire through atenet-router
 

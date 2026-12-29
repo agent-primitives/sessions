@@ -1539,8 +1539,14 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			// the session was deleted or the source fails verification, report that instead. Recovery will
 			// not verify the chain, so this reads all of it.
 			if err = requireCurrentFence(fences, fence); errors.Is(err, eventlog.ErrFenced) {
-				if _, _, moved := reconcileSource.readUnchanged(log); isReconcileContention(moved) || IsJournalVerificationFailure(moved) {
+				if _, moved := reconcileSource.readUnchanged(log); isReconcileContention(moved) || IsJournalVerificationFailure(moved) {
 					err = moved
+				}
+				// A deletion moves the head too, and can commit after readUnchanged's own writable check.
+				if errors.Is(err, eventlog.ErrConflict) {
+					if deleted := eventlog.CheckWritable(log); errors.Is(deleted, eventlog.ErrDeleted) {
+						err = deleted
+					}
 				}
 			}
 		}

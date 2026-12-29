@@ -41,9 +41,13 @@ func TestFailedResumeSourceMatchesTypedJournalValues(t *testing.T) {
 	if !ok || !sourceHeadsMatch(records, source.sourceHead, source.expectedHead) {
 		t.Fatal("typed JSON value disabled unchanged reconciliation evidence")
 	}
-	_, wire, err := source.readUnchanged(eventlog.AsStore(log))
+	verified, err := source.readUnchanged(eventlog.AsStore(log))
 	if err != nil {
 		t.Fatalf("unchanged typed journal = %v", err)
+	}
+	wire, err := verified.encode()
+	if err != nil {
+		t.Fatal(err)
 	}
 	records[0].Event.ToolCall.Args["count"] = int(4)
 	journal := &reconcileChangingStore{Store: eventlog.AsStore(log), records: records}
@@ -236,7 +240,11 @@ func TestFailedResumeEvidenceDetectsEnvelopeMutation(t *testing.T) {
 		store.records = append(store.records, eventlog.RecordToProto(record))
 	}
 	source, _ := failedResumeReconcileSource(records, "s", api.RuntimeCapabilities{})
-	_, wire, err := source.readUnchanged(store)
+	verified, err := source.readUnchanged(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := verified.encode()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +263,7 @@ func TestFailedResumeEvidenceDetectsEnvelopeMutation(t *testing.T) {
 	}
 	store.records[0] = proto.Clone(original).(*v1.LogRecord)
 	changeFence(store.records[0])
-	if _, _, err := source.readUnchanged(store); !IsJournalVerificationFailure(err) {
+	if _, err := source.readUnchanged(store); !IsJournalVerificationFailure(err) {
 		t.Fatalf("fence changed since the source read = %v, want trusted refusal", err)
 	}
 
@@ -844,6 +852,64 @@ func TestResumeReportsPeerFenceWithSourceFault(t *testing.T) {
 				t.Fatalf("Resume = %v, want %v (verification failure %t) with the compute reported, not released", err, tc.want, tc.verification)
 			}
 		})
+	}
+}
+
+// deletedInRecheckLog is a SQLite journal whose session is deleted between the recheck's writable check
+// and its read, once a peer's fence has been seen.
+type deletedInRecheckLog struct {
+	*sqlitelog.Log
+	fenceReads           int
+	fencePeer, deleteNow func()
+	beforeRead           func()
+}
+
+func (l *deletedInRecheckLog) CurrentFence() (int64, error) {
+	if l.fenceReads++; l.fenceReads == 2 { // the check after the dial
+		l.fencePeer()
+		l.beforeRead = l.deleteNow
+	}
+	return l.Log.CurrentFence()
+}
+
+func (l *deletedInRecheckLog) ReadProto(from int64) ([]*v1.LogRecord, error) {
+	if hook := l.beforeRead; hook != nil {
+		l.beforeRead = nil
+		hook()
+	}
+	return l.Log.ReadProto(from)
+}
+
+// A deletion advances the head too, so the recheck that meets one halfway sees a moved journal. It must
+// still report the deletion, which is final, and not a conflict the caller would retry.
+func TestResumeReportsDeletionDuringLostFenceRecheck(t *testing.T) {
+	store, err := sqlitelog.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	base := store.Session("s")
+	seedGuardJournal(t, base, "cold", "echo", "")
+	deleted := false
+	log := &deletedInRecheckLog{Log: base,
+		fencePeer: func() {
+			if _, err := base.NewFence(); err != nil {
+				t.Error(err)
+			}
+		},
+		deleteNow: func() {
+			deleted = true
+			if _, err := store.DeleteSession(t.Context(), "s"); err != nil {
+				t.Error(err)
+			}
+		}}
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		return echoagent.Harness{}, func() error { return nil }, nil
+	}))
+	err = p.Resume(t.Context(), log, "s")
+	if !deleted || !errors.Is(err, eventlog.ErrDeleted) || errors.Is(err, eventlog.ErrConflict) || !errors.Is(err, ErrComputeLeftRunning) {
+		t.Fatalf("Resume = %v deleted=%t, want ErrDeleted with the compute reported", err, deleted)
 	}
 }
 

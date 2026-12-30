@@ -467,7 +467,7 @@ func (p *Placer) Exec(ctx context.Context, log eventlog.Store, sessionUID string
 		return api.Incarnation{}, err
 	}
 	if err := checkCursor(headBefore, expectedLastSeq); err != nil {
-		return api.Incarnation{}, err
+		return api.Incarnation{}, movedOrDeleted(log, err)
 	}
 	// The backend needs the started-turn count to tell a new session from one whose compute is gone:
 	// a memory-tier harness can be cold-started only for the former (api.ErrMemoryStateLost). Only
@@ -1069,7 +1069,7 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 	// A peer may decide the gate after handoffPark's inspection. Report that movement before the
 	// newer state can be mistaken for an unsafe checkpoint boundary.
 	if cursor != nil && head != cursor.head {
-		return api.SnapshotRef{}, fmt.Errorf("%w: session head changed from seq %d to %d while approval handoff was being prepared", eventlog.ErrConflict, cursor.head, head)
+		return api.SnapshotRef{}, movedOrDeleted(log, fmt.Errorf("%w: session head changed from seq %d to %d while approval handoff was being prepared", eventlog.ErrConflict, cursor.head, head))
 	}
 	// Stateless recovery reconstructs the required harness state from the journal, so replaying an
 	// incomplete turn is safe regardless of whether the runtime retained process memory. A
@@ -1098,7 +1098,7 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 			return api.SnapshotRef{}, fmt.Errorf("placement: reread session head: %w", err)
 		}
 		if currentHead != head {
-			return api.SnapshotRef{}, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend was being prepared", eventlog.ErrConflict, head, currentHead)
+			return api.SnapshotRef{}, movedOrDeleted(log, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend was being prepared", eventlog.ErrConflict, head, currentHead))
 		}
 	} else if memoryCheckpoint || journal != nil {
 		// Public memory Suspend and every Registry-routed Suspend confirm that the append-only journal
@@ -1108,7 +1108,7 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 			return api.SnapshotRef{}, fmt.Errorf("placement: reread session head: %w", err)
 		}
 		if currentHead != head {
-			return api.SnapshotRef{}, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend was being prepared", eventlog.ErrConflict, head, currentHead)
+			return api.SnapshotRef{}, movedOrDeleted(log, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend was being prepared", eventlog.ErrConflict, head, currentHead))
 		}
 	}
 	// Pass the checkpoint the journal last recorded too, so the backend refuses compute holding a
@@ -1168,7 +1168,7 @@ func (p *Placer) suspend(ctx context.Context, log eventlog.Store, sessionUID str
 			return api.SnapshotRef{}, fmt.Errorf("placement: read session head after snapshot: %w", err)
 		}
 		if currentHead != head {
-			return api.SnapshotRef{}, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend captured compute", eventlog.ErrConflict, head, currentHead)
+			return api.SnapshotRef{}, movedOrDeleted(log, fmt.Errorf("%w: session advanced from seq %d to %d while Suspend captured compute", eventlog.ErrConflict, head, currentHead))
 		}
 	}
 	_, appendFinished := observability.BeginDebug(ctx, p.logger, "placement", "append_suspend_event", "session_uid", sessionUID)
@@ -1352,6 +1352,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 				head = recs[len(recs)-1].Seq
 			}
 			if err := checkCursor(head, *cfg.expectedLastSeq); err != nil {
+				err = movedOrDeleted(log, err)
 				sourceFinished(err, "error_kind", placementErrorKind(err))
 				return err
 			}
@@ -1541,12 +1542,6 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			if err = requireCurrentFence(fences, fence); errors.Is(err, eventlog.ErrFenced) {
 				if _, moved := reconcileSource.readUnchanged(log); isReconcileContention(moved) || IsJournalVerificationFailure(moved) {
 					err = moved
-				}
-				// A deletion moves the head too, and can commit after readUnchanged's own writable check.
-				if errors.Is(err, eventlog.ErrConflict) {
-					if deleted := eventlog.CheckWritable(log); errors.Is(deleted, eventlog.ErrDeleted) {
-						err = deleted
-					}
 				}
 			}
 		}

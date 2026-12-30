@@ -133,12 +133,25 @@ type computeGuard struct {
 	// release. fences is nil for an Exec, and when the store cannot read a fence.
 	fences fenceClaimer
 	fence  int64
-	armed  bool
-	inc    api.Incarnation
+	// peerFence is set while fence is one a Resume only read and no record carries yet: its holder may
+	// be using the compute and just not have written.
+	peerFence bool
+	armed     bool
+	inc       api.Incarnation
 }
 
-func (g *computeGuard) expectFence(fences fenceClaimer, fence int64) {
-	g.fences, g.fence = fences, fence
+// ownFence records a fence the operation minted, which superseded any earlier holder.
+func (g *computeGuard) ownFence(fences fenceClaimer, fence int64) {
+	g.fences, g.fence, g.peerFence = fences, fence, false
+}
+
+// readFence records the session's current fence, read after recs and minted by someone else.
+func (g *computeGuard) readFence(fences fenceClaimer, fence int64, recs []eventlog.Record) {
+	written := int64(0)
+	if len(recs) > 0 {
+		written = recs[len(recs)-1].Fence
+	}
+	g.fences, g.fence, g.peerFence = fences, fence, fence > written
 }
 
 func (g *computeGuard) arm(inc api.Incarnation) { g.armed, g.inc = true, inc }
@@ -225,6 +238,9 @@ func (g *computeGuard) checkFence() error {
 		return nil
 	}
 	switch err := requireCurrentFence(g.fences, g.fence); {
+	case err == nil && g.peerFence:
+		// The holder can also be a call that ended without writing. Nothing shows which.
+		return errors.New("ownership unknown: another writer fenced the session and has written nothing since")
 	case err == nil:
 		return nil
 	case errors.Is(err, eventlog.ErrFenced):

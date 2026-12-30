@@ -1069,6 +1069,63 @@ func TestResumeFailedFenceReadBeforeRestoreRestoresNothing(t *testing.T) {
 	}
 }
 
+// A peer that restored and fenced before this Resume started, and has written nothing yet, is not
+// superseded until this one mints. If it fails before that, the unchanged fence is still the peer's, so
+// the compute is reported, not released. A fence whose holder wrote the last record is no such sign.
+func TestFailedResumeKeepsComputeOfPeerThatFencedBefore(t *testing.T) {
+	injected := errors.New("injected failure")
+	for name, tc := range map[string]struct {
+		state                   string
+		live, override, checked bool
+		appendFails             bool // the dial succeeds and the RESUME append fails
+		peer, released          bool
+	}{
+		"no checkpoint":                  {state: "none", peer: true},
+		"override":                       {state: "cold", override: true, peer: true},
+		"live harness":                   {state: "cold", live: true, peer: true},
+		"superseded by the early fence":  {state: "none", checked: true, peer: true, released: true},
+		"superseded by the turn's fence": {state: "none", appendFails: true, peer: true, released: true},
+		"superseded by the claim":        {state: "cold", peer: true, released: true},
+
+		"no checkpoint, no peer": {state: "none", released: true},
+		"override, no peer":      {state: "cold", override: true, released: true},
+		"live harness, no peer":  {state: "cold", live: true, released: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base, trace := eventlog.New(), new([]string)
+			seedGuardJournal(t, eventlog.AsStore(base), tc.state, "echo", "")
+			head, peerFence := base.Head(), int64(0)
+			if tc.peer {
+				peerFence = base.NewFence()
+			}
+			// Snapshot fails, so that a Resume that could suspend the compute again falls back to the guard.
+			backend := snapshotFailBackend{&restoreHookBackend{onRestore: func() {},
+				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s", live: tc.live}}}}}
+			log := &fenceFaultStore{Store: eventlog.AsStore(base), failResume: tc.appendFails, err: injected}
+			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				if tc.appendFails {
+					return echoagent.Harness{}, func() error { return nil }, nil
+				}
+				return nil, nil, injected
+			}))
+			err := p.Resume(t.Context(), log, "s", func(c *resumeConfig) {
+				c.override = tc.override
+				if tc.checked {
+					c.expectedLastSeq = &head
+				}
+			})
+			if released := slices.Contains(*trace, "release"); !errors.Is(err, injected) || released != tc.released || errors.Is(err, ErrComputeLeftRunning) == tc.released {
+				t.Fatalf("Resume = %v released=%t, want the injected failure and released=%t", err, released, tc.released)
+			}
+			if tc.peer && !tc.released {
+				if _, err := base.Append(head, peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+					t.Fatalf("peer append = %v, want it to finish on the compute it kept", err)
+				}
+			}
+		})
+	}
+}
+
 type mintThenHeadFaultStore struct {
 	fenceFaultStore
 	mints int

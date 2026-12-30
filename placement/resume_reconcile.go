@@ -188,7 +188,7 @@ func (s failedResumeSource) requireUnchanged(log eventlog.Store) error {
 		return err
 	}
 	if head != s.expectedHead.seq {
-		return fmt.Errorf("%w: journal changed after Restore", eventlog.ErrConflict)
+		return movedOrDeleted(log, fmt.Errorf("%w: journal changed after Restore", eventlog.ErrConflict))
 	}
 	if head == 0 {
 		return nil
@@ -201,17 +201,18 @@ func (s failedResumeSource) requireUnchanged(log eventlog.Store) error {
 		return recoveryEvidenceChanged()
 	}
 	if len(records) != 1 || records[0].Seq != head {
-		return fmt.Errorf("%w: journal source changed after Restore", eventlog.ErrConflict)
+		return movedOrDeleted(log, fmt.Errorf("%w: journal source changed after Restore", eventlog.ErrConflict))
 	}
 	return nil
 }
 
-func (s failedResumeSource) bind(records []eventlog.Record) error {
+// bind refuses records, read from log, that are not the source plus what recovery committed.
+func (s failedResumeSource) bind(log eventlog.Store, records []eventlog.Record) error {
 	if len(records) > 0 && records[len(records)-1].Seq == s.expectedHead.seq && records[len(records)-1].Hash != s.expectedHead.hash {
 		return recoveryEvidenceChanged()
 	}
 	if !sourceHeadsMatch(records, s.sourceHead, s.expectedHead) {
-		return fmt.Errorf("%w: journal source changed during recovery", eventlog.ErrConflict)
+		return movedOrDeleted(log, fmt.Errorf("%w: journal source changed during recovery", eventlog.ErrConflict))
 	}
 	return nil
 }
@@ -244,7 +245,7 @@ func (s failedResumeSource) readUnchanged(log eventlog.Store) (verifiedJournal, 
 	if err != nil {
 		return verifiedJournal{}, err
 	}
-	if err := s.bind(journal.records); err != nil {
+	if err := s.bind(log, journal.records); err != nil {
 		return verifiedJournal{}, err
 	}
 	if !slices.EqualFunc(journal.records, s.fences, func(r eventlog.Record, fence int64) bool { return r.Fence == fence }) {
@@ -342,7 +343,7 @@ func (s *failedResumeStore) Read(from int64) ([]eventlog.Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.source.bind(records); err != nil {
+	if err := s.source.bind(s.Store, records); err != nil {
 		return nil, err
 	}
 	return records, nil

@@ -467,7 +467,7 @@ func (p *Placer) Exec(ctx context.Context, log eventlog.Store, sessionUID string
 		return api.Incarnation{}, err
 	}
 	if err := checkCursor(headBefore, expectedLastSeq); err != nil {
-		return api.Incarnation{}, err
+		return api.Incarnation{}, movedOrDeleted(log, err)
 	}
 	// The backend needs the started-turn count to tell a new session from one whose compute is gone:
 	// a memory-tier harness can be cold-started only for the former (api.ErrMemoryStateLost). Only
@@ -1352,6 +1352,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 				head = recs[len(recs)-1].Seq
 			}
 			if err := checkCursor(head, *cfg.expectedLastSeq); err != nil {
+				err = movedOrDeleted(log, err)
 				sourceFinished(err, "error_kind", placementErrorKind(err))
 				return err
 			}
@@ -1541,12 +1542,6 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			if err = requireCurrentFence(fences, fence); errors.Is(err, eventlog.ErrFenced) {
 				if _, moved := reconcileSource.readUnchanged(log); isReconcileContention(moved) || IsJournalVerificationFailure(moved) {
 					err = moved
-				}
-				// A deletion moves the head too, and can commit after readUnchanged's own writable check.
-				if errors.Is(err, eventlog.ErrConflict) {
-					if deleted := eventlog.CheckWritable(log); errors.Is(deleted, eventlog.ErrDeleted) {
-						err = deleted
-					}
 				}
 			}
 		}

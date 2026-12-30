@@ -288,7 +288,7 @@ func TestFailedResumeSourceClassifiesSameSequenceHashChange(t *testing.T) {
 	changed := append([]eventlog.Record(nil), records...)
 	changed[len(changed)-1].Hash = "changed"
 	journal := &reconcileChangingStore{Store: eventlog.AsStore(base), records: changed}
-	if err := source.bind(changed); !IsJournalVerificationFailure(err) {
+	if err := source.bind(journal, changed); !IsJournalVerificationFailure(err) {
 		t.Fatalf("bind = %v, want trusted journal-verification failure", err)
 	}
 	if err := source.requireUnchanged(journal); !IsJournalVerificationFailure(err) {

@@ -1390,19 +1390,19 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		if fenceBefore, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq); err != nil {
 			return err
 		}
+		guard.ownFence(fences, fenceBefore)
 	} else if claimable {
 		if fenceBefore, err = fences.CurrentFence(); err != nil {
 			return err
 		}
+		guard.readFence(fences, fenceBefore, recs)
 	}
-	// From here a failure can tell a peer's fence from this Resume's, whichever path it takes.
-	guard.expectFence(fences, fenceBefore)
 	// claimFence sets reconcileFence, or gives up reconciliation when a peer may hold the compute.
 	claimFence := func() (err error) {
 		reconcileFence, err = p.claimResumeFence(log, fences, sessionUID, fenceBefore, reconcileSource.head(), cfg.expectedLastSeq)
 		canReconcile = err == nil && reconcileFence != 0
 		if canReconcile {
-			guard.expectFence(fences, reconcileFence)
+			guard.ownFence(fences, reconcileFence)
 		}
 		return err
 	}
@@ -1523,7 +1523,7 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		fence, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
 	}
 	if fence != 0 {
-		guard.expectFence(fences, fence)
+		guard.ownFence(fences, fence)
 	}
 	if err != nil {
 		fenceFinished(err, "error_kind", "new_fence_failed")

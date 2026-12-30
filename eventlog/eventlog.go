@@ -62,11 +62,15 @@ type Log struct {
 func New() *Log { return &Log{} }
 
 // NewFrom returns a log seeded with a prefix (used to realize a replay-fork: the child
-// starts from a copy of the parent's records up to the fork point).
+// starts from a copy of the parent's records up to the fork point). Its fence continues from the
+// highest one those records carry.
 func NewFrom(prefix []Record) *Log {
-	cp := make([]Record, len(prefix))
-	copy(cp, prefix)
-	return &Log{records: cp}
+	l := &Log{records: make([]Record, len(prefix))}
+	copy(l.records, prefix)
+	for _, r := range prefix {
+		l.fence = max(l.fence, r.Fence)
+	}
+	return l
 }
 
 // Head returns the seq of the last committed record (0 if empty).

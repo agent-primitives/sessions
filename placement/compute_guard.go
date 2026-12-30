@@ -133,12 +133,29 @@ type computeGuard struct {
 	// release. fences is nil for an Exec, and when the store cannot read a fence.
 	fences fenceClaimer
 	fence  int64
-	armed  bool
-	inc    api.Incarnation
+	// readOnly is set while fence is one a Resume only read, not minted, and written is then the fence
+	// of the journal's last record at that read.
+	readOnly bool
+	written  int64
+	armed    bool
+	inc      api.Incarnation
 }
 
-func (g *computeGuard) expectFence(fences fenceClaimer, fence int64) {
-	g.fences, g.fence = fences, fence
+// ownFence records a fence the operation minted, which superseded any earlier holder.
+func (g *computeGuard) ownFence(fences fenceClaimer, fence int64) {
+	g.fences, g.fence, g.readOnly = fences, fence, false
+}
+
+// readFence records the session's current fence, read after recs and minted by someone else.
+func (g *computeGuard) readFence(fences fenceClaimer, fence int64, recs []eventlog.Record) {
+	g.fences, g.fence, g.readOnly, g.written = fences, fence, true, lastRecordFence(recs)
+}
+
+func lastRecordFence(recs []eventlog.Record) int64 {
+	if len(recs) == 0 {
+		return 0
+	}
+	return recs[len(recs)-1].Fence
 }
 
 func (g *computeGuard) arm(inc api.Incarnation) { g.armed, g.inc = true, inc }
@@ -207,7 +224,7 @@ func (g *computeGuard) settle(ctx context.Context, errp *error) {
 	case errors.Is(err, eventlog.ErrDeleted):
 		left.Cleanup = errors.New("release skipped: the session is deleted")
 	default:
-		left.Cleanup = g.checkFence()
+		left.Cleanup = g.checkFence(recs)
 		if left.Cleanup == nil {
 			left.Cleanup = g.release(ctx)
 		}
@@ -220,11 +237,16 @@ func (g *computeGuard) settle(ctx context.Context, errp *error) {
 
 // checkFence returns why the compute may not be released although no record shows an owner. A peer that
 // has only fenced may be using it, and the operation's own error need not show that.
-func (g *computeGuard) checkFence() error {
+func (g *computeGuard) checkFence(recs []eventlog.Record) error {
 	if g.fences == nil {
 		return nil
 	}
 	switch err := requireCurrentFence(g.fences, g.fence); {
+	case err == nil && g.readOnly && lastRecordFence(recs) != g.written:
+		return errors.New("ownership unknown: the fence of the journal's last record changed")
+	case err == nil && g.readOnly && g.fence > g.written:
+		// The holder can also be a call that ended without writing. Nothing shows which.
+		return errors.New("ownership unknown: another writer fenced the session and has written nothing since")
 	case err == nil:
 		return nil
 	case errors.Is(err, eventlog.ErrFenced):

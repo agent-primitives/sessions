@@ -172,3 +172,29 @@ func TestForkContinuesChain(t *testing.T) {
 		t.Fatalf("child chain verify: %v", err)
 	}
 }
+
+// A log seeded with records keeps minting past their fences: a token one of them already carries would
+// not tell its new holder from the record's writer.
+func TestNewFromContinuesFences(t *testing.T) {
+	parent := New()
+	parent.NewFence()
+	fence := parent.NewFence()
+	for i, text := range []string{"a", "b"} {
+		if _, err := parent.Append(int64(i), fence, out(text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	child := NewFrom(parent.Read(1))
+	if current := child.CurrentFence(); current != fence {
+		t.Fatalf("seeded fence = %d, want the records' %d", current, fence)
+	}
+	if _, err := child.Append(2, fence-1, out("zombie")); err != ErrFenced {
+		t.Fatalf("append below the seeded fence = %v, want ErrFenced", err)
+	}
+	if next := child.NewFence(); next != fence+1 {
+		t.Fatalf("first mint = %d, want %d", next, fence+1)
+	}
+	if first := NewFrom(nil).NewFence(); first != 1 {
+		t.Fatalf("first mint of an empty log = %d, want 1", first)
+	}
+}

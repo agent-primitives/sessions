@@ -1069,6 +1069,100 @@ func TestResumeFailedFenceReadBeforeRestoreRestoresNothing(t *testing.T) {
 	}
 }
 
+// A peer that restored and fenced before this Resume started, and has written nothing yet, is not
+// superseded until this one mints. If it fails before that, the unchanged fence is still the peer's, so
+// the compute is reported, not released. A fence whose holder wrote the last record is no such sign.
+func TestFailedResumeKeepsComputeOfPeerThatFencedBefore(t *testing.T) {
+	injected := errors.New("injected failure")
+	for name, tc := range map[string]struct {
+		state                   string
+		live, override, checked bool
+		appendFails             bool // the dial succeeds and the RESUME append fails
+		peer, released          bool
+	}{
+		"no checkpoint":                  {state: "none", peer: true},
+		"override":                       {state: "cold", override: true, peer: true},
+		"live harness":                   {state: "cold", live: true, peer: true},
+		"superseded by the early fence":  {state: "none", checked: true, peer: true, released: true},
+		"superseded by the turn's fence": {state: "none", appendFails: true, peer: true, released: true},
+		"superseded by the claim":        {state: "cold", peer: true, released: true},
+
+		"no checkpoint, no peer": {state: "none", released: true},
+		"override, no peer":      {state: "cold", override: true, released: true},
+		"live harness, no peer":  {state: "cold", live: true, released: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base, trace := eventlog.New(), new([]string)
+			seedGuardJournal(t, eventlog.AsStore(base), tc.state, "echo", "")
+			head, peerFence := base.Head(), int64(0)
+			if tc.peer {
+				peerFence = base.NewFence()
+			}
+			// Snapshot fails, so that a Resume that could suspend the compute again falls back to the guard.
+			backend := snapshotFailBackend{&restoreHookBackend{onRestore: func() {},
+				sharedSnapshotBackend: sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s", live: tc.live}}}}}
+			log := &fenceFaultStore{Store: eventlog.AsStore(base), failResume: tc.appendFails, err: injected}
+			p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+				if tc.appendFails {
+					return echoagent.Harness{}, func() error { return nil }, nil
+				}
+				return nil, nil, injected
+			}))
+			err := p.Resume(t.Context(), log, "s", func(c *resumeConfig) {
+				c.override = tc.override
+				if tc.checked {
+					c.expectedLastSeq = &head
+				}
+			})
+			if released := slices.Contains(*trace, "release"); !errors.Is(err, injected) || released != tc.released || errors.Is(err, ErrComputeLeftRunning) == tc.released {
+				t.Fatalf("Resume = %v released=%t, want the injected failure and released=%t", err, released, tc.released)
+			}
+			if tc.peer && !tc.released {
+				if _, err := base.Append(head, peerFence, api.Event{Kind: api.EventLifecycle, Lifecycle: &api.Lifecycle{Kind: api.LifecycleResume}}); err != nil {
+					t.Fatalf("peer append = %v, want it to finish on the compute it kept", err)
+				}
+			}
+		})
+	}
+}
+
+// refencedStore returns another fence for the last record on one numbered whole-journal read. The chain
+// does not cover fences, so such a journal still verifies.
+type refencedStore struct {
+	fenceHookStore
+	reads, at int
+	fence     int64
+}
+
+func (s *refencedStore) Read(from int64) ([]eventlog.Record, error) {
+	records, err := s.fenceHookStore.Read(from)
+	if from != 1 || len(records) == 0 {
+		return records, err
+	}
+	if s.reads++; s.at == 0 || s.reads <= s.at {
+		records[len(records)-1].Fence = s.fence
+	}
+	return records, err
+}
+
+// Whether a fence was written under is read from the last record. If that record's fence differs between
+// the read before Restore and the one after the failure, neither proves that the holder is done.
+func TestFailedResumeKeepsComputeWhenRecordFenceChanges(t *testing.T) {
+	base, trace := eventlog.New(), new([]string)
+	seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+	log := &refencedStore{fenceHookStore: fenceHookStore{Store: eventlog.AsStore(base)}, fence: base.NewFence()}
+	injected := errors.New("injected dial failure")
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: trace, snapshotLocal: "s"}}}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		log.at = log.reads // later reads return the stored fence again
+		return nil, nil, injected
+	}))
+	err := p.Resume(t.Context(), log, "s", func(c *resumeConfig) { c.override = true })
+	if !errors.Is(err, injected) || !errors.Is(err, ErrComputeLeftRunning) || slices.Contains(*trace, "release") {
+		t.Fatalf("Resume = %v runtime calls=%v, want the compute reported, not released", err, *trace)
+	}
+}
+
 type mintThenHeadFaultStore struct {
 	fenceFaultStore
 	mints int

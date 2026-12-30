@@ -119,7 +119,7 @@ func (p *Placer) boundResumeFence(log eventlog.Store, fences fenceClaimer, sessi
 			if err := checkResumeHead(log, expected); err != nil {
 				return 0, err
 			}
-			return 0, fmt.Errorf("%w: journal changed after Restore", eventlog.ErrConflict)
+			return 0, movedOrDeleted(log, fmt.Errorf("%w: journal changed after Restore", eventlog.ErrConflict))
 		case err != nil:
 			return 0, err // a token returned with an error may not be this Resume's
 		}

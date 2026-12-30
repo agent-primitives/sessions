@@ -329,3 +329,51 @@ func TestResumeReportsFailedDeletionCheck(t *testing.T) {
 		t.Fatalf("Resume = %v, want the failed check's error", err)
 	}
 }
+
+// afterMintLog is a SQLite journal that runs beforeMint and afterMint around a conditional mint.
+type afterMintLog struct {
+	*sqlitelog.Log
+	beforeMint, afterMint func()
+}
+
+func (l *afterMintLog) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
+	l.beforeMint()
+	minted, err := l.Log.NewFenceIfCurrent(expectedLastSeq, fence)
+	l.afterMint()
+	return minted, err
+}
+
+// A peer's write refuses the turn's conditional mint as a conflict. If the session is deleted before that
+// is reported, the deletion is what the caller must see.
+func TestResumeReportsDeletionAfterRefusedMint(t *testing.T) {
+	store, err := sqlitelog.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	base := store.Session("s")
+	seedGuardJournal(t, base, "cold", "echo", "")
+	head, err := base.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := &afterMintLog{Log: base, beforeMint: func() {
+		fence, err := base.NewFence()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := base.Append(head, fence, suspendEvent); err != nil {
+			t.Fatal(err)
+		}
+	}, afterMint: func() {
+		if _, err := store.DeleteSession(t.Context(), "s"); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	p, _ := newDeletionPlacer(t, false)
+	// An override claims no fence after Restore, so its only conditional mint is the turn's own.
+	err = p.Resume(t.Context(), log, "s", func(c *resumeConfig) { c.override = true })
+	if !errors.Is(err, eventlog.ErrDeleted) || errors.Is(err, eventlog.ErrConflict) {
+		t.Fatalf("Resume = %v, want ErrDeleted", err)
+	}
+}

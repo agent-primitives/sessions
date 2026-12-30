@@ -28,8 +28,9 @@ var ErrComputeLeftRunning = errors.New("placement: compute instance may still be
 // on this path (RT-7) and did not release the compute either: the backend has no
 // api.CleanupRuntime, the release failed, the journal could not be read or verified (hash chain) or
 // is shorter than it was before the operation, the journal does not record whether the latest
-// resume ran on this harness, or another owner (a writer that committed during the operation, a
-// checkpoint, a newer fence, a deletion) may hold it, so a release could pull it from under them.
+// resume ran on this harness, the session's fence could not be read, or another owner (a writer
+// that committed during the operation, a checkpoint, a newer fence, a deletion) may hold it, so a
+// release could pull it from under them.
 //
 // The error the operation failed with is Cause: errors.Is and errors.As reach it through Unwrap,
 // so its classification (and the gRPC code session.Service maps it to) is unchanged. Cleanup says
@@ -128,8 +129,16 @@ type computeGuard struct {
 	// override is set when the operation runs on a Placer other than the session's own (an
 	// ExecRequest.harness override, or the recovery of a turn recorded on one).
 	override bool
-	armed    bool
-	inc      api.Incarnation
+	// fence is the one a Resume read before Restore or has minted since, and fences rereads it before a
+	// release. fences is nil for an Exec, and when the store cannot read a fence.
+	fences fenceClaimer
+	fence  int64
+	armed  bool
+	inc    api.Incarnation
+}
+
+func (g *computeGuard) expectFence(fences fenceClaimer, fence int64) {
+	g.fences, g.fence = fences, fence
 }
 
 func (g *computeGuard) arm(inc api.Incarnation) { g.armed, g.inc = true, inc }
@@ -198,12 +207,31 @@ func (g *computeGuard) settle(ctx context.Context, errp *error) {
 	case errors.Is(err, eventlog.ErrDeleted):
 		left.Cleanup = errors.New("release skipped: the session is deleted")
 	default:
-		left.Cleanup = g.release(ctx)
+		left.Cleanup = g.checkFence()
+		if left.Cleanup == nil {
+			left.Cleanup = g.release(ctx)
+		}
 		if left.Cleanup == nil {
 			return
 		}
 	}
 	g.report(ctx, errp, left)
+}
+
+// checkFence returns why the compute may not be released although no record shows an owner. A peer that
+// has only fenced may be using it, and the operation's own error need not show that.
+func (g *computeGuard) checkFence() error {
+	if g.fences == nil {
+		return nil
+	}
+	switch err := requireCurrentFence(g.fences, g.fence); {
+	case err == nil:
+		return nil
+	case errors.Is(err, eventlog.ErrFenced):
+		return errors.New("release skipped: another writer fenced the session")
+	default:
+		return &fixedTextError{msg: "ownership unknown: the session's fence could not be read", err: err}
+	}
 }
 
 // report replaces *errp with left and logs it at Warn: the client sees only left's message, and an

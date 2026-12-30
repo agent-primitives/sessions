@@ -120,8 +120,10 @@ func (p *Placer) boundResumeFence(log eventlog.Store, fences fenceClaimer, sessi
 				return 0, err
 			}
 			return 0, fmt.Errorf("%w: journal changed after Restore", eventlog.ErrConflict)
+		case err != nil:
+			return 0, err // a token returned with an error may not be this Resume's
 		}
-		return fence, err
+		return fence, nil
 	}
 }
 
@@ -214,64 +216,82 @@ func (s failedResumeSource) bind(records []eventlog.Record) error {
 	return nil
 }
 
-// readUnchanged reads the journal after a failed Resume and refuses one that is not the source plus
-// the records recovery committed: it must verify from genesis to the expected head hash and carry the
-// same fences. wire is the evidence requireSameJournal compares again after the capture.
-func (s failedResumeSource) readUnchanged(log eventlog.Store) (records []eventlog.Record, wire []byte, err error) {
-	records, wire, err = readVerifiedJournal(log)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := s.bind(records); err != nil {
-		return nil, nil, err
-	}
-	if !slices.EqualFunc(records, s.fences, func(r eventlog.Record, fence int64) bool { return r.Fence == fence }) {
-		return nil, nil, recoveryEvidenceChanged()
-	}
-	return records, wire, nil
+// verifiedJournal is a whole journal whose chain verified.
+type verifiedJournal struct {
+	records []eventlog.Record
+	stored  []*v1.LogRecord // nil when the store does not expose its protobuf records
 }
 
-// readVerifiedJournal reads the whole journal and verifies its chain, from the stored protobuf records
-// where the store exposes them. wire is a detached encoding of every record, including what the chain
-// does not cover: the fence and, for stored records, unknown fields.
-func readVerifiedJournal(log eventlog.Store) (records []eventlog.Record, wire []byte, err error) {
-	if err := eventlog.CheckWritable(log); err != nil {
-		return nil, nil, err
-	}
-	var stored []*v1.LogRecord
-	var verifyErr error
-	if reader, ok := log.(protoRecordReader); ok {
-		if stored, err = reader.ReadProto(1); err != nil {
-			return nil, nil, err
-		}
-		verifyErr = verifyProtoRecords(stored)
-		records = make([]eventlog.Record, len(stored))
-		for i, record := range stored {
-			records[i] = eventlog.RecordFromProto(record)
-		}
-	} else {
-		if records, err = log.Read(1); err != nil {
-			return nil, nil, err
-		}
-		verifyErr = eventlog.VerifyChain("", records)
-		stored = make([]*v1.LogRecord, len(records))
-		for i, record := range records {
+// encode returns the evidence requireSameJournal compares after a capture: a detached encoding of
+// every record, including what the chain does not cover, namely the fence and, for stored records,
+// unknown fields.
+func (j verifiedJournal) encode() ([]byte, error) {
+	stored := j.stored
+	if stored == nil {
+		stored = make([]*v1.LogRecord, len(j.records))
+		for i, record := range j.records {
 			stored[i] = eventlog.RecordToProto(record)
 		}
 	}
+	return marshalResumeEvidence(stored)
+}
+
+// readUnchanged reads the journal once a Resume failed or lost its fence, and refuses one that is
+// not the source plus the records recovery committed: it must verify from genesis to the expected
+// head hash and carry the same fences.
+func (s failedResumeSource) readUnchanged(log eventlog.Store) (verifiedJournal, error) {
+	journal, err := readVerifiedJournal(log)
+	if err != nil {
+		return verifiedJournal{}, err
+	}
+	if err := s.bind(journal.records); err != nil {
+		return verifiedJournal{}, err
+	}
+	if !slices.EqualFunc(journal.records, s.fences, func(r eventlog.Record, fence int64) bool { return r.Fence == fence }) {
+		return verifiedJournal{}, recoveryEvidenceChanged()
+	}
+	return journal, nil
+}
+
+// readVerifiedJournal reads the whole journal and verifies its chain, from the stored protobuf records
+// where the store exposes them.
+func readVerifiedJournal(log eventlog.Store) (verifiedJournal, error) {
+	if err := eventlog.CheckWritable(log); err != nil {
+		return verifiedJournal{}, err
+	}
+	var journal verifiedJournal
+	var err, verifyErr error
+	if reader, ok := log.(protoRecordReader); ok {
+		if journal.stored, err = reader.ReadProto(1); err != nil {
+			return verifiedJournal{}, err
+		}
+		verifyErr = verifyProtoRecords(journal.stored)
+		journal.records = make([]eventlog.Record, len(journal.stored))
+		for i, record := range journal.stored {
+			journal.records[i] = eventlog.RecordFromProto(record)
+		}
+	} else {
+		if journal.records, err = log.Read(1); err != nil {
+			return verifiedJournal{}, err
+		}
+		verifyErr = eventlog.VerifyChain("", journal.records)
+	}
 	if errors.Is(verifyErr, eventlog.ErrTampered) {
-		return nil, nil, markJournalVerificationFailure(fmt.Errorf("%w: %w", controller.ErrJournalTampered, verifyErr))
+		return verifiedJournal{}, markJournalVerificationFailure(fmt.Errorf("%w: %w", controller.ErrJournalTampered, verifyErr))
 	}
 	if verifyErr != nil {
-		return nil, nil, verifyErr
+		return verifiedJournal{}, verifyErr
 	}
-	wire, err = marshalResumeEvidence(stored)
-	return records, wire, err
+	return journal, nil
 }
 
 // requireSameJournal refuses a journal that no longer encodes to wire.
 func requireSameJournal(log eventlog.Store, wire []byte) error {
-	_, current, err := readVerifiedJournal(log)
+	journal, err := readVerifiedJournal(log)
+	if err != nil {
+		return err
+	}
+	current, err := journal.encode()
 	switch {
 	case err != nil:
 		return err
@@ -406,7 +426,12 @@ func (p *Placer) reconcileFailedResume(ctx context.Context, log eventlog.Store, 
 	}
 	defer p.sessions.endCheckpoint(sessionUID)
 
-	records, wire, err := source.readUnchanged(log)
+	var wire []byte
+	journal, err := source.readUnchanged(log)
+	records := journal.records
+	if err == nil {
+		wire, err = journal.encode()
+	}
 	if err == nil {
 		checkpoint := recordedCheckpoint(records, sessionUID)
 		if checkpoint != source.checkpoint {

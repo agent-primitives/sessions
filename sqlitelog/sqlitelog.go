@@ -584,7 +584,10 @@ func (l *Log) NewFenceIfCurrent(expectedLastSeq, fence int64) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return next, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err // not minted: another writer can still be given next
+	}
+	return next, nil
 }
 
 // Append commits ev as the next record iff expectedLastSeq == head (single-writer CAS) and fence

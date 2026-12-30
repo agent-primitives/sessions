@@ -1285,7 +1285,8 @@ func (p *Placer) resumeApproval(log eventlog.Store, sessionUID string, state *co
 // resumeFence checks the cursor after fencing older writers. A checked early mint has no harness
 // connection yet, so hold the checkpoint mark until it completes: Fork must not miss that mint and
 // snapshot under a fence it can invalidate. Never hold the mark through Restore or openHarness,
-// which must still be able to open the turn's connection.
+// which must still be able to open the turn's connection. The minted fence is returned with an error of
+// the check too, so that the caller still knows it as its own.
 func (p *Placer) resumeFence(log eventlog.Store, sessionUID string, expected *int64) (int64, error) {
 	if expected != nil {
 		if err := p.sessions.markCheckpoint(sessionUID); err != nil {
@@ -1297,10 +1298,7 @@ func (p *Placer) resumeFence(log eventlog.Store, sessionUID string, expected *in
 	if err != nil {
 		return 0, err
 	}
-	if err := checkResumeHead(log, expected); err != nil {
-		return 0, err
-	}
-	return fence, nil
+	return fence, checkResumeHead(log, expected)
 }
 
 // resume runs the recovery transition with the session guard already held by Placer or Registry.
@@ -1392,15 +1390,20 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 		if fenceBefore, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq); err != nil {
 			return err
 		}
-	} else if canReconcile {
+	} else if claimable {
 		if fenceBefore, err = fences.CurrentFence(); err != nil {
 			return err
 		}
 	}
+	// From here a failure can tell a peer's fence from this Resume's, whichever path it takes.
+	guard.expectFence(fences, fenceBefore)
 	// claimFence sets reconcileFence, or gives up reconciliation when a peer may hold the compute.
 	claimFence := func() (err error) {
 		reconcileFence, err = p.claimResumeFence(log, fences, sessionUID, fenceBefore, reconcileSource.head(), cfg.expectedLastSeq)
 		canReconcile = err == nil && reconcileFence != 0
+		if canReconcile {
+			guard.expectFence(fences, reconcileFence)
+		}
 		return err
 	}
 	operationCtx := ctx
@@ -1519,6 +1522,9 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	default:
 		fence, err = p.resumeFence(log, sessionUID, cfg.expectedLastSeq)
 	}
+	if fence != 0 {
+		guard.expectFence(fences, fence)
+	}
 	if err != nil {
 		fenceFinished(err, "error_kind", "new_fence_failed")
 		return err
@@ -1526,7 +1532,25 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 	fenceFinished(nil)
 	inc.FenceToken = fence
 	if sourceBound {
-		if err := reconcileSource.requireUnchanged(log); err != nil {
+		err := reconcileSource.requireUnchanged(log)
+		if err == nil && canReconcile {
+			// A peer that fenced since the claim may have written nothing yet. Stop before recovery, which
+			// can call the model again before its first append is refused. If by now the peer has written,
+			// the session was deleted or the source fails verification, report that instead. Recovery will
+			// not verify the chain, so this reads all of it.
+			if err = requireCurrentFence(fences, fence); errors.Is(err, eventlog.ErrFenced) {
+				if _, moved := reconcileSource.readUnchanged(log); isReconcileContention(moved) || IsJournalVerificationFailure(moved) {
+					err = moved
+				}
+				// A deletion moves the head too, and can commit after readUnchanged's own writable check.
+				if errors.Is(err, eventlog.ErrConflict) {
+					if deleted := eventlog.CheckWritable(log); errors.Is(deleted, eventlog.ErrDeleted) {
+						err = deleted
+					}
+				}
+			}
+		}
+		if err != nil {
 			reconcileBlocked = true
 			return err
 		}
@@ -1572,14 +1596,6 @@ func (p *Placer) resume(ctx context.Context, log eventlog.Store, sessionUID stri
 			return err
 		}
 		head = reconcileSource.head()
-		currentHead, err := log.Head()
-		if err != nil {
-			return err
-		}
-		if currentHead != head {
-			reconcileBlocked = true
-			return fmt.Errorf("%w: journal head changed after Restore", eventlog.ErrConflict)
-		}
 	} else {
 		head, err = log.Head()
 		if err != nil {

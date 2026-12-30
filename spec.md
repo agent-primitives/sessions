@@ -1678,8 +1678,9 @@ does not erase data or reclaim compute.
   before its checkpoint, so a deletion that commits after the lookup also fails
   `FAILED_PRECONDITION` (on `Exec`, after the first frame; on `Approve` and `CloseApproval`, after
   the checkpoint mark, `OPS-2`). The store's refusal (`LOG-19`) backs both checks. A deletion also
-  appends a record, so an `Exec` or `Resume` that finds the head moved checks once more and reports
-  a deletion as `FAILED_PRECONDITION`, not as the conflict of `OPS-29` or `OPS-19`.
+  appends a record, so an `Exec`, `Resume` or `Suspend` that finds the head moved checks once more
+  and reports a deletion as `FAILED_PRECONDITION`, not as a conflict; if that check fails, the call
+  fails with its error.
 - `OPS-35`: `DELETION_PENDING` acknowledges intent only. The host MUST NOT report deletion as
   reclamation. The reference host calls no runtime method for it (no `Stop`, `RT-7`), releases
   no actor, snapshot, or fork-child pin, and never reports `COMPUTE_TERMINATED` or a completed

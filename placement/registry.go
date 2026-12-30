@@ -468,9 +468,10 @@ func checkResumeHead(log eventlog.Store, expected *int64) error {
 
 // movedOrDeleted returns conflict, the error for a head that moved, or the session's deletion error if
 // that is what moved it. A deletion appends a record, can commit after any earlier writable check, and
-// is final, so it must not be reported as a conflict to retry (OPS-34).
+// is final, so it must not be reported as a conflict to retry (OPS-34). Nor may a check that failed,
+// which leaves it unknown.
 func movedOrDeleted(log eventlog.Store, conflict error) error {
-	if err := eventlog.CheckWritable(log); errors.Is(err, eventlog.ErrDeleted) {
+	if err := eventlog.CheckWritable(log); err != nil {
 		return err
 	}
 	return conflict

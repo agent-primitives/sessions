@@ -229,40 +229,103 @@ func TestResumeReportsDeletionBeforeAnyStoreCall(t *testing.T) {
 	}
 }
 
-// Exec compares its cursor after admission, which a deletion can also precede.
-func TestExecReportsDeletionBeforeAnyStoreCall(t *testing.T) {
+// sweepDeletions runs op on one fresh session per store call it makes, deleting the session just before
+// that call. op must report the deletion each time, and end with want when none is reached.
+func sweepDeletions(t *testing.T, want error, prepare func(base *sqlitelog.Log, uid string), op func(log eventlog.Store, uid string) error) {
+	t.Helper()
 	store, err := sqlitelog.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	input := []api.Message{*api.TextMessage("user", "hi")}
 	for at := 1; ; at++ {
 		uid, deleted := fmt.Sprintf("s-%d", at), false
 		base := store.Session(uid)
-		p, _ := newDeletionPlacer(t, false)
-		if _, err := p.Exec(t.Context(), base, uid, input, 0); err != nil {
-			t.Fatal(err)
-		}
-		head, err := base.Head()
-		if err != nil {
-			t.Fatal(err)
-		}
-		log := &deletingLog{Log: base, at: at, onCall: func() {
+		prepare(base, uid)
+		err := op(&deletingLog{Log: base, at: at, onCall: func() {
 			deleted = true
 			if _, err := store.DeleteSession(t.Context(), uid); err != nil {
 				t.Fatal(err)
 			}
-		}}
-		_, err = p.Exec(t.Context(), log, uid, input, head)
+		}}, uid)
 		if !deleted {
-			if err != nil || at < 5 {
-				t.Fatalf("Exec without a deletion = %v after %d store calls", err, at-1)
+			if !errors.Is(err, want) || at < 5 {
+				t.Fatalf("without a deletion = %v after %d store calls, want %v", err, at-1, want)
 			}
 			return
 		}
 		if !errors.Is(err, eventlog.ErrDeleted) || errors.Is(err, eventlog.ErrConflict) {
-			t.Errorf("deletion before store call %d: Exec = %v, want ErrDeleted", at, err)
+			t.Errorf("deletion before store call %d = %v, want ErrDeleted", at, err)
 		}
+	}
+}
+
+// The other calls that compare heads report a deletion the same way: Exec's cursor after admission, the
+// handoff that suspends a turn parked on an approval, and Suspend itself.
+func TestDeletionBeforeAnyStoreCallIsReported(t *testing.T) {
+	input := []api.Message{*api.TextMessage("user", "hi")}
+	for _, memory := range []bool{false, true} {
+		var har api.Harness = echoagent.Harness{}
+		_, backend := newDeletionPlacer(t, memory)
+		p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+			return har, func() error { return nil }, nil
+		}))
+		r, err := NewRegistry("echo", map[string]*Placer{"echo": p})
+		if err != nil {
+			t.Fatal(err)
+		}
+		turn := func(base *sqlitelog.Log, uid string) {
+			har = echoagent.Harness{}
+			if _, err := p.Exec(t.Context(), base, uid, input, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec := func(log eventlog.Store, uid string) error {
+			_, err := p.Exec(t.Context(), log, uid, input, 5)
+			return err
+		}
+		t.Run(fmt.Sprintf("memory=%t/Exec", memory), func(t *testing.T) { sweepDeletions(t, nil, turn, exec) })
+		t.Run(fmt.Sprintf("memory=%t/Exec parks", memory), func(t *testing.T) {
+			sweepDeletions(t, api.ErrApprovalParked, turn, func(log eventlog.Store, uid string) error {
+				har = approvalHarness{}
+				return exec(log, uid)
+			})
+		})
+		t.Run(fmt.Sprintf("memory=%t/Suspend", memory), func(t *testing.T) {
+			sweepDeletions(t, nil, turn, func(log eventlog.Store, uid string) error {
+				_, err := r.Suspend(t.Context(), log, uid, "echo")
+				return err
+			})
+		})
+		if memory {
+			continue // an interrupted memory-tier turn is not resumed
+		}
+		t.Run("Resume parks", func(t *testing.T) {
+			har = approvalHarness{}
+			sweepDeletions(t, api.ErrApprovalParked, func(base *sqlitelog.Log, uid string) {
+				seedGuardJournal(t, base, "pending", "echo", "")
+			}, func(log eventlog.Store, uid string) error { return r.Resume(t.Context(), log, uid, "echo") })
+		})
+	}
+}
+
+// A moved head whose deletion check fails is not known to be a conflict, so the check's error is
+// returned.
+func TestResumeReportsFailedDeletionCheck(t *testing.T) {
+	base := eventlog.New()
+	seedGuardJournal(t, eventlog.AsStore(base), "cold", "echo", "")
+	head, storage := base.Head(), errors.New("injected storage failure")
+	log := &sourceFaultStore{fenceHookStore: fenceHookStore{Store: eventlog.AsStore(base)}}
+	backend := &sharedSnapshotBackend{snapshotBackend{allocationBackend: &allocationBackend{trace: new([]string), snapshotLocal: "s"}}}
+	p := New(backend, echoagent.Model, WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
+		if _, err := base.Append(head, base.NewFence(), suspendEvent); err != nil {
+			t.Error(err)
+		}
+		log.writableErr = storage
+		return echoagent.Harness{}, func() error { return nil }, nil
+	}))
+	err := p.Resume(t.Context(), log, "s", func(c *resumeConfig) { c.expectedLastSeq = &head })
+	if !errors.Is(err, storage) || errors.Is(err, eventlog.ErrConflict) {
+		t.Fatalf("Resume = %v, want the failed check's error", err)
 	}
 }

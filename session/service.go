@@ -824,7 +824,15 @@ func (s *Service) Exec(req *v1.ExecRequest, stream v1.Sessions_ExecServer) (err 
 				if err != nil {
 					refused = hostInternalError("head: %v", err)
 				} else if head != req.GetExpectedLastSeq() {
-					refused = withStatusCause(codes.Aborted, eventlog.ErrConflict)
+					// A deletion moves the head too, and is not a conflict to retry (OPS-34).
+					switch err := eventlog.CheckWritable(log); {
+					case errors.Is(err, eventlog.ErrDeleted):
+						refused = withStatusCause(codes.FailedPrecondition, err)
+					case err != nil:
+						refused = hostInternalError("check writable: %v", err)
+					default:
+						refused = withStatusCause(codes.Aborted, eventlog.ErrConflict)
+					}
 				}
 			}
 			if refused == nil {

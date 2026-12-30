@@ -2283,10 +2283,10 @@ The reference host takes it as `placement.Backend` in
     releases. If the current fence is neither that one nor one the call minted since, another owner
     may hold the compute. The owner is unknown if the fence cannot be read, or if it is still one
     the call only read and is newer than the last record's (`LOG-3`): its holder has written
-    nothing, so it may be a peer using the compute or a call that ended. In each of these cases the
-    host releases nothing. The reread does not make the release exclusive: a peer that has restored
-    the compute but not fenced yet, or that fences between the reread and `ReleaseSession`, can
-    still lose it.
+    nothing, so it may be a peer using the compute or a call that ended. It is unknown as well if
+    that record's fence changed between the two reads. In each of these cases the host releases
+    nothing. The reread does not make the release exclusive: a peer that has restored the compute
+    but not fenced yet, or that fences between the reread and `ReleaseSession`, can still lose it.
 
   In the second and third cases, or when the backend has no `api.CleanupRuntime` or the release
   fails, the error is a `placement.ComputeLeftRunningError` (`placement.ErrComputeLeftRunning`).

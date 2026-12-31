@@ -74,12 +74,14 @@ func TestForkRollbackReleaseProof(t *testing.T) {
 	both := append(slices.Clone(first), "two/actor", "two/tag")
 	for _, tc := range []struct {
 		name                                                                                         string
+		singleChild                                                                                  bool
 		failConfirm, failCopy, missingBorrower, conflictingEvidence, failActor, failTag, unsupported bool
 		want                                                                                         []string
 	}{
 		{name: "publish", want: both},
 		{name: "copy", failCopy: true, want: both},
-		{name: "confirm", failConfirm: true, want: first},
+		{name: "confirm", failConfirm: true, want: both},
+		{name: "single child confirm", singleChild: true, failConfirm: true, want: first},
 		{name: "missing borrower", missingBorrower: true},
 		{name: "evidence disagrees with plan", conflictingEvidence: true},
 		{name: "unresolved actor", failActor: true, want: []string{"one/actor", "two/actor"}},
@@ -88,13 +90,18 @@ func TestForkRollbackReleaseProof(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plainLog := func() eventlog.Store { return eventlog.AsStore(eventlog.New()) }
-			one, two := &releaseForkLog{Store: plainLog()}, &releaseForkLog{Store: plainLog()}
+			last := &releaseForkLog{Store: plainLog()}
+			children := []ForkChild{{UID: "one", Log: last}}
+			if !tc.singleChild {
+				children[0].Log = &releaseForkLog{Store: plainLog()}
+				children = append(children, ForkChild{UID: "two", Log: last})
+			}
 			backend := &releaseForkBackend{allocationBackend: &allocationBackend{}, missingBorrower: tc.missingBorrower, conflictingEvidence: tc.conflictingEvidence}
 			if tc.failConfirm {
-				two.confirmErr = fault
+				last.confirmErr = fault
 			}
 			if tc.failCopy {
-				two.copyErr = fault
+				last.copyErr = fault
 			}
 			if tc.failActor {
 				backend.actorErr = errors.New("actor UID mismatch")
@@ -111,7 +118,7 @@ func TestForkRollbackReleaseProof(t *testing.T) {
 			}
 			published := false
 			publish := func() error { published = true; return fault }
-			err := New(rt, echoagent.Model).ForkAndPublish(t.Context(), plainLog(), "parent", []ForkChild{{UID: "one", Log: one}, {UID: "two", Log: two}}, 0, nil, publish, nil)
+			err := New(rt, echoagent.Model).ForkAndPublish(t.Context(), plainLog(), "parent", children, 0, nil, publish, nil)
 			if !errors.Is(err, fault) || published == (tc.failConfirm || tc.failCopy) || !slices.Equal(backend.released, tc.want) {
 				t.Fatalf("err=%v publish called=%t released=%v; want primary fault and releases %v", err, published, backend.released, tc.want)
 			}

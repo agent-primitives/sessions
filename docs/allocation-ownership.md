@@ -53,9 +53,9 @@ it refused as busy without attempting a child resource mutation, the SQLite stor
 reservation and its speculative plan. Otherwise, a failed batch keeps its hidden children and
 ownership evidence for a future worker. If the tombstone write fails, the rows stay `ACTIVE` and
 recovery skips them until the reserving Store closes or its process exits. On synchronous failure the
-host can use `api.ResourceReleaseRuntime` for successful children with matching plan and UID evidence
-(after confirmation for tracked logs). A borrower must be deleted or authoritatively absent before
-its dependency is released. Unknown outcomes and backends without exact release stay unresolved;
+host can use `api.ResourceReleaseRuntime` for children whose `Runtime.Fork` succeeded, using matching
+plan and UID evidence even if confirmation fails. A borrower must be deleted or authoritatively
+absent before its dependency is released. Unknown outcomes and backends without exact release stay unresolved;
 there is no fallback to `Stop` and no durable release receipt.
 
 ## Compatibility

@@ -10,6 +10,7 @@ category: Compatibility
   outcomes retain ownership evidence, and tags stay when their borrowers may remain. The host
   no longer calls `Stop` for failed forks; custom runtimes can opt in to host-side rollback with
   `api.ResourceReleaseRuntime`.
+  Host-side rollback requires a cleanup key (`WithCleanupKey` for Substrate library users).
   `DeleteSession` still records intent only. The daemon and embedded `agentctl` record deletion
   intent for abandoned children on startup without reclaiming compute. Admission refusals leave
   no child records. If the first runtime call certifies a busy refusal without child effects, the

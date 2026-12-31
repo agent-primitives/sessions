@@ -1785,10 +1785,11 @@ func (p *Placer) ForkAndPublish(ctx context.Context, parent eventlog.Store, pare
 			}
 			return abort(primary)
 		}
+		// Exact rollback uses the successful Fork's proof, not the journal confirmation.
+		created = append(created, forkAllocation{plan: plans[i], evidence: inc.Cleanup})
 		if confirmErr != nil {
 			return abort(confirmErr)
 		}
-		created = append(created, forkAllocation{plan: plans[i], evidence: inc.Cleanup})
 		_, copyFinished := observability.BeginDebug(ctx, p.logger, "placement", "copy_fork_log",
 			"parent_session_uid", parentUID,
 			"child_session_uid", child.UID,

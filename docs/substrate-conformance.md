@@ -1140,10 +1140,10 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
 - A control client without the Tag APIs does not satisfy the optional `SnapshotCloner` interface; a
   stateful fork there fails loudly rather than degrading to a lossy replay-fork.
 - Sessions publishes the child batch only after every clone and child journal is ready. On a
-  synchronous fan-out failure, the host attempts exact release for successful children with
-  matching plan and UID evidence (confirmed if tracked). It releases borrowers before their
-  dependencies, with a detached budget per child and no fallback to `Stop`. The host keeps
-  recorded claims and any unresolved attempts for reconciliation. SQLite can discard the
+  synchronous fan-out failure, the host attempts exact release for children whose `Runtime.Fork`
+  succeeded, using matching plan and UID evidence even if confirmation fails. It releases borrowers
+  before their dependencies, with a detached budget per child and no fallback to `Stop`. The host
+  keeps recorded claims and any unresolved attempts for reconciliation. SQLite can discard the
   reservation after a verified first-call busy refusal with no child effects. Otherwise failed
   batches stay hidden and the host attempts to tombstone them. If that write fails, the rows stay
   hidden and `ACTIVE`; recovery skips them until the reserving Store closes or its process exits.

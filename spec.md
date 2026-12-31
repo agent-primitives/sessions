@@ -1634,9 +1634,10 @@ records only.
   writer even if its runtime call is stalled. Tombstones and allocation evidence are retained,
   not published.
   On synchronous failure the host attempts exact resource release (`RT-4j`) for children whose
-  runtime Fork succeeded, only with matching plan and ownership evidence (confirmed if tracked).
-  No fallback stops children by name, and no release receipt is written. Unknown outcomes stay
-  pending, and no rollback undoes a committed parent checkpoint. Owned Fork remains unavailable.
+  `Runtime.Fork` succeeded, only with matching plan and ownership evidence, even if allocation
+  confirmation fails. No fallback stops children by name, and no release receipt is written.
+  Unknown outcomes stay pending, and no rollback undoes a committed parent checkpoint.
+  Owned Fork remains unavailable.
 - TODO(spike): A stateless fork with `at_seq` above the head records the requested `fork_seq` while
   copying only to the head. Should `at_seq > head` be refused?
 

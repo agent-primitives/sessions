@@ -1569,17 +1569,19 @@ func TestForkCleanupSurvivesACancelledCaller(t *testing.T) {
 
 // The host classifies a failed fork by the caller's context, but Fork tears down on detached
 // contexts before it returns, so the caller can end during that teardown. Fork marks a failure the
-// caller was still live for when the teardown started, so the host keeps the primary failure; one
-// the caller had already ended, or that needed no teardown, is left unmarked.
+// caller was still live for before teardown or when exact cleanup had to be skipped, so the host
+// keeps the primary failure. A caller already gone or an unrelated preflight failure is unmarked.
 func TestForkMarksAFailureItsCallerOutlived(t *testing.T) {
 	primary := fmt.Errorf("%w: worker pool drained", api.ErrComputeUnavailable)
 	for _, tc := range []struct {
-		name  string
-		ref   api.SnapshotRef
-		setup func(m *mockCloner, cancel context.CancelFunc)
-		live  bool
+		name        string
+		ref         api.SnapshotRef
+		setup       func(m *mockCloner, cancel context.CancelFunc)
+		live        bool
+		replay      bool
+		wantPrimary bool
 	}{
-		{name: "caller ends during the clone's teardown", live: true, setup: func(m *mockCloner, cancel context.CancelFunc) {
+		{name: "caller ends during the clone's teardown", live: true, wantPrimary: true, setup: func(m *mockCloner, cancel context.CancelFunc) {
 			m.resumeErr = primary
 			// discardClone reads the clone before it destroys it.
 			m.afterGet = func(name string) {
@@ -1587,6 +1589,15 @@ func TestForkMarksAFailureItsCallerOutlived(t *testing.T) {
 					cancel()
 				}
 			}
+		}},
+		{name: "unverified clone create failure", live: true, wantPrimary: true, setup: func(m *mockCloner, _ context.CancelFunc) {
+			m.cloneErr = primary
+		}},
+		{name: "clone create reports no UID", live: true, setup: func(m *mockCloner, _ context.CancelFunc) {
+			m.cloneNoUID = true
+		}},
+		{name: "replay fork fails without a create UID", live: true, replay: true, wantPrimary: true, setup: func(m *mockCloner, _ context.CancelFunc) {
+			m.getErr = primary
 		}},
 		{name: "caller ended before the clone failed", setup: func(m *mockCloner, cancel context.CancelFunc) {
 			m.cloneErr = primary
@@ -1603,15 +1614,71 @@ func TestForkMarksAFailureItsCallerOutlived(t *testing.T) {
 			if ref.Local == "" {
 				ref = api.SnapshotRef{Local: "parent", ExternalURI: "snap-parent-1", Memory: true}
 			}
-			_, err := newMemoryBackend(m).Fork(ctx, ref, api.ForkOpts{ChildSessionUID: "child"})
+			b := newMemoryBackend(m)
+			if tc.replay {
+				b = newBackend(m)
+			}
+			_, err := b.Fork(ctx, ref, api.ForkOpts{ChildSessionUID: "child"})
 			if err == nil {
 				t.Fatal("expected the fork to fail")
 			}
 			if got := callerctx.LiveAtFailure(err); got != tc.live {
 				t.Fatalf("fork=%v: marked live=%v, want %v", err, got, tc.live)
 			}
-			if tc.live && !errors.Is(err, primary) {
+			if tc.wantPrimary && !errors.Is(err, primary) {
 				t.Fatalf("fork=%v lost the primary failure", err)
+			}
+		})
+	}
+}
+
+type tagFailureRead struct {
+	*mockCloner
+	cancel              context.CancelFunc
+	cancelBeforeFailure bool
+	tagFailed           bool
+}
+
+func (m *tagFailureRead) TagActor(ctx context.Context, source substrate.ActorRef, tag substrate.SnapshotID) (substrate.TagInfo, error) {
+	if m.cancelBeforeFailure {
+		m.cancel()
+	}
+	m.tagFailed = true
+	return m.mockCloner.TagActor(ctx, source, tag)
+}
+
+func (m *tagFailureRead) GetActor(ctx context.Context, ref substrate.ActorRef) (substrate.ActorInfo, error) {
+	if !m.tagFailed {
+		return m.mockCloner.GetActor(ctx, ref)
+	}
+	m.calls = append(m.calls, "get:"+ref.Name)
+	m.cancel()
+	return substrate.ActorInfo{}, ctx.Err()
+}
+
+func TestForkTagFailureSamplesCallerBeforeParentRead(t *testing.T) {
+	primary := fmt.Errorf("%w: worker pool drained", api.ErrComputeUnavailable)
+	for _, tc := range []struct {
+		name                string
+		cancelBeforeFailure bool
+	}{
+		{name: "caller ends during diagnostic read"},
+		{name: "caller already ended when tag fails", cancelBeforeFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			m := newClonerWithSuspendedParent()
+			m.tagErr, m.tagNoUID = primary, true
+			ctl := &tagFailureRead{mockCloner: m, cancel: cancel, cancelBeforeFailure: tc.cancelBeforeFailure}
+			_, err := newMemoryBackend(ctl).Fork(ctx,
+				api.SnapshotRef{Local: "parent", ExternalURI: "snap-parent-1", Memory: true},
+				api.ForkOpts{ChildSessionUID: "child"})
+			if !errors.Is(err, primary) || errors.Is(err, context.Canceled) || callerctx.LiveAtFailure(err) != !tc.cancelBeforeFailure {
+				t.Errorf("Fork = %v (marked live=%v); want the primary failure with marked live=%v", err, callerctx.LiveAtFailure(err), !tc.cancelBeforeFailure)
+			}
+			if want := []string{"get:parent", "tag:parent->fork-child", "get:parent"}; !slices.Equal(m.calls, want) || ctx.Err() != context.Canceled {
+				t.Fatalf("calls=%v and caller error=%v; want %v and a cancelled caller", m.calls, ctx.Err(), want)
 			}
 		})
 	}

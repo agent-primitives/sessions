@@ -1453,8 +1453,8 @@ func (b *Backend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOp
 		finish(err, "error_kind", substrateErrorKind(err), "incarnation_id", inc.ID, "runtime", inc.Runtime)
 	}()
 	// The teardown below runs on detached contexts, so the caller's deadline can lapse during it.
-	// Report whether the caller was still waiting when it started, so the host keeps the primary
-	// failure instead of classifying it as an interruption.
+	// Sample whether the caller was still waiting at failure, before cleanup or diagnostics,
+	// so the host keeps the primary failure instead of classifying it as an interruption.
 	failure := &forkFailure{}
 	ctx = context.WithValue(ctx, forkFailureKey{}, failure)
 	defer func() {
@@ -1471,6 +1471,7 @@ func (b *Backend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOp
 		var actorUID string
 		inc, err := b.create(ctx, &api.SessionSpec{SessionUID: child}, &actorUID)
 		if err != nil {
+			failure.sample(ctx)
 			if actorUID != "" {
 				_ = b.releaseFailedFork(ctx, child, actorUID, "", false)
 			}
@@ -1525,6 +1526,8 @@ func (b *Backend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOp
 	if err != nil {
 		// An unsuccessful create can leave a pending tag. Release only one this call identified.
 		if !errors.Is(err, ErrTagExists) {
+			// Even without a known UID, sample before the diagnostic read can outlast the caller.
+			failure.sample(ctx)
 			if tagged.UID != "" {
 				_ = b.releaseFailedFork(ctx, child, "", tagged.UID, true)
 			}
@@ -1545,6 +1548,7 @@ func (b *Backend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOp
 	}
 	created, err := cloner.CreateActorFromTag(ctx, b.ref(child), b.template, tag)
 	if err != nil {
+		failure.sample(ctx)
 		// Only a verified refusal is proof this create did not leave a borrower.
 		// A lost reply can leave one even if a subsequent lookup finds nothing.
 		var refused *CloneCreateRefused
@@ -1555,6 +1559,7 @@ func (b *Backend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOp
 	}
 	owned = b.forkEvidence(child, tagged.UID, created.UID)
 	if created.UID == "" {
+		failure.sample(ctx)
 		return partial(child, owned), fmt.Errorf("substrate: create actor from tag %q reported no actor UID; a %s clone must report one",
 			tag.Name, api.ResumabilityRequiresMemorySnapshot)
 	}
@@ -1739,8 +1744,8 @@ const cleanupTimeout = 30 * time.Second
 //
 // The first call in a Fork also records whether the caller was still live as its teardown started.
 func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if f, ok := ctx.Value(forkFailureKey{}).(*forkFailure); ok && !f.sampled {
-		f.sampled, f.live = true, ctx.Err() == nil
+	if f, ok := ctx.Value(forkFailureKey{}).(*forkFailure); ok {
+		f.sample(ctx)
 	}
 	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 }
@@ -1748,10 +1753,16 @@ func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 // forkFailureKey carries a Fork call's *forkFailure to cleanupContext.
 type forkFailureKey struct{}
 
-// forkFailure is the caller's context state when a failed Fork started its teardown, just after the
-// failing call returned. Fork tears down synchronously in its own goroutine, so it needs no lock.
+// forkFailure records the caller's context state before failed-fork follow-up, whether or not
+// exact cleanup is possible. Fork records and reads it synchronously, so it needs no lock.
 type forkFailure struct {
 	sampled, live bool
+}
+
+func (f *forkFailure) sample(ctx context.Context) {
+	if !f.sampled {
+		f.sampled, f.live = true, ctx.Err() == nil
+	}
 }
 
 // An empty actorUID is allowed only when clone creation was never attempted or was verified

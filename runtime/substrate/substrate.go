@@ -1637,9 +1637,9 @@ func (b *Backend) discardClone(ctx context.Context, ref ActorRef, actorUID, tagU
 	// A failed resume can report NOT_FOUND for a missing volume, not just a missing clone.
 	// Read the actor to classify disappearance or replacement as retryable, as before.
 	// This read never authorizes a delete or skips the exact borrower check.
-	ctx, cancel := cleanupContext(ctx)
-	defer cancel()
-	now, err := b.ctl.GetActor(ctx, ref)
+	readCtx, cancel := cleanupContext(ctx)
+	now, err := b.ctl.GetActor(readCtx, ref)
+	cancel()
 	switch {
 	case err == nil && now.UID != "" && now.UID != actorUID:
 		cause = &hiddenCause{err: fmt.Errorf("%w: fork child %s/%s was replaced (clone %q, now %q); the replacement was left in place",
@@ -1648,7 +1648,8 @@ func (b *Backend) discardClone(ctx context.Context, ref ActorRef, actorUID, tagU
 		cause = &hiddenCause{err: fmt.Errorf("%w: fork child %s/%s (clone %q) was deleted after its create",
 			ErrActorBusy, ref.Atespace, ref.Name, actorUID), cause: cause}
 	}
-	if b.releaseFailedForkResources(ctx, ref.Name, actorUID, tagUID, true) == nil {
+	// Start a fresh release budget even if the diagnostic read timed out.
+	if b.releaseFailedFork(ctx, ref.Name, actorUID, tagUID, true) == nil {
 		return cause
 	}
 	return fmt.Errorf("%w; exact cleanup did not release all resources for fork child %s/%s", cause, ref.Atespace, ref.Name)
@@ -1758,11 +1759,6 @@ type forkFailure struct {
 func (b *Backend) releaseFailedFork(ctx context.Context, child, actorUID, tagUID string, hasTag bool) error {
 	ctx, cancel := cleanupContext(ctx)
 	defer cancel()
-	return b.releaseFailedForkResources(ctx, child, actorUID, tagUID, hasTag)
-}
-
-// releaseFailedForkResources uses the caller's existing detached cleanup budget.
-func (b *Backend) releaseFailedForkResources(ctx context.Context, child, actorUID, tagUID string, hasTag bool) error {
 	if actorUID != "" {
 		if err := b.releaseExact(ctx, "actor", child, actorUID); err != nil {
 			b.logForkReleaseFailure(ctx, "actor", child, actorUID, err)

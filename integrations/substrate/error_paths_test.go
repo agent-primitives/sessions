@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"strings"
@@ -45,8 +46,12 @@ func (f *faultControl) GetActor(ctx context.Context, in *atepb.GetActorRequest, 
 
 func (f *faultControl) CreateActor(ctx context.Context, in *atepb.CreateActorRequest, opts ...grpc.CallOption) (*atepb.Actor, error) {
 	op := "create"
-	if in.GetActor().GetSourceTag() != nil {
+	if tag := in.GetActor().GetSourceTag(); tag != nil {
 		op = "clone"
+		if f.op == "tag deleting" {
+			f.cause = status.Error(codes.FailedPrecondition, fmt.Sprintf("source Tag %s/%s is being deleted", tag.GetAtespace(), tag.GetName()))
+			return nil, f.cause
+		}
 	}
 	if f.op == op {
 		return nil, f.cause
@@ -295,6 +300,8 @@ func TestForkCloneCreateFailureKeepsTagUnlessRefusedBeforeWrite(t *testing.T) {
 		{"template external volumes", "clone", status.Error(codes.FailedPrecondition, "Tag cloning does not support ActorTemplates with external volumes"), codes.Internal, false},
 		{"tag missing", "clone", status.Error(codes.FailedPrecondition, "Tag not found"), codes.Internal, false},
 		{"tag not published", "clone", status.Error(codes.FailedPrecondition, "Tag is not published outside its Atespace"), codes.Internal, false},
+		{"tag deleting", "tag deleting", nil, codes.Internal, false},
+		{"different tag deleting", "clone", status.Error(codes.FailedPrecondition, "source Tag space/other is being deleted"), codes.Internal, true},
 		{"tag invalid scope", "clone", status.Error(codes.FailedPrecondition, "source Tag has an invalid scope"), codes.Internal, false},
 		{"tag not ready", "clone", status.Error(codes.FailedPrecondition, "source Tag is still being created or failed creation"), codes.Internal, false},
 		{"store precondition", "clone", status.Error(codes.FailedPrecondition, "Atespace space not found"), codes.Internal, true},
@@ -308,8 +315,8 @@ func TestForkCloneCreateFailureKeepsTagUnlessRefusedBeforeWrite(t *testing.T) {
 			svc, _, ctl, _, uid := errorPathService(t, true)
 			ctl.op, ctl.cause = tc.op, tc.cause
 			_, err := svc.Fork(t.Context(), &v1.ForkRequest{Session: uid, Count: 1})
-			if status.Code(err) != tc.code || !errors.Is(err, tc.cause) {
-				t.Fatalf("Fork = %v; want %s retaining %v", err, tc.code, tc.cause)
+			if status.Code(err) != tc.code || !errors.Is(err, ctl.cause) {
+				t.Fatalf("Fork = %v; want %s retaining %v", err, tc.code, ctl.cause)
 			}
 			var exact, unsafe bool
 			for _, c := range ctl.calls {

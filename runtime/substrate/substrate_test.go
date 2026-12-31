@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/agent-primitives/sessions/api"
 	"github.com/agent-primitives/sessions/controller"
@@ -1500,6 +1501,37 @@ func TestForkRefusesACloneReplacedBeforeItsResume(t *testing.T) {
 			}
 		})
 	}
+}
+
+type stalledCloneRead struct {
+	*mockCloner
+}
+
+func (m stalledCloneRead) GetActor(ctx context.Context, ref substrate.ActorRef) (substrate.ActorInfo, error) {
+	if ref.Name != "child" {
+		return m.mockCloner.GetActor(ctx, ref)
+	}
+	m.calls = append(m.calls, "get:child")
+	<-ctx.Done()
+	return substrate.ActorInfo{}, ctx.Err()
+}
+
+func TestForkExactCleanupAfterDiagnosticReadTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newClonerWithSuspendedParent()
+		m.resumeErr = errors.New("resume workflow failed")
+		_, err := newMemoryBackend(stalledCloneRead{m}).Fork(t.Context(),
+			api.SnapshotRef{Local: "parent", ExternalURI: "snap-parent-1", Memory: true},
+			api.ForkOpts{ChildSessionUID: "child"})
+		if !errors.Is(err, m.resumeErr) || errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Fork = %v; want primary resume error, not the diagnostic read timeout", err)
+		}
+		want := []string{"get:parent", "tag:parent->fork-child", "get:parent", "clone:child:from=fork-child", "resume:child",
+			"get:child", "delete-uid:child", "untag-uid:fork-child"}
+		if !slices.Equal(m.calls, want) || m.uids["child"] != "" {
+			t.Fatalf("calls=%v, child UID=%q; want %v and the child gone", m.calls, m.uids["child"], want)
+		}
+	})
 }
 
 // replace deletes the actor under name and creates another under it, as an atespace operator could.

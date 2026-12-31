@@ -7,8 +7,9 @@ category: Compatibility
   `Fork`, and `DeleteSession` treat their UIDs as unknown. Failed or interrupted forks stay hidden.
   On synchronous failure, rollback attempts to release Substrate actors and fork tags by exact
   provider UID, without suspending actors or deleting replacements under the same name. Uncertain
-  outcomes retain ownership evidence, and tags stay when their borrowers may remain. The host
-  no longer calls `Stop` for failed forks; custom runtimes can opt in to host-side rollback with
+  outcomes retain ownership evidence, and tags stay when their borrowers may remain. A verified
+  pre-write clone refusal, such as a template UID mismatch, releases the tag by UID without an
+  actor delete. The host no longer calls `Stop` for failed forks; custom runtimes can opt in to host-side rollback with
   `api.ResourceReleaseRuntime`.
   Host-side rollback requires a cleanup key (`WithCleanupKey` for Substrate library users).
   `DeleteSession` still records intent only. The daemon and embedded `agentctl` record deletion

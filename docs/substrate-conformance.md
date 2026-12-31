@@ -1108,9 +1108,9 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   another host; this check is what catches those.
 - The backend takes one tag per child (`fork-<child-uid>`, atespace-scoped). Each tag owns a full
   copy of the snapshot, and a child borrows its tag's copy until its own first suspend. If
-  rollback follows a clone create attempt, the runtime keeps the tag unless it can confirm the
-  created clone's deletion or authoritative absence by UID. Fork rollback does not use legacy
-  explicit `Stop`.
+  rollback follows a clone create attempt, the runtime keeps the tag unless it can confirm a
+  pre-write refusal, the created clone's deletion, or authoritative absence by UID. Fork rollback
+  does not use legacy explicit `Stop`.
 - A clone requires the snapshot's **exact source `ActorTemplate`**, and templates with external
   volumes are rejected.
 - A memory clone reflects the parent's RAM **now**, so it can only realize a fork at the log head.
@@ -1126,10 +1126,16 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   UID from `CreateActor`'s response, and `Fork` refuses a `ResumeActor` that reports another one
   with `substrate.ErrActorBusy` (`ABORTED`), since the clone was deleted, and maybe replaced under
   its name, while it was `SUSPENDED`. That replacement may have been woken by this fork's resume
-  and is left running, not suspended or deleted. When the resume fails, the backend sends the
-  clone UID from creation as a delete precondition, with no cleanup read or suspend. The resume
-  error stands. The tag is retained if the actor delete cannot acknowledge release, including
-  UID mismatch. An uncertain clone create likewise retains its tag. Tag deletion also requires
+  and is left running, not suspended or deleted. After a resume or fresh-policy failure, a read
+  that finds the clone gone or replaced makes the refusal retryable (`ABORTED`); the original
+  error remains in the chain. A fresh-policy write that reports a missing actor is also retryable.
+  The read does not drive cleanup: the backend sends the clone UID from creation as a delete
+  precondition, without suspending. The tag is retained if the actor delete cannot acknowledge
+  release, including UID mismatch. An uncertain clone create likewise retains its tag. The
+  adapter recognizes only specific pre-write template and source-tag refusals from the pinned
+  API, including a template UID mismatch; a verified refusal permits releasing the tag directly.
+  A custom control client must not replay clone creation after an ambiguous result and return a
+  refusal as if it were the only attempt. Tag deletion also requires
   the UID from creation. The adapter acknowledges RPC success or only a direct `NOT_FOUND` with
   the pinned API's exact `Actor <atespace>/<name> not found` or `Tag <atespace>/<name> not found`
   message for that request; other errors remain unresolved.
@@ -1182,8 +1188,9 @@ Two properties make the failure paths above safe, both read off substrate's susp
   therefore neither errors nor mints a second snapshot — it re-reads the same one.
 - **A clone does not need to be suspended before deletion.** The actor delete workflow accepts
   both a `SUSPENDED` clone that never resumed and a `RUNNING` clone. The workflow checks the UID
-  before marking the actor for deletion. The backend makes no cleanup lookup or suspend call. If
-  the exact actor delete is not acknowledged, the backend leaves the tag in place.
+  before marking the actor for deletion. The backend never bases the delete on a lookup or
+  suspends the clone for cleanup. If the exact actor delete is not acknowledged, the backend
+  leaves the tag in place.
 
 ### It is not copy-on-write
 

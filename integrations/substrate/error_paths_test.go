@@ -51,7 +51,11 @@ func (f *faultControl) CreateActor(ctx context.Context, in *atepb.CreateActorReq
 	if f.op == op {
 		return nil, f.cause
 	}
-	return f.lifecycleControl.CreateActor(ctx, in, opts...)
+	a, err := f.lifecycleControl.CreateActor(ctx, in, opts...)
+	if err == nil && op == "clone" && f.op == "lost clone reply" {
+		return nil, f.cause
+	}
+	return a, err
 }
 
 func (f *faultControl) ResumeActor(ctx context.Context, in *atepb.ResumeActorRequest, opts ...grpc.CallOption) (*atepb.ResumeActorResponse, error) {
@@ -85,6 +89,19 @@ func (f *faultControl) DeleteActor(ctx context.Context, in *atepb.DeleteActorReq
 	return f.lifecycleControl.DeleteActor(ctx, in, opts...)
 }
 
+func (f *faultControl) CreateActorEgressPolicy(_ context.Context, in *atepb.CreateActorEgressPolicyRequest, _ ...grpc.CallOption) (*atepb.EgressPolicy, error) {
+	if f.op == "egress" {
+		f.mu.Lock()
+		delete(f.actors, in.GetActor().GetName())
+		delete(f.completed, in.GetActor().GetName())
+		f.mu.Unlock()
+		// A failed follow-up read must not mask the fresh write's actor-not-found.
+		f.op = "get"
+		return nil, f.cause
+	}
+	return in.GetEgressPolicy(), nil
+}
+
 type errorPathHarness struct {
 	echoagent.Harness
 	desc api.Descriptor
@@ -104,7 +121,7 @@ func (s *errorPathStream) Send(u *v1.ExecUpdate) error {
 	return nil
 }
 
-func errorPathService(t *testing.T, memory bool) (*session.Service, *sqlitelog.Store, *faultControl, *bytes.Buffer, string) {
+func errorPathService(t *testing.T, memory bool, opts ...substrate.Option) (*session.Service, *sqlitelog.Store, *faultControl, *bytes.Buffer, string) {
 	t.Helper()
 	store, err := sqlitelog.Open(":memory:")
 	if err != nil {
@@ -118,7 +135,7 @@ func errorPathService(t *testing.T, memory bool) (*session.Service, *sqlitelog.S
 	}
 	logs := new(bytes.Buffer)
 	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	backend := substrate.New(FromClient(ctl), "space", substrate.ObjectRef{Name: "echo"}, desc, substrate.WithLogger(logger))
+	backend := substrate.New(FromClient(ctl), "space", substrate.ObjectRef{Name: "echo"}, desc, append(opts, substrate.WithLogger(logger))...)
 	placer := placement.New(backend, echoagent.Model, placement.WithLogger(logger), placement.WithDialer(func(api.Incarnation) (api.Harness, func() error, error) {
 		return errorPathHarness{desc: desc}, func() error { return nil }, nil
 	}))
@@ -262,6 +279,65 @@ func TestServiceMemoryLossPrecedesComputeRetry(t *testing.T) {
 				t.Fatal("memory loss sentinel was lost")
 			}
 		})
+	}
+}
+
+func TestForkCloneCreateFailureKeepsTagUnlessRefusedBeforeWrite(t *testing.T) {
+	const mismatch = `source Tag must be taken from an actor with ActorTemplate uid "old-uid"`
+	for _, tc := range []struct {
+		name, op string
+		cause    error
+		code     codes.Code
+		kept     bool
+	}{
+		{"template mismatch", "clone", status.Error(codes.FailedPrecondition, mismatch), codes.Internal, false},
+		{"template missing", "clone", status.Error(codes.FailedPrecondition, "actor template not found"), codes.Internal, false},
+		{"template external volumes", "clone", status.Error(codes.FailedPrecondition, "Tag cloning does not support ActorTemplates with external volumes"), codes.Internal, false},
+		{"tag missing", "clone", status.Error(codes.FailedPrecondition, "Tag not found"), codes.Internal, false},
+		{"tag not published", "clone", status.Error(codes.FailedPrecondition, "Tag is not published outside its Atespace"), codes.Internal, false},
+		{"tag invalid scope", "clone", status.Error(codes.FailedPrecondition, "source Tag has an invalid scope"), codes.Internal, false},
+		{"tag not ready", "clone", status.Error(codes.FailedPrecondition, "source Tag is still being created or failed creation"), codes.Internal, false},
+		{"store precondition", "clone", status.Error(codes.FailedPrecondition, "Atespace space not found"), codes.Internal, true},
+		{"unrecognized precondition", "clone", status.Error(codes.FailedPrecondition, mismatch+" (unexpected)"), codes.Internal, true},
+		{"wrong code", "clone", status.Error(codes.Internal, mismatch), codes.Internal, true},
+		{"transport", "clone", status.Error(codes.Unavailable, "connection closed"), codes.Unavailable, true},
+		{"deadline", "clone", status.Error(codes.DeadlineExceeded, "deadline exceeded"), codes.Internal, true},
+		{"lost reply after commit", "lost clone reply", status.Error(codes.Unavailable, "connection closed"), codes.Unavailable, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _, ctl, _, uid := errorPathService(t, true)
+			ctl.op, ctl.cause = tc.op, tc.cause
+			_, err := svc.Fork(t.Context(), &v1.ForkRequest{Session: uid, Count: 1})
+			if status.Code(err) != tc.code || !errors.Is(err, tc.cause) {
+				t.Fatalf("Fork = %v; want %s retaining %v", err, tc.code, tc.cause)
+			}
+			var exact, unsafe bool
+			for _, c := range ctl.calls {
+				exact = exact || strings.HasPrefix(c, "untag-uid:fork-")
+				unsafe = unsafe || strings.HasPrefix(c, "untag:") || strings.HasPrefix(c, "delete")
+			}
+			wantActors := 1
+			if tc.op == "lost clone reply" {
+				wantActors++
+			}
+			if len(ctl.actors) != wantActors || (len(ctl.tags) != 0) != tc.kept || exact == tc.kept || unsafe {
+				t.Fatalf("actors=%d tags=%d calls=%v; want %d actors and tag kept=%t", len(ctl.actors), len(ctl.tags), ctl.calls, wantActors, tc.kept)
+			}
+		})
+	}
+}
+
+func TestForkCloneEgressDeletionIsAborted(t *testing.T) {
+	svc, _, ctl, _, uid := errorPathService(t, true, substrate.WithEgressPolicy(func(context.Context, *api.SessionSpec) (*substrate.EgressPolicy, error) {
+		return &substrate.EgressPolicy{}, nil
+	}))
+	ctl.op, ctl.cause = "egress", status.Error(codes.FailedPrecondition, peerCredential)
+	_, err := svc.Fork(t.Context(), &v1.ForkRequest{Session: uid, Count: 1})
+	if status.Code(err) != codes.Aborted || !errors.Is(err, substrate.ErrActorBusy) || !errors.Is(err, substrate.ErrActorNotFound) || !errors.Is(err, ctl.cause) || strings.Contains(err.Error(), peerCredential) {
+		t.Fatalf("Fork = %v; want ABORTED retaining the not-found cause without peer text", err)
+	}
+	if len(ctl.actors) != 1 || len(ctl.tags) != 0 {
+		t.Fatalf("actor or tag left behind: %v", ctl.calls)
 	}
 }
 

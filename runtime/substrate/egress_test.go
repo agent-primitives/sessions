@@ -492,7 +492,7 @@ func TestFailedFreshNilEgressPolicy(t *testing.T) {
 			t.Fatalf("err=%v want the install error", err)
 		}
 		wantCalls(t, c.calls, []string{"get:parent", "tag:parent->fork-child", "get:parent", "clone:child:from=fork-child", "egress:child",
-			"delete-uid:child", "untag-uid:fork-child"})
+			"get:child", "delete-uid:child", "untag-uid:fork-child"})
 	})
 }
 
@@ -816,7 +816,7 @@ func TestForkCloneRefusesAPolicyCreatedFirst(t *testing.T) {
 		if !strings.Contains(err.Error(), "install egress policy on actor space/child: the fork's clone already had a policy") {
 			t.Fatalf("err=%q does not say the clone already had a policy", err)
 		}
-		wantCalls(t, c.calls, append(slices.Clone(head), "delete-uid:child", "untag-uid:fork-child"))
+		wantCalls(t, c.calls, append(slices.Clone(head), "get:child", "delete-uid:child", "untag-uid:fork-child"))
 	})
 	t.Run("replacement left untouched", func(t *testing.T) {
 		c := newEgressCloner()
@@ -829,10 +829,10 @@ func TestForkCloneRefusesAPolicyCreatedFirst(t *testing.T) {
 			c.beforeCreate = nil
 		}
 		err := forkMemory(newMemoryBackend(c, staticPolicy().option()), context.Background())
-		if !errors.Is(err, substrate.ErrActorBusy) || !errors.Is(err, substrate.ErrEgressPolicyExists) || !strings.Contains(err.Error(), "exact cleanup did not release all resources") {
+		if !errors.Is(err, substrate.ErrActorBusy) || !errors.Is(err, substrate.ErrEgressPolicyExists) || !strings.Contains(err.Error(), "the replacement was left in place") {
 			t.Fatalf("err=%v want ErrActorBusy for a replaced clone, retaining the create's conflict", err)
 		}
-		wantCalls(t, c.calls, append(slices.Clone(head), "delete-uid:child"))
+		wantCalls(t, c.calls, append(slices.Clone(head), "get:child", "delete-uid:child"))
 		if c.uid("child") != replacement || c.statusOf("child") != substrate.StatusSuspended {
 			t.Fatalf("replacement uid=%s status=%v, want %s left SUSPENDED", c.uid("child"), c.statusOf("child"), replacement)
 		}
@@ -874,7 +874,7 @@ func TestForkRefusesAnUninstallablePolicyBeforeTagging(t *testing.T) {
 // blocks the tag; an acknowledgement of absence permits releasing it.
 func TestForkCloneEgressInstallFailure(t *testing.T) {
 	head := []string{"get:parent", "tag:parent->fork-child", "get:parent", "clone:child:from=fork-child", "egress:child"}
-	teardown := []string{"delete-uid:child", "untag-uid:fork-child"}
+	teardown := []string{"get:child", "delete-uid:child", "untag-uid:fork-child"}
 	denied := errors.New("rpc error: code = PermissionDenied")
 	t.Run("clone torn down", func(t *testing.T) {
 		c := newEgressCloner()
@@ -893,7 +893,7 @@ func TestForkCloneEgressInstallFailure(t *testing.T) {
 		if !errors.Is(err, denied) || !strings.Contains(err.Error(), "exact cleanup did not release all resources") {
 			t.Fatalf("err=%v want the install error saying the clone and tag were left", err)
 		}
-		wantCalls(t, c.calls, append(slices.Clone(head), "delete-uid:child"))
+		wantCalls(t, c.calls, append(slices.Clone(head), "get:child", "delete-uid:child"))
 	})
 	t.Run("busy install keeps the client's text out", func(t *testing.T) {
 		c := newEgressCloner()
@@ -909,8 +909,8 @@ func TestForkCloneEgressInstallFailure(t *testing.T) {
 		c := newEgressCloner()
 		c.beforeCreate = func(name string) { c.delete(name) }
 		err := forkMemory(newMemoryBackend(c, staticPolicy().option()), context.Background())
-		if !errors.Is(err, substrate.ErrActorNotFound) {
-			t.Fatalf("err=%v want the install's not found", err)
+		if !errors.Is(err, substrate.ErrActorBusy) || !errors.Is(err, substrate.ErrActorNotFound) {
+			t.Fatalf("err=%v want ErrActorBusy wrapping the install's not found", err)
 		}
 		wantCalls(t, c.calls, append(slices.Clone(head), teardown...))
 	})
@@ -1604,7 +1604,7 @@ func TestFreshNilEgressPolicyClearsAnotherWritersPolicy(t *testing.T) {
 			t.Fatalf("err=%v want ErrActorBusy", err)
 		}
 		wantCalls(t, c.calls, []string{"get:parent", "tag:parent->fork-child", "get:parent", "clone:child:from=fork-child",
-			"egress:child", "delete-uid:child", "untag-uid:fork-child"})
+			"egress:child", "get:child", "delete-uid:child", "untag-uid:fork-child"})
 	})
 }
 

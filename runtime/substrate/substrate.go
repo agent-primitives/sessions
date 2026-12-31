@@ -252,6 +252,7 @@ type SnapshotCloner interface {
 	// created, UID included. Substrate requires the actor's template to be the one the snapshot was
 	// taken under. Fork compares the reported UID with the one ResumeActor reports, so a clone
 	// deleted and replaced under its name between the two calls is refused rather than recorded.
+	// Use CloneCreateRefused only when the reply proves no actor was written by the call.
 	CreateActorFromTag(ctx context.Context, actor ActorRef, template ObjectRef, tag SnapshotID) (ActorInfo, error)
 	// DeleteTag removes a tag and collects its copy of the snapshot. An actor seeded from the tag
 	// borrows that copy until its own first suspend, so a tag must outlive its unsuspended clones.
@@ -1389,6 +1390,13 @@ type hiddenCause struct {
 func (e *hiddenCause) Error() string   { return e.err.Error() }
 func (e *hiddenCause) Unwrap() []error { return []error{e.err, e.cause} }
 
+// CloneCreateRefused reports a verified refusal before any actor write. It must not
+// represent a transport error or an otherwise uncertain create outcome.
+type CloneCreateRefused struct{ Err error }
+
+func (e *CloneCreateRefused) Error() string { return e.Err.Error() }
+func (e *CloneCreateRefused) Unwrap() error { return e.Err }
+
 // busyRefusal is err, a busy refusal (api.ErrComputeBusy, which the session service publishes as
 // ABORTED) of the step msg names during a Fork, a Snapshot or the egress converge, as msg followed
 // by ErrActorBusy's own text, or by api.ErrComputeBusy's when err is not ErrActorBusy. err stays in
@@ -1537,7 +1545,12 @@ func (b *Backend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOp
 	}
 	created, err := cloner.CreateActorFromTag(ctx, b.ref(child), b.template, tag)
 	if err != nil {
-		// A lost create reply can leave a borrower. A lookup cannot prove it never landed.
+		// Only a verified refusal is proof this create did not leave a borrower.
+		// A lost reply can leave one even if a subsequent lookup finds nothing.
+		var refused *CloneCreateRefused
+		if errors.As(err, &refused) && tagged.UID != "" {
+			_ = b.releaseFailedFork(ctx, child, "", tagged.UID, true)
+		}
 		return partial(child, owned), forkCallError(fmt.Sprintf("substrate: create actor from tag %q", tag.Name), err)
 	}
 	owned = b.forkEvidence(child, tagged.UID, created.UID)
@@ -1552,13 +1565,17 @@ func (b *Backend) Fork(ctx context.Context, ref api.SnapshotRef, opts api.ForkOp
 	childRef := b.ref(child)
 	egress.clone = true
 	if err := egress.converge(ctx, childRef, true); err != nil {
+		if errors.Is(err, errEgressPolicyInstall) && errors.Is(err, ErrActorNotFound) {
+			msg := fmt.Sprintf("substrate: install egress policy on actor %s/%s", childRef.Atespace, childRef.Name)
+			err = busyRefusal(msg, errors.Join(ErrActorBusy, err))
+		}
 		return partial(child, owned), b.discardClone(ctx, childRef, created.UID, tagged.UID, err)
 	}
 	info, err := b.ctl.ResumeActor(ctx, childRef)
 	if err != nil {
 		msg := fmt.Sprintf("substrate: resume cloned actor %s/%s", childRef.Atespace, childRef.Name)
 		var cause error = &hiddenCause{err: errors.New(msg + " failed"), cause: err}
-		if errors.Is(err, api.ErrComputeBusy) || errors.Is(err, ErrActorNotFound) {
+		if errors.Is(err, api.ErrComputeBusy) {
 			cause = busyRefusal(msg, err)
 		}
 		return partial(child, owned), b.discardClone(ctx, childRef, created.UID, tagged.UID, cause)
@@ -1617,7 +1634,21 @@ func (b *Backend) forkReleaseOutcome(ctx context.Context, ref ActorRef, actorUID
 }
 
 func (b *Backend) discardClone(ctx context.Context, ref ActorRef, actorUID, tagUID string, cause error) error {
-	if b.releaseFailedFork(ctx, ref.Name, actorUID, tagUID, true) == nil {
+	// A failed resume can report NOT_FOUND for a missing volume, not just a missing clone.
+	// Read the actor to classify disappearance or replacement as retryable, as before.
+	// This read never authorizes a delete or skips the exact borrower check.
+	ctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	now, err := b.ctl.GetActor(ctx, ref)
+	switch {
+	case err == nil && now.UID != "" && now.UID != actorUID:
+		cause = &hiddenCause{err: fmt.Errorf("%w: fork child %s/%s was replaced (clone %q, now %q); the replacement was left in place",
+			ErrActorBusy, ref.Atespace, ref.Name, actorUID, now.UID), cause: cause}
+	case errors.Is(err, ErrActorNotFound):
+		cause = &hiddenCause{err: fmt.Errorf("%w: fork child %s/%s (clone %q) was deleted after its create",
+			ErrActorBusy, ref.Atespace, ref.Name, actorUID), cause: cause}
+	}
+	if b.releaseFailedForkResources(ctx, ref.Name, actorUID, tagUID, true) == nil {
 		return cause
 	}
 	return fmt.Errorf("%w; exact cleanup did not release all resources for fork child %s/%s", cause, ref.Atespace, ref.Name)
@@ -1722,10 +1753,16 @@ type forkFailure struct {
 	sampled, live bool
 }
 
-// An empty actorUID is allowed only before attempting clone creation. Replay forks have no tag.
+// An empty actorUID is allowed only when clone creation was never attempted or was verified
+// to have been refused before writing. Replay forks have no tag.
 func (b *Backend) releaseFailedFork(ctx context.Context, child, actorUID, tagUID string, hasTag bool) error {
 	ctx, cancel := cleanupContext(ctx)
 	defer cancel()
+	return b.releaseFailedForkResources(ctx, child, actorUID, tagUID, hasTag)
+}
+
+// releaseFailedForkResources uses the caller's existing detached cleanup budget.
+func (b *Backend) releaseFailedForkResources(ctx context.Context, child, actorUID, tagUID string, hasTag bool) error {
 	if actorUID != "" {
 		if err := b.releaseExact(ctx, "actor", child, actorUID); err != nil {
 			b.logForkReleaseFailure(ctx, "actor", child, actorUID, err)

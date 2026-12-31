@@ -16,6 +16,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/agent-primitives/sessions/api"
 	"github.com/agent-primitives/sessions/runtime/substrate"
@@ -214,9 +216,40 @@ func (ad *Adapter) CreateActorFromTag(ctx context.Context, actor substrate.Actor
 		},
 	})
 	if err != nil {
+		if cloneCreateRefused(err, tag) {
+			return substrate.ActorInfo{}, &substrate.CloneCreateRefused{Err: err}
+		}
 		return substrate.ActorInfo{}, computeError(err)
 	}
 	return actorInfo(a), nil
+}
+
+// Match only direct, unadorned v1.0.0 replies from resolving the ActorTemplate and
+// explicit source tag (controlapi/actor.go and actor_template.go), before store.CreateActor.
+// Other FAILED_PRECONDITION replies, including ones mapped from the store, are not proof.
+func cloneCreateRefused(err error, tag substrate.SnapshotID) bool {
+	direct, ok := err.(interface{ GRPCStatus() *status.Status })
+	if !ok {
+		return false
+	}
+	st := direct.GRPCStatus()
+	if st == nil || st.Code() != codes.FailedPrecondition || len(st.Proto().GetDetails()) != 0 {
+		return false
+	}
+	switch st.Message() {
+	case "actor template not found", "Tag cloning does not support ActorTemplates with external volumes",
+		"Tag not found", "Tag is not published outside its Atespace", "source Tag has an invalid scope",
+		"source Tag is still being created or failed creation",
+		fmt.Sprintf("source Tag %s/%s is being deleted", tag.Atespace, tag.Name):
+		return true
+	}
+	const mismatch = "source Tag must be taken from an actor with ActorTemplate uid "
+	quoted, ok := strings.CutPrefix(st.Message(), mismatch)
+	if !ok {
+		return false
+	}
+	uid, err := strconv.Unquote(quoted)
+	return err == nil && strconv.Quote(uid) == quoted
 }
 
 // DeleteTag removes a tag and collects the snapshot copy it owns.

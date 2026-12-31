@@ -29,13 +29,23 @@ func (b *deletionForkFaultBackend) Fork(ctx context.Context, ref api.SnapshotRef
 	if (b.phase == "Fork-first" && b.forks == 1) || (b.phase == "Fork-later" && b.forks == 2) {
 		return api.Incarnation{}, b.cause
 	}
-	return b.deletionBackend.Fork(ctx, ref, opts)
+	in, err := b.deletionBackend.Fork(ctx, ref, opts)
+	if err == nil {
+		in.Cleanup, err = api.NewCleanupEvidence([]api.CleanupResource{{Reference: opts.ChildSessionUID, UID: "provider-" + opts.ChildSessionUID}})
+	}
+	return in, err
 }
-func (b *deletionForkFaultBackend) Stop(ctx context.Context, inc api.Incarnation) error {
+
+func (*deletionForkFaultBackend) CleanupKey() string { return "test" }
+func (*deletionForkFaultBackend) CleanupResources(_ api.CleanupOperation, uid string) []api.CleanupResource {
+	return []api.CleanupResource{{Reference: uid}}
+}
+
+func (b *deletionForkFaultBackend) ReleaseResource(context.Context, string, api.CleanupResource) error {
 	if b.rollbackCheck != nil {
 		b.rollbackCheck()
 	}
-	return b.deletionBackend.Stop(ctx, inc)
+	return nil
 }
 
 type deletionForkFaultLog struct {
@@ -58,7 +68,7 @@ func (l deletionForkFaultLog) Append(seq, fence int64, event api.Event) (eventlo
 	return l.Store.Append(seq, fence, event)
 }
 
-// Releasing shared deletion admission before rollback would permit Delete alongside Stop.
+// Releasing shared deletion admission before rollback would permit Delete alongside exact release.
 // Parent operations remain available after the checkpoint releases, as required by stream fencing.
 // Two Placers share the tested Registry, and every return must drain all admission entries.
 func TestForkSharedGuardCoversRollbackAndDrainsEveryReturn(t *testing.T) {

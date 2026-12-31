@@ -6,8 +6,9 @@
 // substrate is one backend that adapts to our interface, not a dependency of the neutral core.
 //
 // Mapping: Create->CreateActor; Resume->ResumeActor; Suspend->SuspendActor; Delete->DeleteActor;
-// Status->GetActor; clone->CreateTag{source_actor}+CreateActor{source_tag}; release->DeleteTag. The
-// interface is frozen our side; this is a pure translation of the generated client.
+// Status->GetActor; clone->CreateTag{source_actor}+CreateActor{source_tag}. Exact release sets
+// DeleteOptions.Uid on DeleteActor or DeleteTag. The core interfaces do not depend on the
+// generated client.
 package ateadapter
 
 import (
@@ -15,7 +16,10 @@ import (
 	"encoding/base64"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 
+	"github.com/agent-primitives/sessions/api"
 	"github.com/agent-primitives/sessions/runtime/substrate"
 	atepb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
@@ -143,6 +147,16 @@ func (ad *Adapter) DeleteActor(ctx context.Context, actor substrate.ActorRef) er
 	return err
 }
 
+// DeleteActorUID deletes only the specified actor incarnation, even if it is running.
+func (ad *Adapter) DeleteActorUID(ctx context.Context, actor substrate.ActorRef, uid string) error {
+	if uid == "" {
+		return api.ErrCleanupResource
+	}
+	ref := objectRef(actor)
+	_, err := ad.ctl.DeleteActor(ctx, &atepb.DeleteActorRequest{Actor: ref, Options: &atepb.DeleteOptions{Uid: uid}})
+	return exactDeleteResult(err, "Actor", ref)
+}
+
 // GetActor reads the actor's current state. A missing actor is reported as substrate.ErrActorNotFound
 // so the backend can tell "never placed" (create it) apart from "already placed" (attach to it)
 // without inspecting gRPC codes itself.
@@ -202,14 +216,67 @@ func (ad *Adapter) CreateActorFromTag(ctx context.Context, actor substrate.Actor
 		},
 	})
 	if err != nil {
+		if cloneCreateRefused(err, tag) {
+			return substrate.ActorInfo{}, &substrate.CloneCreateRefused{Err: err}
+		}
 		return substrate.ActorInfo{}, computeError(err)
 	}
 	return actorInfo(a), nil
 }
 
+// Match only direct, unadorned v1.0.0 replies from resolving the ActorTemplate and
+// explicit source tag (controlapi/actor.go and actor_template.go), before store.CreateActor.
+// Other FAILED_PRECONDITION replies, including ones mapped from the store, are not proof.
+func cloneCreateRefused(err error, tag substrate.SnapshotID) bool {
+	direct, ok := err.(interface{ GRPCStatus() *status.Status })
+	if !ok {
+		return false
+	}
+	st := direct.GRPCStatus()
+	if st == nil || st.Code() != codes.FailedPrecondition || len(st.Proto().GetDetails()) != 0 {
+		return false
+	}
+	switch st.Message() {
+	case "actor template not found", "Tag cloning does not support ActorTemplates with external volumes",
+		"Tag not found", "Tag is not published outside its Atespace", "source Tag has an invalid scope",
+		"source Tag is still being created or failed creation",
+		fmt.Sprintf("source Tag %s/%s is being deleted", tag.Atespace, tag.Name):
+		return true
+	}
+	const mismatch = "source Tag must be taken from an actor with ActorTemplate uid "
+	quoted, ok := strings.CutPrefix(st.Message(), mismatch)
+	if !ok {
+		return false
+	}
+	uid, err := strconv.Unquote(quoted)
+	return err == nil && strconv.Quote(uid) == quoted
+}
+
 // DeleteTag removes a tag and collects the snapshot copy it owns.
 func (ad *Adapter) DeleteTag(ctx context.Context, tag substrate.SnapshotID) error {
 	_, err := ad.ctl.DeleteTag(ctx, &atepb.DeleteTagRequest{Tag: tagRef(tag)})
+	return err
+}
+
+// DeleteTagUID deletes only the specified tag incarnation and its snapshot copy.
+func (ad *Adapter) DeleteTagUID(ctx context.Context, tag substrate.SnapshotID, uid string) error {
+	if uid == "" {
+		return api.ErrCleanupResource
+	}
+	ref := tagRef(tag)
+	_, err := ad.ctl.DeleteTag(ctx, &atepb.DeleteTagRequest{Tag: ref, Options: &atepb.DeleteOptions{Uid: uid}})
+	return exactDeleteResult(err, "Tag", ref)
+}
+
+// Substrate v1.0.0 reports absence of the target row this way during the conditional mark.
+// Do not accept wrapped statuses or NOT_FOUND for another object or workflow step.
+func exactDeleteResult(err error, kind string, ref *atepb.ObjectRef) error {
+	if direct, ok := err.(interface{ GRPCStatus() *status.Status }); ok {
+		st := direct.GRPCStatus()
+		if st.Code() == codes.NotFound && st.Message() == kind+" "+ref.GetAtespace()+"/"+ref.GetName()+" not found" {
+			return nil
+		}
+	}
 	return err
 }
 

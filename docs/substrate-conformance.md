@@ -333,8 +333,8 @@ configured policy without the read, or an empty rule set when the function retur
 create finds a policy (`ALREADY_EXISTS`), Create converges it as any conflict below, but a fork
 refuses: the host has not recorded the child yet, so the policy is not the backend's, and the actor
 under the child's name may no longer be the clone. Nothing is written or resumed; the fork fails
-with `ErrActorBusy` (`ABORTED`, retryable), tears its clone down if it is still there (its policy
-goes with it), and leaves a replacement as it is.
+with `ErrActorBusy` (`ABORTED`, retryable), attempts exact-UID release of its clone (the policy
+goes with a successful delete), and leaves a replacement as it is.
 Substrate v1.0.0 enforces an empty rule set as it does no policy: its egress gateway denies every
 request for both, and its DNS answers no name for either. The empty policy is visible in Substrate
 (its CLI and the gateway's 403 log line), and is deleted with the actor. The backend never calls
@@ -367,8 +367,9 @@ The rules:
   Sync whatever it returns, since only a read finds a stored policy and only an update clears it.
   Without the client, a new actor with no policy wanted is not refused: it has no policy, which is
   deny-all. The daemon refuses the combination at startup. A failed read or write fails the call and
-  leaves the actor `SUSPENDED`. A fork's clone is deleted and its tag released, as for a failed
-  resume.
+  leaves the actor `SUSPENDED` unless rollback releases it. For a fork's clone, the backend
+  attempts exact-UID actor release. As for a failed resume, it attempts tag release only after
+  successful deletion or authoritative absence of the actor.
 - **Configuration errors are `FAILED_PRECONDITION`.** The refusals that repeat until the
   configuration changes wrap `api.ErrComputeConfigInvalid`, so Exec, Resume and Fork report
   `FAILED_PRECONDITION` with reason `COMPUTE_CONFIG_INVALID`: the missing `EgressPolicyClient`; a
@@ -794,10 +795,10 @@ bound to a matching worker, so the comparison holds in either case. A mismatch o
 snapshot is reported as `ActorInfo.MemoryNotRestored`. A template's golden snapshot holds no session state and is ignored;
 a fork clone's borrowed snapshot counts. For a `REQUIRES_MEMORY_SNAPSHOT` harness the backend
 refuses that actor with `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`) on Restore, on Create's
-attach or resume, and for a stateful fork's clone, which it tears down. The refusal names the
-session, the actor and its UID. A refused fork leaves the parent unaffected, and a retried `Fork`
-clones a new child. Any other refused actor is left running; every later turn is refused the same
-way. `Snapshot` of a memory-tier session refuses it before suspending, whether or not the journal
+attach or resume, and for a stateful fork's clone, which it attempts to release by UID. The refusal
+names the session, the actor and its UID. A refused fork leaves the parent unaffected, and a
+retried `Fork` clones a new child. Any other refused actor is left running; every later turn is
+refused the same way. `Snapshot` of a memory-tier session refuses it before suspending, whether or not the journal
 recorded a compute instance (a journal written before `compute_instance`, or a session with no turn
 yet), so the lost state is never recorded as the session's checkpoint. A suspend outside sessions
 writes a snapshot on the new runtime and clears the evidence, but the actor then holds a snapshot
@@ -935,17 +936,18 @@ clone's UID and `MemoryNotRestored` false. Unlike the refusals above, this one i
 published the child, and the parent's checkpoint stands. `Fork` logs it at `WARN`
 (`refused a fork clone that holds a capture of its own`, with the clone's `actor` and `actor_uid`,
 `error_kind` `actor_busy`, and `capture` `held`; for `unknown`, below, `error_kind` is
-`memory_state_lost`). The runtime never handed the clone out, so it attempts the same teardown
-as for a clone that did not restore the parent's memory: `SuspendActor`, `DeleteActor` and
-`DeleteTag` of `fork-<child-uid>`, by name, on a context detached from the caller's. The host
-attempts to stop the earlier successful children and
-[tombstone the unpublished batch](#fork-cloning-an-actor-from-a-durable-snapshot).
-The parent keeps its `SUSPEND` and snapshot, so a retry at the parent's new head clones a new child. The teardown
-is best effort: when its `SuspendActor` fails, for example because the caller that captured the clone holds
-its lease, the clone and its tag stay, and the refusal and a second `WARN` (`failed to tear down a
-refused fork clone`) name the clone's UID and the tag. Delete that actor with `options.uid`, and the
-tag, to release them. A clone another caller already deleted (`ErrActorNotFound`) counts as torn
-down, and `Fork` still releases its tag.
+`memory_state_lost`). On a context detached from the caller's, the runtime sends `DeleteActor`
+with the clone's creation UID in `options.uid`, without suspending it or looking it up by name.
+Only successful deletion or authoritative absence on that request allows `DeleteTag` for
+`fork-<child-uid>`, also with its creation UID in `options.uid`. A busy lease, UID mismatch, or
+uncertain actor delete blocks tag release. A failed release logs `WARN` (`failed to release a
+fork resource`) with `atespace`, `kind`, `resource`, `resource_uid`, and `error_kind`. If the actor
+release fails, the runtime doesn't attempt the tag delete or emit a separate warning for it.
+
+The host attempts exact release for earlier successful children with matching ownership evidence
+and [tombstones the unpublished batch](#fork-cloning-an-actor-from-a-durable-snapshot) on a
+best-effort basis. The parent keeps its `SUSPEND` and snapshot, so a retry at the parent's new head
+clones a new child.
 
 `NoCapture` false also covers a client that cannot tell, such as this adapter reading an
 `ActorStatus` with a field it does not know (a newer substrate's). The refusal tells the two apart
@@ -959,8 +961,8 @@ none and not `SnapshotNotReady` (a client whose `ResumeActor` omits `Snapshot` t
 (`capture` `unknown`, `error_kind` `memory_state_lost`): an empty `Snapshot` is no evidence of a
 capture. A client that cannot report `NoCapture` makes every stateful `Fork` fail that way, which a
 retry does not fix, so that refusal is `api.ErrMemoryStateLost` (`FAILED_PRECONDITION`), not
-`ABORTED`. The clone is torn down the same way and the parent is unaffected; recovery is a client
-that reads the actor's snapshot ownership.
+`ABORTED`. The runtime attempts the same exact release, and the parent is unaffected. To recover,
+use a client that reads the actor's snapshot ownership.
 
 For the refusals here other than a fork clone's, nothing in sessions recovers the session's memory.
 Delete or abandon the session, and delete the substrate actor named in the warning to release its
@@ -1085,7 +1087,7 @@ How the session layer uses it:
   that time is refused the same way, before it fences or snapshots anything, so it can neither fail
   the first fork's SUSPEND record nor replace its snapshot; a fork that arrives while a `Suspend`
   runs is refused too. A fan-out that fails partway releases the parent's checkpoint mark before
-  attempting to stop any successfully cloned children.
+  attempting exact release for any successfully cloned children.
 
 Constraints inherited from substrate, enforced or surfaced rather than papered over:
 
@@ -1105,8 +1107,10 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   `Runtime.Restore` is already in flight. It does not stop a request from outside this Registry or
   another host; this check is what catches those.
 - The backend takes one tag per child (`fork-<child-uid>`, atespace-scoped). Each tag owns a full
-  copy of the snapshot, and a child borrows its tag's copy until its own first suspend, so the tag
-  lives as long as the child and `Stop` tries to delete it after deleting the child.
+  copy of the snapshot, and a child borrows its tag's copy until its own first suspend. If
+  rollback follows a clone create attempt, the runtime keeps the tag unless it can confirm a
+  pre-write refusal, the created clone's deletion, or authoritative absence by UID. Fork rollback
+  does not use legacy explicit `Stop`.
 - A clone requires the snapshot's **exact source `ActorTemplate`**, and templates with external
   volumes are rejected.
 - A memory clone reflects the parent's RAM **now**, so it can only realize a fork at the log head.
@@ -1122,22 +1126,30 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   UID from `CreateActor`'s response, and `Fork` refuses a `ResumeActor` that reports another one
   with `substrate.ErrActorBusy` (`ABORTED`), since the clone was deleted, and maybe replaced under
   its name, while it was `SUSPENDED`. That replacement may have been woken by this fork's resume
-  and is left running, not suspended or deleted. When the resume fails, the backend reads the
-  child's name before it cleans up: it tears down only the actor with the clone's UID (the resume's
-  error stands), releases just the tag when the name is gone or holds another actor (`ABORTED`
-  too), and touches nothing when the read fails. `Stop` suspends and deletes by name, so an actor
-  created between that read and the delete is not protected.
+  and is left running, not suspended or deleted. After a resume or fresh-policy failure, a read
+  that finds the clone gone or replaced makes the refusal retryable (`ABORTED`); the original
+  error remains in the chain. A fresh-policy write that reports a missing actor is also retryable.
+  The read does not drive cleanup: the backend sends the clone UID from creation as a delete
+  precondition, without suspending. The tag is retained if the actor delete cannot acknowledge
+  release, including UID mismatch. An uncertain clone create likewise retains its tag. The
+  adapter recognizes only specific pre-write template and source-tag refusals from the pinned
+  API, including a template UID mismatch; a verified refusal permits releasing the tag directly.
+  A custom control client must not replay clone creation after an ambiguous result and return a
+  refusal as if it were the only attempt. Tag deletion also requires
+  the UID from creation. The adapter acknowledges RPC success or only a direct `NOT_FOUND` with
+  the pinned API's exact `Actor <atespace>/<name> not found` or `Tag <atespace>/<name> not found`
+  message for that request; other errors remain unresolved.
 - A clone the resume reports holding a capture of its own, from another caller that resumed and
   captured it while it was `SUSPENDED`, is `substrate.ErrActorBusy` (`ABORTED`) too, logged at
-  `WARN` and torn down the same way; a retry clones a new child
+  `WARN` and subject to the same best-effort exact release; a retry clones a new child
   ([a refused capture stays refused](#substrate-v1-a-refused-capture-stays-refused)).
 - A control client without the Tag APIs does not satisfy the optional `SnapshotCloner` interface; a
   stateful fork there fails loudly rather than degrading to a lossy replay-fork.
 - Sessions publishes the child batch only after every clone and child journal is ready. On a
-  synchronous fan-out failure, the host calls `Runtime.Stop` by name on a best-effort basis,
-  only for children whose runtime `Fork` succeeded, even when the runtime records actor and tag
-  UIDs. Substrate's `Stop` does not check the actor UID. The host keeps the failed child's
-  recorded claims and any unresolved attempts for reconciliation. SQLite can discard the
+  synchronous fan-out failure, the host attempts exact release for children whose `Runtime.Fork`
+  succeeded, using matching plan and UID evidence even if confirmation fails. It releases borrowers
+  before their dependencies, with a detached budget per child and no fallback to `Stop`. The host
+  keeps recorded claims and any unresolved attempts for reconciliation. SQLite can discard the
   reservation after a verified first-call busy refusal with no child effects. Otherwise failed
   batches stay hidden and the host attempts to tombstone them. If that write fails, the rows stay
   hidden and `ACTIVE`; recovery skips them until the reserving Store closes or its process exits.
@@ -1156,7 +1168,7 @@ Constraints inherited from substrate, enforced or surfaced rather than papered o
   no local stream. Suspend likewise refuses overlap with a turn.
   Fork holds shared deletion admission through checkpoint and fan-out. Once all copies are ready,
   Delete can commit before child publication without invalidating the batch. Failed fan-out releases
-  the checkpoint before rollback, allowing new parent turns during the stop attempts.
+  the checkpoint before rollback, allowing new parent turns during exact release.
   Independent Registries or hosts are outside
   this local admission. A fork that mints its fence and then aborts on the re-check still supersedes
   the writer that beat it even though it gives up. Closing that needs a read-only fence
@@ -1174,12 +1186,11 @@ Two properties make the failure paths above safe, both read off substrate's susp
   fast-forwards on its `IsComplete` check, so the call is a no-op that returns the actor still
   carrying its original external snapshot. Retrying a fork whose fan-out failed after the checkpoint
   therefore neither errors nor mints a second snapshot — it re-reads the same one.
-- **A clone that never resumed is still deletable.** `CreateActor` starts an actor at
-  `ACTOR_STATE_SUSPENDED`, and `DeleteActor` accepts `SUSPENDED`, `CRASHED`, or `DELETING`. So the
-  backend can attempt suspend-then-delete teardown after `ResumeActor` fails and the child's name
-  still resolves to the clone's UID. This cleanup is best-effort and can leave the actor or its tag
-  behind. If the backend cannot read the child's name, it leaves both in place and names them in
-  the error.
+- **A clone does not need to be suspended before deletion.** The actor delete workflow accepts
+  both a `SUSPENDED` clone that never resumed and a `RUNNING` clone. The workflow checks the UID
+  before marking the actor for deletion. The backend never bases the delete on a lookup or
+  suspends the clone for cleanup. If the exact actor delete is not acknowledged, the backend
+  leaves the tag in place.
 
 ### It is not copy-on-write
 

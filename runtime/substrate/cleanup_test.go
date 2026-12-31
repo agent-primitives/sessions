@@ -84,7 +84,7 @@ func TestRestoreClaimsOnlyTheRecordedActor(t *testing.T) {
 }
 
 // A fork claims the tag and child it created, with the tag borrowed by the child. A failed fork
-// returns what it created so placement records it, and keeps main's name-based teardown.
+// returns what it created so placement records it, even when release is unresolved.
 func TestForkClaimsTagAndChild(t *testing.T) {
 	ref := api.SnapshotRef{Local: "parent", ExternalURI: "snap-parent-1", Memory: true}
 	fork := func(m *mockCloner) (*substrate.Backend, api.Incarnation, error) {
@@ -113,8 +113,8 @@ func TestForkClaimsTagAndChild(t *testing.T) {
 	if err == nil || !reflect.DeepEqual(inc.Cleanup.Resources(), want[:1]) {
 		t.Fatalf("failed clone: err=%v claim=%+v, want the tag claim %+v", err, inc.Cleanup.Resources(), want[:1])
 	}
-	if m.calls[len(m.calls)-1] != "untag:fork-child" {
-		t.Fatalf("calls=%v, want the tag still released by name", m.calls)
+	if m.calls[len(m.calls)-1] != "get:parent" {
+		t.Fatalf("calls=%v, uncertain actor creation must not release the tag", m.calls)
 	}
 
 	// A tag with no reported UID still leaves the actor's claim, unpaired: the tag stays pending.
@@ -139,7 +139,7 @@ func TestForkClaimsTagAndChild(t *testing.T) {
 	if got := inc.Cleanup.Resources(); err == nil || len(got) != 1 || got[0].Reference != childRef || got[0].UID == "" {
 		t.Fatalf("stateless fork: err=%v claim=%+v, want the child's actor claim", err, got)
 	}
-	if !reflect.DeepEqual(sm.calls[len(sm.calls)-2:], []string{"suspend:child", "delete:child"}) {
-		t.Fatalf("calls=%v, want main's teardown of the child", sm.calls)
+	if sm.calls[len(sm.calls)-1] != "delete-uid:child" {
+		t.Fatalf("calls=%v, want exact teardown of the child", sm.calls)
 	}
 }

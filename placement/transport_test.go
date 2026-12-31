@@ -42,8 +42,8 @@ type routedBackend struct {
 	onFork func(child string)
 	// forkErr fails Fork, after onFork, for the child session UIDs it names.
 	forkErr map[string]error
-	// onStop runs inside Stop, standing in for the runtime's teardown.
-	onStop func()
+	// onRelease runs inside exact rollback.
+	onRelease func()
 }
 
 func (b *routedBackend) Describe(context.Context) (api.Descriptor, error) { return b.desc, nil }
@@ -83,15 +83,28 @@ func (b *routedBackend) Fork(ctx context.Context, _ api.SnapshotRef, opts api.Fo
 	if err := b.forkErr[opts.ChildSessionUID]; err != nil {
 		return api.Incarnation{}, err
 	}
-	return b.Create(ctx, &api.SessionSpec{SessionUID: opts.ChildSessionUID})
+	in, err := b.Create(ctx, &api.SessionSpec{SessionUID: opts.ChildSessionUID})
+	if err == nil && b.CleanupKey() != "" {
+		in.Cleanup, err = api.NewCleanupEvidence([]api.CleanupResource{{Reference: opts.ChildSessionUID, UID: "provider-" + opts.ChildSessionUID}})
+	}
+	return in, err
 }
 
-func (b *routedBackend) Stop(context.Context, api.Incarnation) error {
-	if b.onStop != nil {
-		b.onStop()
+func (b *routedBackend) CleanupKey() string {
+	if b.onRelease == nil {
+		return ""
 	}
+	return "test"
+}
+func (*routedBackend) CleanupResources(_ api.CleanupOperation, uid string) []api.CleanupResource {
+	return []api.CleanupResource{{Reference: uid}}
+}
+func (b *routedBackend) ReleaseResource(context.Context, string, api.CleanupResource) error {
+	b.onRelease()
 	return nil
 }
+
+func (*routedBackend) Stop(context.Context, api.Incarnation) error { return nil }
 
 func (b *routedBackend) Status(context.Context, api.Incarnation) (api.ComputeState, error) {
 	return api.ComputeLive, nil

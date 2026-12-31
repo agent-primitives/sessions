@@ -451,29 +451,14 @@ type cloningControl struct {
 	// onFailedClone fires when failCloneOf trips, so a test can simulate the caller going away at
 	// exactly the moment the fan-out starts unwinding.
 	onFailedClone func()
-	// suspendCost makes each suspend take measurable time, so a test can show whether a teardown
-	// budget is per-child or shared across the whole fan-out.
-	suspendCost time.Duration
-	budgets     []time.Duration
+	// deleteCost makes each exact delete use part of its child's rollback budget.
+	deleteCost time.Duration
+	budgets    []time.Duration
 }
 
 func (c *cloningControl) SuspendActor(ctx context.Context, a substrate.ActorRef) (substrate.ActorInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return substrate.ActorInfo{}, err
-	}
-	// Teardown runs under its own deadline; the caller's context carries none. Recording the budget
-	// each teardown actually sees is what distinguishes a per-child budget from a shared one.
-	if dl, ok := ctx.Deadline(); ok {
-		c.budgets = append(c.budgets, time.Until(dl))
-	}
-	// A real suspend streams the actor's RAM image to durable storage, so it consumes real time out
-	// of whatever budget the caller gave it.
-	if c.suspendCost > 0 {
-		select {
-		case <-time.After(c.suspendCost):
-		case <-ctx.Done():
-			return substrate.ActorInfo{}, ctx.Err()
-		}
 	}
 	if c.beforeSuspend != nil {
 		race := c.beforeSuspend
@@ -504,7 +489,7 @@ func (c *cloningControl) GetActor(_ context.Context, a substrate.ActorRef) (subs
 
 func (c *cloningControl) TagActor(_ context.Context, source substrate.ActorRef, tag substrate.SnapshotID) (substrate.TagInfo, error) {
 	c.calls = append(c.calls, "tag:"+source.Name+"->"+tag.Name)
-	return substrate.TagInfo{}, nil
+	return substrate.TagInfo{UID: "uid-" + tag.Name}, nil
 }
 
 func (c *cloningControl) CreateActorFromTag(_ context.Context, a substrate.ActorRef, _ substrate.ObjectRef, tag substrate.SnapshotID) (substrate.ActorInfo, error) {
@@ -534,9 +519,41 @@ func (c *cloningControl) DeleteActor(ctx context.Context, a substrate.ActorRef) 
 	return nil
 }
 
+func (c *cloningControl) DeleteActorUID(ctx context.Context, a substrate.ActorRef, uid string) error {
+	if uid != "uid-"+a.Name {
+		return substrate.ErrActorBusy
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		c.budgets = append(c.budgets, time.Until(dl))
+	}
+	if c.deleteCost > 0 {
+		select {
+		case <-time.After(c.deleteCost):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.calls = append(c.calls, "delete-uid:"+a.Name)
+	return nil
+}
+
+func (c *cloningControl) DeleteTagUID(ctx context.Context, tag substrate.SnapshotID, uid string) error {
+	if uid != "uid-"+tag.Name {
+		return substrate.ErrActorBusy
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.calls = append(c.calls, "untag-uid:"+tag.Name)
+	return nil
+}
+
 func memorySubstratePlacer(ctl substrate.ControlClient) *placement.Placer {
 	return placement.New(substrate.New(ctl, "space", substrate.ObjectRef{Name: "counter"},
-		api.Descriptor{ID: "mem", Capabilities: api.Capabilities{Resumability: api.ResumabilityRequiresMemorySnapshot}}),
+		api.Descriptor{ID: "mem", Capabilities: api.Capabilities{Resumability: api.ResumabilityRequiresMemorySnapshot}}, substrate.WithCleanupKey("space")),
 		echoagent.Model)
 }
 
@@ -1050,15 +1067,15 @@ func TestForkFanOutRollsBackProvisionedChildren(t *testing.T) {
 	// c1 was fully provisioned before c2 failed, so it must have been torn down — including the
 	// retention pin its clone placed on the parent snapshot, which nothing can name once the child
 	// UID is discarded.
-	if !slices.Contains(ctl.calls, "suspend:c1") || !slices.Contains(ctl.calls, "delete:c1") {
-		t.Fatalf("the already-provisioned child must be rolled back, calls=%v", ctl.calls)
+	if slices.Contains(ctl.calls, "suspend:c1") || slices.Contains(ctl.calls, "delete:c1") || !slices.Contains(ctl.calls, "delete-uid:c1") {
+		t.Fatalf("the already-provisioned child must be deleted without suspend, calls=%v", ctl.calls)
 	}
-	if !slices.Contains(ctl.calls, "untag:fork-c1") {
+	if slices.Index(ctl.calls, "untag-uid:fork-c1") <= slices.Index(ctl.calls, "delete-uid:c1") {
 		t.Fatalf("rolling back a child must release its fork tag, calls=%v", ctl.calls)
 	}
-	// c2's own retention pin must not survive its failed clone either.
-	if !slices.Contains(ctl.calls, "untag:fork-c2") {
-		t.Fatalf("a failed clone must release the tag it created, calls=%v", ctl.calls)
+	// The second create may have landed despite returning an error.
+	if slices.Contains(ctl.calls, "untag:fork-c2") || slices.Contains(ctl.calls, "untag-uid:fork-c2") {
+		t.Fatalf("an uncertain clone must retain its tag, calls=%v", ctl.calls)
 	}
 }
 
@@ -1090,17 +1107,15 @@ func TestForkRollbackSurvivesACancelledCaller(t *testing.T) {
 	}
 	// Every control call refuses a cancelled context, so recording these proves the rollback ran on a
 	// context detached from the caller's.
-	for _, want := range []string{"suspend:c1", "delete:c1", "untag:fork-c1"} {
+	for _, want := range []string{"delete-uid:c1", "untag-uid:fork-c1"} {
 		if !slices.Contains(ctl.calls, want) {
 			t.Fatalf("rollback must survive the caller's cancellation, missing %q in %v", want, ctl.calls)
 		}
 	}
 }
 
-// Teardown must budget per child, not once for the whole fan-out. Each Stop streams a full RAM image
-// to durable storage, so at the fan-out width the API allows a single shared deadline would expire
-// partway through the unwind and strand the tail — the same leak the detached context prevents, just
-// moved further down the list.
+// Teardown must budget per child, not once for the whole fan-out: earlier deletes must not
+// exhaust the time available to later children.
 func TestForkRollbackBudgetsEachChildSeparately(t *testing.T) {
 	store, err := sqlitelog.Open(":memory:")
 	if err != nil {
@@ -1118,7 +1133,7 @@ func TestForkRollbackBudgetsEachChildSeparately(t *testing.T) {
 		{UID: "c3", Log: store.Session("c3")},
 		{UID: "boom", Log: store.Session("boom")},
 	}
-	ctl := &cloningControl{snapshot: "snap-parent-1", failCloneOf: "boom", suspendCost: cost}
+	ctl := &cloningControl{snapshot: "snap-parent-1", failCloneOf: "boom", deleteCost: cost}
 	if err := memorySubstratePlacer(ctl).Fork(context.Background(), parent, "parent", children, head); err == nil {
 		t.Fatal("expected the fan-out to fail")
 	}
@@ -1131,7 +1146,7 @@ func TestForkRollbackBudgetsEachChildSeparately(t *testing.T) {
 		t.Fatalf("teardown budget shrank by %v across the fan-out (%v); it must be per child", drop, ctl.budgets)
 	}
 	for _, uid := range []string{"c1", "c2", "c3"} {
-		if !slices.Contains(ctl.calls, "delete:"+uid) {
+		if !slices.Contains(ctl.calls, "delete-uid:"+uid) {
 			t.Fatalf("every provisioned child must be torn down, missing %q in %v", uid, ctl.calls)
 		}
 	}

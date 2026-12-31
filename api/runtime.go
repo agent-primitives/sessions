@@ -127,8 +127,10 @@ type Runtime interface {
 
 	// Fork creates a child incarnation. A backend with MemorySnapshot clones ref's captured state so
 	// the child continues from the parent's RAM; a filesystem-only backend returns a fresh incarnation
-	// and relies on the host replaying the child's copied log prefix. Implementations must not leak a
-	// partially-provisioned child: on any failure after the child exists, tear it down before returning.
+	// and relies on the host replaying the child's copied log prefix. On failure, implementations
+	// must attempt best-effort rollback of resources they can prove they created and can safely
+	// release. An uncertain create or release stays unresolved; do not release a dependency while
+	// a borrower may remain.
 	// A backend that finds ref no longer held by the parent returns an error wrapping
 	// ErrSnapshotSuperseded. A busy refusal can use ForkBusyNoEffect only if the implementation
 	// attempted no child resource mutation. The host records the returned ComputeInstance on the
@@ -273,10 +275,19 @@ func (e CleanupEvidence) Resources() []CleanupResource {
 
 // ResourceCleanupRuntime opts a backend with dedicated resources into identity-bearing cleanup
 // records. CleanupKey identifies the control-plane configuration; CleanupResources returns the
-// complete, UID-empty plan before I/O. Releasing recorded resources is not part of this interface yet.
+// complete, UID-empty plan before I/O.
 type ResourceCleanupRuntime interface {
 	CleanupKey() string
 	CleanupResources(CleanupOperation, string) []CleanupResource
+}
+
+// ResourceReleaseRuntime optionally releases one resource from a cleanup plan by exact provider
+// UID. The caller establishes ownership and honors borrower ordering. Nil acknowledges deletion
+// or authoritative absence on that exact request. Other results leave the resource unresolved;
+// implementations must never fall back to a name-only mutation.
+type ResourceReleaseRuntime interface {
+	ResourceCleanupRuntime
+	ReleaseResource(ctx context.Context, cleanupKey string, resource CleanupResource) error
 }
 
 // SnapshotKind selects local (warm/pause) vs external (cold/suspend) storage.

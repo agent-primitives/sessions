@@ -184,7 +184,7 @@ jobs:
 
       - name: golangci-lint
         if: needs.changes.outputs.decision != 'skip'
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: latest
 
@@ -296,14 +296,14 @@ jobs:
 
       - name: golangci-lint (integrations/substrate)
         if: needs.changes.outputs.decision != 'skip'
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: latest
           working-directory: integrations/substrate
 
       - name: golangci-lint (integrations/claudecode)
         if: needs.changes.outputs.decision != 'skip'
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: latest
           working-directory: integrations/claudecode
@@ -359,7 +359,7 @@ jobs:
         run: node --test
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: latest
           working-directory: examples/agentsuite-substrate
